@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# The SDK and JDK are caller-owned. Never auto-install or upgrade them here.
+: "${ANDROID_HOME:?Set ANDROID_HOME to the Android SDK directory}"
+: "${JAVA_HOME:?Set JAVA_HOME to a JDK 17 installation}"
+export ANDROID_SDK_ROOT="$ANDROID_HOME"
+java_version=$("$JAVA_HOME/bin/java" -version 2>&1)
+if [[ "$java_version" != *'version "17.'* ]]; then
+  echo 'This verified SDK57 probe uses JDK 17; set JAVA_HOME explicitly.' >&2
+  exit 1
+fi
+export PATH="$JAVA_HOME/bin:$PATH"
+for path in platforms/android-36 build-tools/36.0.0 build-tools/35.0.0 ndk/27.1.12297006 cmake/3.22.1; do
+  if [[ ! -f "$ANDROID_HOME/$path/source.properties" ]]; then
+    echo "Required SDK component missing: $path (source.properties)" >&2
+    exit 1
+  fi
+done
+[[ -x node_modules/.bin/expo ]] || { echo 'Run npm ci first.' >&2; exit 1; }
+# Preserve generated native work. The caller may explicitly prebuild again if needed.
+if [[ ! -f android/gradlew ]]; then
+  CI=1 node_modules/.bin/expo prebuild --platform android --no-install
+fi
+(
+  cd android
+  ./gradlew --no-daemon :app:assembleDebug -PreactNativeArchitectures=arm64-v8a -Pandroid.builder.sdkDownload=false --console=plain "$@"
+)
+apk=android/app/build/outputs/apk/debug/app-debug.apk
+test -f "$apk"
+"$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+"$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" | grep -E '^package:|^sdkVersion:|^targetSdkVersion:|^native-code:'
+shasum -a 256 "$apk"
+echo "Verified debug APK: $apk"
