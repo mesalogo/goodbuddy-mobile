@@ -266,3 +266,16 @@ test('real mock HTTP owner keeps output through disconnected client and lost ACK
     rmSync(directory,{recursive:true,force:true})
   }
 })
+
+test('pending remote questions are not ACKed without an approval UI', async () => {
+  const store = new MemoryStore()
+  const pendingQuestionPage = {
+    ...page([semanticEvent('1', 'session-update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'waiting' } } })]),
+    pendingQuestions: [{ questionId: 'question-1', prompt: 'Approve this action?' }]
+  }
+  const transport = transportWithPages([pendingQuestionPage], store)
+  await assert.rejects(syncRemotePrompt(transport, store, identity), /pending questions/)
+  assert.equal(store.lastAppliedSequence, '0')
+  assert.equal(store.lastAcknowledgedSequence, '0')
+  assert.deepEqual(store.calls, ['page'])
+})
