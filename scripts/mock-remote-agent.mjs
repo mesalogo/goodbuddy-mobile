@@ -155,7 +155,7 @@ const server = createServer(async (request, response) => {
 
 const host = process.env.MOCK_AGENT_HOST ?? '127.0.0.1'
 server.listen(port, host, () => {
-  process.stdout.write(`MOCK_REMOTE_AGENT_LISTENING http://${host}:${port} db=${databasePath}\n`)
+  process.stdout.write(`MOCK_REMOTE_AGENT_LISTENING http://${host}:${server.address().port} db=${databasePath}\n`)
 })
 process.on('SIGTERM', () => { server.close(() => { db.close(); process.exit(0) }) })
 process.on('SIGINT', () => { server.close(() => { db.close(); process.exit(0) }) })
