@@ -30,7 +30,7 @@ import {
   type StoredAgentEvent,
   type StoredOperation
 } from './src/probe/local-store'
-import { isActivePromptState, syncRemotePrompt } from './src/probe/remote-prompt'
+import { assertStartIdentity, needsRemoteSync, syncRemotePrompt } from './src/probe/remote-prompt'
 import { createHttpRemotePromptTransport } from './src/probe/transport'
 import { DirectChatPanel } from './src/probe/DirectChatPanel'
 
@@ -113,7 +113,9 @@ export default function App() {
           prompt: current.prompt
         })
         const started = await transport.start(toRemoteStartRequest(request, current.bindingId))
-        await updateOperationState(db, current.bindingId, current.operationId, started.state)
+        assertStartIdentity(started, current)
+        // The remote start reply is not durable terminal evidence.
+        await updateOperationState(db, current.bindingId, current.operationId, 'running')
       }
       const cursor = await syncRemotePrompt(transport, createSqliteTranscriptStore(db), {
         bindingId: current.bindingId,
@@ -149,7 +151,7 @@ export default function App() {
       if (disposed) return
       await refreshLocalView(db, existing)
       setStatus('Local SQLite opened. Remote execution is owned by the Agent, not this database.')
-      if (existing && isActivePromptState(existing.state) && remoteBaseUrl) void runSync(db, existing)
+      if (existing && needsRemoteSync(existing) && remoteBaseUrl) void runSync(db, existing)
     }
     void initialize().catch(caught => {
       setError(messageFor(caught))
@@ -164,13 +166,13 @@ export default function App() {
   }, [refreshLocalView, runSync])
 
   useEffect(() => {
-    if (!database || !operation || !isActivePromptState(operation.state) || !remoteBaseUrl) return
+    if (!database || !operation || !needsRemoteSync(operation) || !remoteBaseUrl) return
     const interval = setInterval(() => void runSync(database, operation), 1_500)
     return () => clearInterval(interval)
   }, [database, operation, runSync])
 
   useEffect(() => {
-    if (!database || !operation || !isActivePromptState(operation.state) || !remoteBaseUrl) return
+    if (!database || !operation || !needsRemoteSync(operation) || !remoteBaseUrl) return
     const subscription = AppState.addEventListener('change', nextState => {
       if (nextState === 'active') void runSync(database, operation)
     })
@@ -178,7 +180,7 @@ export default function App() {
   }, [database, operation, runSync])
 
   const startPrompt = async () => {
-    if (!database || !prompt.trim()) return
+    if (!database || !prompt.trim() || syncLock.current || (operation && needsRemoteSync(operation))) return
     try {
       const request = mobileAgentRequestSchema.parse({
         requestId: Crypto.randomUUID(),
@@ -217,7 +219,7 @@ export default function App() {
       await refreshLocalView(reopened, latest)
       setStatus('SQLite connection closed and reopened; persisted operation and events were read back.')
       setError('')
-      if (latest && isActivePromptState(latest.state) && remoteBaseUrl) void runSync(reopened, latest)
+      if (latest && needsRemoteSync(latest) && remoteBaseUrl) void runSync(reopened, latest)
     } catch (caught) {
       setError(messageFor(caught))
     }
@@ -273,7 +275,7 @@ export default function App() {
                 style={styles.input}
                 textAlignVertical="top"
               />
-              <ActionButton label="Start remote-owned prompt" onPress={() => void startPrompt()} disabled={!database || !prompt.trim() || busy} />
+              <ActionButton label="Start remote-owned prompt" onPress={() => void startPrompt()} disabled={!database || !prompt.trim() || busy || !!(operation && needsRemoteSync(operation))} />
               <ActionButton label="Attach and sync transcript" onPress={() => operation && database && void runSync(database, operation)} disabled={!database || !operation || busy} secondary />
               <ActionButton label="Close + reopen SQLite" onPress={() => void reopenDatabase()} disabled={!database || busy} secondary />
             </View>
