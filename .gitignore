@@ -1,0 +1,27 @@
+# Dependencies / generated build state
+node_modules/
+.expo/
+.expo-shared/
+dist/
+coverage/
+*.tsbuildinfo
+*.log
+.DS_Store
+# Native build / machine configuration
+.gradle/
+**/build/
+android/local.properties
+ios/Pods/
+**/xcuserdata/
+# Local configuration and signing material
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+*.p12
+*.p8
+*.mobileprovision
+# Local product research and private work references
+/research/
+/.organize/
