@@ -1,0 +1,37 @@
+{
+  "name": "goodbuddy-mobile",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.ts",
+  "packageManager": "npm@10.9.9",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "expo start",
+    "android": "expo run:android",
+    "ios": "expo run:ios",
+    "web": "expo start --web",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts tests/*.test.mjs",
+    "mock:model": "node scripts/mock-direct-model.mjs",
+    "mock:agent": "node scripts/mock-remote-agent.mjs"
+  },
+  "dependencies": {
+    "expo": "~57.0.34",
+    "expo-crypto": "~57.0.4",
+    "expo-dev-client": "~57.0.22",
+    "expo-document-picker": "~57.0.3",
+    "expo-sharing": "~57.0.27",
+    "expo-sqlite": "~57.0.7",
+    "expo-status-bar": "~57.0.1",
+    "react": "19.2.3",
+    "react-native": "0.86.3",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@types/react": "~19.2.2",
+    "tsx": "^4.23.15",
+    "typescript": "~6.0.3"
+  }
+}
