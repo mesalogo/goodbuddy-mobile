@@ -1,13 +1,16 @@
-# Dependencies / generated build state
+# Dependencies and generated output
 node_modules/
 .expo/
 .expo-shared/
 dist/
+web-build/
 coverage/
 *.tsbuildinfo
 *.log
 .DS_Store
-# Native build / machine configuration
+# Native build output and machine configuration
+/android/
+/ios/
 .gradle/
 **/build/
 android/local.properties
@@ -22,6 +25,12 @@ ios/Pods/
 *.p12
 *.p8
 *.mobileprovision
-# Local product research and private work references
+*.pem
+# Metro / package-manager diagnostics
+.metro-health-check*
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+# Private research and local-only references
 /research/
 /.organize/
