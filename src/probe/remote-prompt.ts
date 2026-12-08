@@ -66,6 +66,11 @@ export async function syncRemotePrompt(
     if (page.bindingId !== identity.bindingId || page.operationId !== identity.operationId) {
       throw new Error('Remote transcript page identity mismatch')
     }
+    // This probe has no approval UI. Never ACK a page that still contains
+    // pending questions, or the remote Agent could lose an unresolved request.
+    if (page.pendingQuestions?.length) {
+      throw new Error('Remote transcript contains pending questions that require explicit approval')
+    }
     const pending = page.events.filter(event => BigInt(event.sequence) > BigInt(cursor.lastAppliedSequence))
     if (pending.length === 0) {
       await store.updateState(identity.bindingId, identity.operationId, page.state)
