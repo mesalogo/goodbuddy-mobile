@@ -3,7 +3,6 @@ import {
   ActivityIndicator,
   AppState,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -33,6 +32,7 @@ import {
 import { assertStartIdentity, needsRemoteSync, syncRemotePrompt } from './src/probe/remote-prompt'
 import { createHttpRemotePromptTransport } from './src/probe/transport'
 import { DirectChatPanel } from './src/probe/DirectChatPanel'
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context'
 
 type PickedAsset = { uri: string; name: string; mimeType?: string | null; size?: number | null }
 const remoteBaseUrl = process.env.EXPO_PUBLIC_AGENT_BASE_URL
@@ -247,21 +247,14 @@ export default function App() {
   }
 
   return (
-    <View style={styles.root}>
-      <StatusBar style="dark" />
-      <ScrollView contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled">
-        <View style={styles.container}>
-          <Text style={styles.eyebrow}>GOODBUDDY MOBILE · ENGINEERING PROBE</Text>
-          <Text style={styles.title}>Native baseline</Text>
-          <Text style={styles.description}>
-            Expo SDK 57 · React Native 0.86 · TypeScript · Zod · Expo SQLite
-          </Text>
-          <Text style={styles.note}>
-            The Mock Remote Agent owns probe prompt execution and its semantic transcript. This device stores only the local conversation projection and the durable replay/ACK cursor.
-          </Text>
-
-          <DirectChatPanel />
-
+    <SafeAreaProvider>
+      <SafeAreaView style={styles.root}>
+        <StatusBar style="dark" />
+        <DirectChatPanel diagnostics={
+          <View style={styles.container}>
+            <Text style={styles.eyebrow}>ENGINEERING · NOT A PRODUCTION REMOTE SERVICE</Text>
+            <Text style={styles.title}>Diagnostics</Text>
+            <Text style={styles.note}>Remote execution here is a test fixture. The Agent owns execution; this device stores a local transcript and replay cursor.</Text>
           <View style={[styles.columns, wide && styles.columnsWide]}>
             <View style={styles.panel}>
               <Text style={styles.sectionTitle}>Native input</Text>
@@ -316,9 +309,10 @@ export default function App() {
           </View>
 
           <Text style={styles.footer}>Tablet layout switches to two columns at 760 dp. No production bundle identifier or signing identity is configured in this probe.</Text>
-        </View>
-      </ScrollView>
-    </View>
+          </View>
+        } />
+      </SafeAreaView>
+    </SafeAreaProvider>
   )
 }
 
