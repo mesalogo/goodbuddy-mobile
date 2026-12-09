@@ -7,7 +7,8 @@ import { createOpenAIChatCompletionsUrl } from '../model/openai-endpoint.ts'
 
 export type TurnStatus = 'streaming' | 'complete' | 'failed' | 'cancelled' | 'interrupted' | 'truncated' | 'filtered'
 export type ChatTurn = { id: string; prompt: string; answer: string; reasoning: string; status: TurnStatus; error: string | null; requestContext: RequestContext | null }
-export type Conversation = { id: string; title: string; createdAt: number; turnCount: number }
+export type Conversation = { id: string; title: string; createdAt: number; turnCount: number; projectId: string | null }
+export type LocalProject = { id:string; name:string; description:string; status:'active'|'archived'; createdAt:number; updatedAt:number; conversationCount:number }
 type SqlValue = string | number | null
 /** Narrow SQLite port. Expo and the disk-backed host test use the same SQL. */
 export interface ChatSqlite {
@@ -19,6 +20,15 @@ export interface ChatSqlite {
 export async function openChatStore(db: ChatSqlite) {
   await db.execAsync(`
     PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE IF NOT EXISTS local_projects (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 120),
+      description TEXT NOT NULL CHECK(length(description) <= 2000),
+      status TEXT NOT NULL CHECK(status IN ('active','archived')),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS direct_chat_turns (
       sequence INTEGER PRIMARY KEY AUTOINCREMENT,
       id TEXT NOT NULL UNIQUE,
@@ -33,7 +43,8 @@ export async function openChatStore(db: ChatSqlite) {
     CREATE TABLE IF NOT EXISTS direct_chat_conversations (
       id TEXT PRIMARY KEY,
       title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 120),
-      created_at INTEGER NOT NULL
+      created_at INTEGER NOT NULL,
+      project_id TEXT REFERENCES local_projects(id) ON DELETE RESTRICT
     );
     CREATE TABLE IF NOT EXISTS direct_chat_selection (
       singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
@@ -53,6 +64,10 @@ export async function openChatStore(db: ChatSqlite) {
   const columns=await db.getAllAsync<{name:string}>('PRAGMA table_info(direct_chat_turns)')
   if(!columns.some(column=>column.name==='request_context'))
     await db.execAsync('ALTER TABLE direct_chat_turns ADD COLUMN request_context TEXT')
+  const conversationColumns=await db.getAllAsync<{name:string}>('PRAGMA table_info(direct_chat_conversations)')
+  if(!conversationColumns.some(column=>column.name==='project_id'))
+    await db.execAsync('ALTER TABLE direct_chat_conversations ADD COLUMN project_id TEXT REFERENCES local_projects(id) ON DELETE RESTRICT')
+  await db.execAsync('CREATE INDEX IF NOT EXISTS direct_chat_project ON direct_chat_conversations(project_id)')
   const requireChange = (result: {changes:number}) => {
     if(result.changes !== 1) throw new Error('Chat turn is absent or no longer active')
   }
@@ -61,14 +76,43 @@ export async function openChatStore(db: ChatSqlite) {
     if (!value || value.length > 120) throw new Error('Conversation title must be 1–120 characters')
     return value
   }
+  const projectFields=(name:string,description:string)=>{
+    const n=name.trim(), d=description.trim()
+    if(!n||n.length>120||d.length>2000)throw new Error('Invalid project name or description')
+    return [n,d] as const
+  }
+  const projectChange=(result:{changes:number})=>{
+    if(result.changes!==1)throw new Error('Project or conversation is unavailable, or target project is archived')
+  }
   return {
+    projects:()=>db.getAllAsync<LocalProject>(`SELECT p.id,p.name,p.description,p.status,p.created_at AS createdAt,p.updated_at AS updatedAt,COUNT(c.id) AS conversationCount
+      FROM local_projects p LEFT JOIN direct_chat_conversations c ON c.project_id=p.id
+      GROUP BY p.id ORDER BY p.status ASC,p.updated_at DESC,p.rowid DESC`),
+    async createProject(id:string,name:string,description:string){
+      if(!id.trim())throw new Error('Project ID is required')
+      const [n,d]=projectFields(name,description)
+      const now=Date.now()
+      projectChange(await db.runAsync("INSERT INTO local_projects(id,name,description,status,created_at,updated_at) VALUES(?,?,?,'active',?,?)",id,n,d,now,now))
+    },
+    async updateProject(id:string,name:string,description:string){
+      const [n,d]=projectFields(name,description)
+      projectChange(await db.runAsync('UPDATE local_projects SET name=?,description=?,updated_at=? WHERE id=?',n,d,Date.now(),id))
+    },
+    async setProjectArchived(id:string,archived:boolean){
+      projectChange(await db.runAsync('UPDATE local_projects SET status=?,updated_at=? WHERE id=?',archived?'archived':'active',Date.now(),id))
+    },
+    async setConversationProject(id:string,projectId:string|null){
+      // Atomic membership change. Archival never deletes or moves existing chats.
+      projectChange(await db.runAsync(`UPDATE direct_chat_conversations SET project_id=?
+        WHERE id=? AND (? IS NULL OR EXISTS(SELECT 1 FROM local_projects WHERE id=? AND status='active'))`,projectId,id,projectId,projectId))
+    },
     conversations: () => db.getAllAsync<Conversation>(
-      `SELECT c.id,c.title,c.created_at AS createdAt,COUNT(t.id) AS turnCount
+      `SELECT c.id,c.title,c.created_at AS createdAt,c.project_id AS projectId,COUNT(t.id) AS turnCount
        FROM direct_chat_conversations c LEFT JOIN direct_chat_turns t ON t.conversation_id = c.id
        GROUP BY c.id ORDER BY c.created_at DESC,c.rowid DESC`),
-    async createConversation(id:string,title:string) {
+    async createConversation(id:string,title:string,projectId:string|null=null) {
       if (!id.trim()) throw new Error('Conversation ID is required')
-      requireChange(await db.runAsync('INSERT INTO direct_chat_conversations(id,title,created_at) VALUES(?,?,?)',id,validTitle(title),Date.now()))
+      projectChange(await db.runAsync(`INSERT INTO direct_chat_conversations(id,title,created_at,project_id) SELECT ?,?,?,? WHERE ? IS NULL OR EXISTS(SELECT 1 FROM local_projects WHERE id=? AND status='active')`,id,validTitle(title),Date.now(),projectId,projectId,projectId))
     },
     async renameConversation(id:string,title:string) {
       requireChange(await db.runAsync('UPDATE direct_chat_conversations SET title = ? WHERE id = ?',validTitle(title),id))

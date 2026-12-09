@@ -6,7 +6,7 @@ import * as SQLite from 'expo-sqlite'
 import * as DocumentPicker from 'expo-document-picker'
 import * as Sharing from 'expo-sharing'
 import { File } from 'expo-file-system'
-import { openChatStore, runStoredChat, type ChatStore, type ChatTurn, type Conversation } from './direct-chat-store'
+import { openChatStore, runStoredChat, type ChatStore, type ChatTurn, type Conversation, type LocalProject } from './direct-chat-store'
 
 import { openModelProfiles, type ModelProfiles } from '../model/model-profiles'
 import { nativeProfileSecrets } from '../model/native-profile-secrets'
@@ -19,7 +19,7 @@ import { canIncludeMaterial, MAX_CONTEXT_MATERIAL_BYTES, MAX_CONTEXT_MATERIAL_CO
 
 const fetcher: typeof fetch = (url,init) => expoFetch(String(url),init)
 
-type Page='conversations'|'chat'|'materials'|'models'|'diagnostics'
+type Page='projects'|'conversations'|'chat'|'materials'|'models'|'diagnostics'
 const pages: {id:Page;label:string}[]=[
   {id:'conversations',label:'Chats'},{id:'chat',label:'Chat'},{id:'materials',label:'Materials'},{id:'models',label:'Models'}
 ]
@@ -52,7 +52,17 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
 
   const [store,setStore]=useState<ChatStore|null>(null)
   const [conversations,setConversations]=useState<Conversation[]>([])
+  const [projects,setProjects]=useState<LocalProject[]>([])
+  const [projectFilter,setProjectFilter]=useState<{kind:'all'}|{kind:'independent'}|{kind:'project';id:string}>({kind:'all'})
+  const [editingProject,setEditingProject]=useState<string|null>(null)
+  const [projectName,setProjectName]=useState('')
+  const [projectDescription,setProjectDescription]=useState('')
+  const [projectStatus,setProjectStatus]=useState('')
+  const filteredProject=projectFilter.kind==='project'?projects.find(p=>p.id===projectFilter.id):undefined
+  const visibleConversations=conversations.filter(c=>projectFilter.kind==='all'||(projectFilter.kind==='independent'?c.projectId===null:c.projectId===projectFilter.id))
+
   const [conversationId,setConversationId]=useState('')
+  const currentProject=projects.find(p=>p.id===conversations.find(c=>c.id===conversationId)?.projectId)
   const [title,setTitle]=useState('')
   const drafts=useRef(new Map<string,string>())
   const [turns,setTurns]=useState<ChatTurn[]>([])
@@ -121,11 +131,12 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       await next.selectConversation(selected)
       const rows=await next.list(selected)
       const files=await localFiles.list(selected)
+      const projectRows=await next.projects()
       await refreshProfiles(models,isAlive)
       if(!isAlive()){await db.closeAsync();return}
       database.current=db
       setProfileStore(models);setMaterialStore(localFiles);setMaterials(files);setSelectedMaterialIds([]);setIncludeHistory(true);setPreview(null);setMaterialText('');setMaterialStatus('')
-      setConversations(list);setConversationId(selected)
+      setProjects(projectRows);setConversations(list);setConversationId(selected)
       setTitle(list.find(c=>c.id===selected)!.title)
       setPrompt(drafts.current.get(selected) ?? '')
       setTurns(rows);setStore(next)
@@ -177,7 +188,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       let selected=conversationId
       if(action==='new'){
         selected=Crypto.randomUUID()
-        await store.createConversation(selected,'New conversation')
+        await store.createConversation(selected,'New conversation',projectFilter.kind==='project'?projectFilter.id:null)
       } else if(action==='select'){
         selected=id!
       } else {
@@ -187,13 +198,42 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       const list=await store.conversations()
       const rows=await store.list(selected)
       const files=await materialStore.list(selected)
+      const projectRows=await store.projects()
       if(mounted.current){
-        setConversations(list);setConversationId(selected)
+        setProjects(projectRows);setConversations(list);setConversationId(selected)
         setTitle(list.find(c=>c.id===selected)!.title)
         setTurns(rows);setMaterials(files);setSelectedMaterialIds([]);setIncludeHistory(true);setPreview(null);setMaterialText('');setMaterialStatus('');setPrompt(drafts.current.get(selected) ?? '')
         if(action!=='rename'){followLatest.current=true;setPage('chat')}
       }
     })().catch(()=>{if(mounted.current)setError('Unable to change conversation; reopen storage to read the saved state')})
+      .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
+    pending.current=run
+  }
+
+  const resetProjectForm=()=>{setEditingProject(null);setProjectName('');setProjectDescription('')}
+  const editProject=(project:LocalProject)=>{
+    setEditingProject(project.id);setProjectName(project.name);setProjectDescription(project.description)
+    setProjectStatus('');scroll.current?.scrollTo({y:0,animated:true})
+  }
+  const changeProject=(action:'save'|'archive'|'restore'|'move',id:string|null=null)=>{
+    if(!store||busy||active.current||reopening.current)return
+    if(action==='move'&&!conversationId)return
+    reopening.current=true;setBusy(true);setError('');setProjectStatus('')
+    const run=(async()=>{
+      if(action==='save'){
+        if(editingProject)await store.updateProject(editingProject,projectName,projectDescription)
+        else await store.createProject(Crypto.randomUUID(),projectName,projectDescription)
+        if(mounted.current){resetProjectForm();setProjectStatus('Project saved.')}
+      }else if(action==='move'){
+        await store.setConversationProject(conversationId,id)
+        if(mounted.current){setProjectStatus(id?'Current conversation moved to project.':'Current conversation is independent.')}
+      }else{
+        await store.setProjectArchived(id!,action==='archive')
+        if(mounted.current)setProjectStatus(action==='archive'?'Project archived. Existing conversations remain available.':'Project restored.')
+      }
+      const [nextProjects,nextConversations]=await Promise.all([store.projects(),store.conversations()])
+      if(mounted.current){setProjects(nextProjects);setConversations(nextConversations)}
+    })().catch(()=>{if(mounted.current)setError('Unable to change project; reopen storage to read saved state')})
       .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
     pending.current=run
   }
@@ -345,7 +385,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     <View style={styles.topbar}>
       <View style={{flex:1,minWidth:0,gap:3}}>
         <Text style={styles.brand}>GoodBuddy</Text>
-        <Text style={styles.subtitle} numberOfLines={1}>{currentTitle}</Text>
+        <Text style={styles.subtitle} numberOfLines={1}>{currentProject?currentProject.name+' · ':''}{currentTitle}</Text>
       </View>
       <Pressable accessibilityRole="button" accessibilityLabel="Open diagnostics" style={styles.smallButton} onPress={()=>navigate('diagnostics')}><Text style={styles.navText}>Diagnostics</Text></Pressable>
     </View>
@@ -367,12 +407,46 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           onContentSizeChange={()=>{if(page==='chat'&&followLatest.current)scroll.current?.scrollToEnd({animated:false})}}>
           {page==='conversations'&&<>
     <Text style={styles.heading}>Conversations</Text>
-    <Pressable accessibilityRole="button" disabled={busy||!store} style={styles.secondary} onPress={()=>changeConversation('new')}><Text>New conversation</Text></Pressable>
-    {conversations.map(c=><Pressable key={c.id} accessibilityRole="button" accessibilityState={{selected:c.id===conversationId,disabled:busy}} disabled={busy} style={[styles.secondary,c.id===conversationId&&styles.selected]} onPress={()=>changeConversation('select',c.id)}><Text>{c.title} · {c.turnCount} turn(s)</Text></Pressable>)}
+    <Pressable accessibilityRole="button" accessibilityLabel="Manage projects" style={styles.secondary} onPress={()=>navigate('projects')}><Text>Projects · {projects.length}</Text></Pressable>
+    <View style={styles.scopeRow}>
+      <Pressable accessibilityRole="button" accessibilityState={{selected:projectFilter.kind==='all'}} disabled={busy} style={[styles.smallButton,projectFilter.kind==='all'&&styles.selected]} onPress={()=>setProjectFilter({kind:'all'})}><Text>All chats</Text></Pressable>
+      <Pressable accessibilityRole="button" accessibilityState={{selected:projectFilter.kind==='independent'}} disabled={busy} style={[styles.smallButton,projectFilter.kind==='independent'&&styles.selected]} onPress={()=>setProjectFilter({kind:'independent'})}><Text>Independent</Text></Pressable>
+    </View>
+    {filteredProject&&<View style={styles.turn}><Text style={styles.heading}>{filteredProject.name}</Text><Text style={styles.note}>{filteredProject.status} · {filteredProject.conversationCount} conversation(s)</Text><Text selectable style={styles.note}>{filteredProject.description}</Text></View>}
+    <Pressable accessibilityRole="button" disabled={busy||!store||(projectFilter.kind==='project'&&filteredProject?.status!=='active')} style={styles.secondary} onPress={()=>changeConversation('new')}><Text>{filteredProject?'New conversation in project':'New conversation'}</Text></Pressable>
+    {!visibleConversations.length&&<Text style={styles.note}>No conversations in this view.</Text>}
+    {visibleConversations.map(c=><Pressable key={c.id} accessibilityRole="button" accessibilityState={{selected:c.id===conversationId,disabled:busy}} disabled={busy} style={[styles.secondary,c.id===conversationId&&styles.selected]} onPress={()=>changeConversation('select',c.id)}><Text>{c.title} · {c.turnCount} turn(s)</Text>{c.projectId&&<Text style={styles.note}>{projects.find(p=>p.id===c.projectId)?.name??'Project unavailable'}</Text>}</Pressable>)}
     {!!conversationId&&<View style={styles.rename}>
       <TextInput accessibilityLabel="Conversation title" style={[styles.input,{flex:1}]} maxLength={120} value={title} onChangeText={setTitle} editable={!busy}/>
       <Pressable accessibilityRole="button" disabled={busy||!title.trim()} style={styles.secondary} onPress={()=>changeConversation('rename')}><Text>Rename</Text></Pressable>
     </View>}
+          </>}
+          {page==='projects'&&<>
+            <Text style={styles.heading}>Projects</Text>
+            <Text style={styles.note}>Organize conversations around a purpose. Project membership does not share history or send other conversations' materials to the model.</Text>
+            <Text style={styles.prompt}>{editingProject?'Edit project':'Create project'}</Text>
+            <TextInput accessibilityLabel="Project name" style={styles.input} value={projectName} onChangeText={setProjectName} maxLength={120} placeholder="Project name" editable={!busy}/>
+            <TextInput accessibilityLabel="Project description" style={[styles.input,{minHeight:70}]} multiline value={projectDescription} onChangeText={setProjectDescription} maxLength={2000} placeholder="What are you trying to accomplish?" editable={!busy}/>
+            <Pressable accessibilityRole="button" disabled={busy||!store||!projectName.trim()} style={styles.secondary} onPress={()=>changeProject('save')}><Text>{editingProject?'Save project changes':'Create project'}</Text></Pressable>
+            {!!editingProject&&<Pressable accessibilityRole="button" disabled={busy} style={styles.smallButton} onPress={resetProjectForm}><Text>Cancel editing</Text></Pressable>}
+            {!!projectStatus&&<Text accessibilityLiveRegion="polite" style={styles.note}>{projectStatus}</Text>}
+            <View style={styles.turn}>
+              <Text style={styles.heading}>Current conversation</Text>
+              <Text selectable style={styles.prompt}>{currentTitle}</Text>
+              <Text style={styles.note}>{currentProject?currentProject.name+' · '+currentProject.status:'Independent conversation'}</Text>
+              {!!currentProject&&<Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>changeProject('move',null)}><Text>Remove from project</Text></Pressable>}
+            </View>
+            {projects.map(project=><View key={project.id} style={styles.turn}>
+              <Text selectable style={styles.heading}>{project.name}</Text>
+              <Text style={styles.note}>{project.status} · {project.conversationCount} conversation(s)</Text>
+              {!!project.description&&<Text selectable style={styles.answer}>{project.description}</Text>}
+              <Pressable accessibilityRole="button" accessibilityLabel={'Open project '+project.name} disabled={busy} style={styles.secondary} onPress={()=>{setProjectFilter({kind:'project',id:project.id});navigate('conversations')}}><Text>Open project</Text></Pressable>
+              {project.status==='active'&&currentProject?.id!==project.id&&!!conversationId&&<Pressable accessibilityRole="button" accessibilityLabel={'Move current conversation to '+project.name} disabled={busy} style={styles.secondary} onPress={()=>changeProject('move',project.id)}><Text>Move current conversation here</Text></Pressable>}
+              <View style={styles.scopeRow}>
+                <Pressable accessibilityRole="button" accessibilityLabel={'Edit project '+project.name} disabled={busy} style={styles.smallButton} onPress={()=>editProject(project)}><Text>Edit</Text></Pressable>
+                <Pressable accessibilityRole="button" accessibilityLabel={(project.status==='active'?'Archive project ':'Restore project ')+project.name} disabled={busy} style={styles.smallButton} onPress={()=>changeProject(project.status==='active'?'archive':'restore',project.id)}><Text>{project.status==='active'?'Archive':'Restore'}</Text></Pressable>
+              </View>
+            </View>)}
           </>}
           {page==='materials'&&<>
     <Text style={styles.heading}>Local materials and saved answers</Text>
