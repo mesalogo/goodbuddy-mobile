@@ -192,3 +192,28 @@ test('project membership moves preserve material and saved answer ownership, has
   assert.equal((await f.materials.list('a')).length,2)
   await assert.rejects(f.materials.verify('b','source'))
 }))
+
+test('read web material then explicitly use it in a request and export the resulting answer, surviving reopen',()=>fixture(async f=>{
+  const {saveWebReading}=await import('../src/probe/web-reading.ts')
+  const url='https://example.invalid/research'
+  const source=await f.materials.importFile('link','a','Shared-link.txt','text/plain',new TextEncoder().encode(url))
+  const result=await saveWebReading({store:f.materials,conversationId:'a',sourceId:'link',id:'web',confirmedUrl:url,signal:new AbortController().signal,fetcher:async()=>new Response('<main><h1>Observed result</h1><p>Source evidence: 42</p><script>not evidence</script></main>',{headers:{'content-type':'text/html'}})})
+  await f.reopen()
+  const stored=await f.materials.verify('a','web')
+  const content=new TextDecoder().decode(stored.bytes)
+  assert.match(content,/Source evidence: 42/)
+  assert.ok(content.includes(source.sha256))
+  assert.ok(!content.includes('not evidence'))
+  await runStoredChat({store:f.chat,conversationId:'a',id:'web-turn',prompt:'Use the actual source',connection,includeHistory:false,materials:{store:f.materials,ids:['web']},fetcher:async(_url,init)=>{
+    const messages=JSON.parse(init.body).messages
+    assert.equal(messages.length,1)
+    assert.equal(JSON.parse(messages[0].content).selected_materials[0].content,content)
+    return response()
+  }})
+  const exported=await f.materials.saveAnswer('result','a','web-turn')
+  await f.reopen()
+  assert.equal((await f.chat.list('a'))[0].requestContext.materials[0].sha256,result.saved.sha256)
+  assert.equal((await f.materials.verify('a','result')).row.sourceTurnId,'web-turn')
+  assert.equal(exported.kind,'answer')
+  assert.deepEqual(await f.materials.list('b'),[])
+}))

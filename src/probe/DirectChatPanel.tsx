@@ -19,6 +19,7 @@ import { canIncludeMaterial, MAX_CONTEXT_MATERIAL_BYTES, MAX_CONTEXT_MATERIAL_CO
 
 import { requireOptionalNativeModule } from 'expo'
 import { parseNativeShare,saveNativeShare,type NativeShareState,type IncomingSharePort } from './incoming-share'
+import { readablePageUrl,saveWebReading,WebReadError } from './web-reading'
 
 const incomingPort=Platform.OS==='android'?requireOptionalNativeModule<IncomingSharePort>('GoodBuddyIncomingShare'):null
 
@@ -400,6 +401,28 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
     pending.current=run
   }
+  const readSavedPage=(sourceId:string,url:string)=>{
+    if(!materialStore||!conversationId||busy||active.current||reopening.current)return
+    const controller=new AbortController()
+    active.current=controller
+    reopening.current=true
+    const timer=setTimeout(()=>controller.abort(),15000)
+    setBusy(true);setMaterialStatus('Reading web page…');setError('')
+    const run=(async()=>{
+      const result=await saveWebReading({store:materialStore,conversationId,sourceId,id:Crypto.randomUUID(),confirmedUrl:url,signal:controller.signal,fetcher,allowLoopback:__DEV__})
+      if(mounted.current){
+        setPreview(null)
+        setMaterialStatus(result.truncated?'Web text saved with source; extraction truncated.':'Web text saved with source. No model request.')
+      }
+    })().catch(error=>{
+      if(mounted.current)setMaterialStatus(error instanceof WebReadError?error.message:'Unable to verify source or save web text.')
+    }).then(async()=>{
+      const rows=await materialStore.list(conversationId)
+      if(mounted.current)setMaterials(rows)
+    }).catch(()=>{if(mounted.current)setMaterialStatus('Unable to read saved materials. Reopen storage.')})
+      .finally(()=>{clearTimeout(timer);active.current=null;reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
+    pending.current=run
+  }
   const removeMaterial=(row:MaterialRow)=>Alert.alert('Remove local copy','Remove '+row.name+' from this conversation? The original source and chat are unchanged.',[
     {text:'Cancel',style:'cancel'},{text:'Remove',style:'destructive',onPress:()=>materialAction('remove',row.id)}
   ])
@@ -444,6 +467,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   let destination='Choose a model connection'
   if(selectedProfile!==null){destination=profileInfo||'Saved connection unavailable'}
   else if(connectionReady){try{destination=new URL(baseUrl).origin+' · '+model.trim()}catch{destination='Invalid model URL'}}
+  const previewUrl=preview?readablePageUrl(preview.text,__DEV__):null
   const currentTitle=conversations.find(c=>c.id===conversationId)?.title??'Opening local workspace…'
   return <KeyboardAvoidingView style={styles.workspace} behavior={Platform.OS==='ios'?'padding':'height'}>
     <View style={styles.topbar}>
@@ -537,6 +561,8 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           </>}
           {page==='materials'&&<>
     <Text style={styles.heading}>Local materials and saved answers</Text>
+    {!!materialStatus&&<Text accessibilityLiveRegion="polite" style={styles.note}>{materialStatus}</Text>}
+    <Text style={styles.note}>To read a web page, save a single HTTPS URL, preview it, then choose Read web page.</Text>
     <Text style={styles.note}>Private app copies, up to 8 MiB per file. Not automatically sent to a model or uploaded. Only selected UTF-8 text files enter the next request. Device backup policy may apply.</Text>
     <Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('pick')}><Text>Import local file</Text></Pressable>
     <TextInput accessibilityLabel="Material text or link" value={materialText} onChangeText={setMaterialText} style={[styles.input,{minHeight:60}]} multiline maxLength={64000} placeholder="Save text or link without fetching" editable={!busy}/>
@@ -549,10 +575,16 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         {row.mimeType.startsWith('text/')&&row.size<=64000&&<Pressable accessibilityRole="button" accessibilityLabel={'Preview '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('preview',row.id)}><Text>Preview saved text</Text></Pressable>}
         <Pressable accessibilityRole="button" accessibilityLabel={'Share '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('share',row.id)}><Text>Share saved file</Text></Pressable>
       </>}
-      {preview?.id===row.id&&<Text selectable style={styles.answer}>{preview.text}</Text>}
+      {preview?.id===row.id&&<>
+        <Text selectable style={styles.answer}>{preview.text}</Text>
+        {previewUrl&&<View style={styles.turn}>
+          <Text style={styles.note}>Read this URL directly from your device. The site receives the request. No cookies, model credentials or automatic redirects; the full URL, including query parameters, is saved with the extracted text. Static UTF-8 pages only.</Text>
+          <Text selectable style={styles.note}>{previewUrl}</Text>
+          <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>readSavedPage(row.id,previewUrl)}><Text>Read web page</Text></Pressable>
+        </View>}
+      </>}
       <Pressable accessibilityRole="button" accessibilityLabel={'Remove '+row.name} disabled={busy} style={styles.secondary} onPress={()=>removeMaterial(row)}><Text>Remove local copy</Text></Pressable>
     </View>)}
-    {!!materialStatus&&<Text style={styles.note}>{materialStatus}</Text>}
           </>}
           {page==='models'&&<>
     <Text style={styles.heading}>Model connection</Text>

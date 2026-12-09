@@ -28,6 +28,7 @@
     "expo-splash-screen": "~57.0.12",
     "expo-sqlite": "~57.0.7",
     "expo-status-bar": "~57.0.1",
+    "htmlparser2": "10.0.0",
     "markdown-it": "15.0.3",
     "react": "19.2.3",
     "react-native": "0.86.3",
