@@ -19,6 +19,7 @@ import { isImageMime,MAX_IMAGE_BYTES,validateImageBytes } from '../model/image-i
 import { captureCameraMaterial,CameraMaterialError } from './camera-material'
 import { nativeCameraPort } from './native-camera-material'
 import { canTranscribe,saveVoiceTranscription,transcriptionTarget,TranscriptionError,type TranscriptionTarget } from './voice-transcription'
+import { MAX_REVISION_BYTES,type RevisionDraft } from './local-materials'
 import { MAX_VOICE_BYTES,MAX_VOICE_DURATION_MS,VOICE_MIME,VoiceMaterialError,saveVoiceMaterial,validateVoiceBytes,voiceCacheFileName,type VoicePort } from './voice-material'
 import { Paths } from 'expo-file-system'
 import { canIncludeMaterial, selectionWithinLimits, MATERIAL_LIMIT_NOTE } from './material-context'
@@ -114,6 +115,12 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const selectedImageCount=selectedMaterials.filter(row=>isImageMime(row.mimeType)).length
   const [materialText,setMaterialText]=useState('')
   const [materialStatus,setMaterialStatus]=useState('')
+  const [revisionDraft,setRevisionDraft]=useState<RevisionDraft|null>(null)
+  const [revisionText,setRevisionText]=useState('')
+  const [revisionReason,setRevisionReason]=useState('')
+  const [revisionCheck,setRevisionCheck]=useState<{id:string;message:string;text?:string}|null>(null)
+  const clearRevision=()=>{setRevisionDraft(null);setRevisionText('');setRevisionReason('')}
+  useEffect(()=>{clearRevision();setRevisionCheck(null)},[conversationId,page,materialStore])
   const [transcribeId,setTranscribeId]=useState<string|null>(null)
   const [transcribeEndpoint,setTranscribeEndpoint]=useState('')
   const [transcribeModel,setTranscribeModel]=useState('')
@@ -485,6 +492,8 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         setMaterialStatus('Markdown answer saved as a separate file.')
       }else if(action==='remove'){
         await materialStore.remove(conversationId,id!)
+        if(revisionDraft?.sourceId===id)clearRevision()
+        setRevisionCheck(null)
         setSelectedMaterialIds(ids=>ids.filter(value=>value!==id))
         setPreview(null);setMaterialStatus('Local copy removed. Original source and chat remain.')
       }else{
@@ -512,6 +521,30 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     })().catch(error=>{if(mounted.current)setMaterialStatus(error instanceof CameraMaterialError?error.message:action==='camera'?'Camera operation did not finish. Check saved materials before trying again.':'File operation failed. Check file availability, size, or pending cleanup.')})
       .then(async()=>{const rows=await materialStore.list(conversationId);if(mounted.current)setMaterials(rows)})
       .catch(()=>{if(mounted.current)setMaterialStatus('Unable to read local file list; reopen storage.')})
+      .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
+    pending.current=run
+  }
+  const revisionAction=(action:'prepare'|'save'|'source',row:MaterialRow)=>{
+    if(!materialStore||!conversationId||busy||active.current||reopening.current||row.conversationId!==conversationId)return
+    if(action==='save'&&(!revisionDraft||revisionDraft.sourceId!==row.id||revisionDraft.sourceSha256!==row.sha256))return
+    reopening.current=true;setBusy(true);setError('');setMaterialStatus('')
+    const run=(async()=>{
+      await voicePort?.stopPlayback()
+      if(action==='prepare'){
+        const draft=await materialStore.prepareRevision(conversationId,row.id)
+        if(mounted.current){setRevisionDraft(draft);setRevisionText(draft.text);setRevisionReason('')}
+      }else if(action==='source'){
+        const source=await materialStore.revisionSource(conversationId,row.id)
+        if(mounted.current)setRevisionCheck(source.status==='verified'
+          ?{id:row.id,message:'Direct source verified: '+source.row.name,text:new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(source.bytes)}
+          :{id:row.id,message:source.status==='missing'?'Direct source is no longer available. The recorded ID and hash remain.':'Direct source integrity does not match the recorded hash.'})
+      }else{
+        const result=await materialStore.saveRevision({id:Crypto.randomUUID(),conversationId,sourceId:row.id,sourceSha256:revisionDraft!.sourceSha256,text:revisionText,reason:revisionReason})
+        const verified=await materialStore.verify(conversationId,result.id)
+        const rows=await materialStore.list(conversationId)
+        if(mounted.current){setMaterials(rows);clearRevision();setRevisionCheck(null);setPreview({id:result.id,text:new TextDecoder('utf-8',{fatal:true}).decode(verified.bytes)});setMaterialStatus('Revision saved as a separate material. Original unchanged. Nothing sent to a model.')}
+      }
+    })().catch(()=>{if(mounted.current)setMaterialStatus('Revision operation failed. Check source integrity, changed text, reason and the 64000-byte limit.')})
       .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
     pending.current=run
   }
@@ -572,7 +605,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       {text:'Send audio',onPress:()=>transcribeSavedVoice(row,target)}
     ])
   }
-  const removeMaterial=(row:MaterialRow)=>Alert.alert('Remove local copy','Remove '+row.name+' from this conversation? The original source and chat are unchanged.',[
+  const removeMaterial=(row:MaterialRow)=>Alert.alert('Remove local copy','Remove '+row.name+' from this conversation? The original external source and chat are unchanged. Saved revisions remain, but their direct source may become unavailable.',[
     {text:'Cancel',style:'cancel'},{text:'Remove',style:'destructive',onPress:()=>materialAction('remove',row.id)}
   ])
 
@@ -727,10 +760,24 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     <Pressable accessibilityRole="button" disabled={busy||!materialStore||!materialText.trim()} style={styles.secondary} onPress={()=>materialAction('note')}><Text>Save text or link</Text></Pressable>
     {materials.map(row=><View key={row.id} style={styles.turn}>
       <Text selectable style={styles.prompt}>{row.name}</Text>
-      <Text style={styles.note}>{row.kind==='answer'?'Saved answer':'Imported material'} · {row.mimeType} · {row.size} bytes · {row.state}</Text>
+      <Text style={styles.note}>{row.revisionSourceId?'User revision':row.kind==='answer'?'Saved answer':'Imported material'} · {row.mimeType} · {row.size} bytes · {row.state}</Text>
       {row.state==='ready'&&<>
         {canIncludeMaterial(row)&&<Pressable accessibilityRole="checkbox" accessibilityState={{checked:selectedMaterialIds.includes(row.id)}} accessibilityLabel={'Use '+row.name+' in next request'} disabled={busy} style={[styles.secondary,selectedMaterialIds.includes(row.id)&&styles.selected]} onPress={()=>toggleMaterial(row)}><Text>{selectedMaterialIds.includes(row.id)?'Selected for next request':'Use in next request'}</Text></Pressable>}
         {row.mimeType.startsWith('text/')&&row.size<=64000&&<Pressable accessibilityRole="button" accessibilityLabel={'Preview '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('preview',row.id)}><Text>Preview saved text</Text></Pressable>}
+        {row.mimeType.startsWith('text/')&&row.size>0&&row.size<=MAX_REVISION_BYTES&&<Pressable accessibilityRole="button" accessibilityLabel={'Revise '+row.name} disabled={busy||!!revisionDraft} style={styles.secondary} onPress={()=>revisionAction('prepare',row)}><Text>Create revision</Text></Pressable>}
+        {revisionDraft?.sourceId===row.id&&<View style={styles.turn}>
+          <Text selectable style={styles.note}>Source: {revisionDraft.sourceName} · SHA-256 {revisionDraft.sourceSha256}</Text>
+          <Text style={styles.note}>Edit a copy, not the original. Earlier generated text may contain source metadata; it remains intact in the original file. A new source record is added separately. Draft changes are not saved until you choose Save revision.</Text>
+          <TextInput accessibilityLabel="Revision text" value={revisionText} onChangeText={setRevisionText} multiline maxLength={MAX_REVISION_BYTES} editable={!busy} style={[styles.input,{minHeight:120,textAlignVertical:'top'}]}/>
+          <TextInput accessibilityLabel="Revision reason" value={revisionReason} onChangeText={setRevisionReason} multiline maxLength={1024} editable={!busy} style={styles.input} placeholder="What changed, and why?"/>
+          <Pressable accessibilityRole="button" disabled={busy||!revisionText.trim()||revisionText===revisionDraft.text||!revisionReason.trim()} style={styles.secondary} onPress={()=>revisionAction('save',row)}><Text>Save revision</Text></Pressable>
+          <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={clearRevision}><Text>Discard revision draft</Text></Pressable>
+        </View>}
+        {row.revisionSourceId&&<View style={styles.turn}>
+          <Text selectable style={styles.note}>Direct source ID: {row.revisionSourceId} · SHA-256 {row.revisionSourceSha256}</Text>
+          <Pressable accessibilityRole="button" accessibilityLabel={'Check source '+row.name} disabled={busy} style={styles.secondary} onPress={()=>revisionAction('source',row)}><Text>Check direct source</Text></Pressable>
+          {revisionCheck?.id===row.id&&<><Text style={styles.note}>{revisionCheck.message}</Text>{revisionCheck.text!==undefined&&<Text selectable style={styles.answer}>{revisionCheck.text}</Text>}</>}
+        </View>}
         {isImageMime(row.mimeType)&&row.size<=MAX_IMAGE_BYTES&&<Pressable accessibilityRole="button" accessibilityLabel={'Preview '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('preview',row.id)}><Text>Preview saved image</Text></Pressable>}
         {voicePort&&row.mimeType===VOICE_MIME&&row.size<=MAX_VOICE_BYTES&&<Pressable accessibilityRole="button" accessibilityLabel={'Play '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('play',row.id)}><Text>Play saved voice note</Text></Pressable>}
         {canTranscribe(row)&&<Pressable accessibilityRole="button" accessibilityLabel={'Transcribe '+row.name} disabled={busy} style={styles.secondary} onPress={()=>{setTranscribeKey('');setTranscribeId(row.id)}}><Text>Transcribe saved audio</Text></Pressable>}

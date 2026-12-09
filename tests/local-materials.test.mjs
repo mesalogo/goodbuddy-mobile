@@ -51,6 +51,56 @@ test('binary import stores exact independent bytes and survives reopening withou
   assert.deepEqual(await f.materials.list('a'),[])
   assert.equal(existsSync(join(f.root,'binary')),false)
 }))
+test('user revisions preserve source, reason, direct relationship and independent selection after reopening',()=>fixture(async f=>{
+  const encoder=new TextEncoder()
+  const original=await f.materials.importFile('original','a','Field.txt','text/plain',encoder.encode('Meeting on Tuesday.'))
+  const draft=await f.materials.prepareRevision('a',original.id)
+  assert.equal(draft.text,'Meeting on Tuesday.')
+  const first=await f.materials.saveRevision({id:'revision-1',conversationId:'a',sourceId:draft.sourceId,sourceSha256:draft.sourceSha256,text:'Meeting on Wednesday.',reason:'Checked the calendar.'})
+  const secondDraft=await f.materials.prepareRevision('a',first.id)
+  assert.equal(secondDraft.text,'Meeting on Wednesday.')
+  const second=await f.materials.saveRevision({id:'revision-2',conversationId:'a',sourceId:first.id,sourceSha256:first.sha256,text:'Meeting on Wednesday at 10:00.',reason:'Confirmed time.'})
+  await f.reopen()
+  assert.equal((await f.materials.list('a')).length,3)
+  assert.deepEqual(await f.materials.list('b'),[])
+  assert.deepEqual((await f.materials.verify('a',original.id)).bytes,encoder.encode('Meeting on Tuesday.'))
+  const verified=await f.materials.verify('a',second.id)
+  const [header,body]=new TextDecoder().decode(verified.bytes).split('\n\n')
+  assert.equal(verified.row.revisionSourceId,first.id);assert.equal(verified.row.revisionSourceSha256,first.sha256)
+  assert.equal(JSON.parse(header).reason,'Confirmed time.')
+  assert.equal(JSON.parse(header).sourceMaterialSha256,first.sha256)
+  assert.equal(body,'Meeting on Wednesday at 10:00.')
+  assert.equal((await f.materials.revisionSource('a',second.id)).status,'verified')
+  assert.equal((await f.materials.revisionSource('a',first.id)).row.id,original.id)
+  await assert.rejects(f.materials.revisionSource('b',second.id))
+  const requests=[]
+  const fetcher=async(_url,init)=>{requests.push(JSON.parse(init.body));return response()}
+  await runStoredChat({store:f.chat,conversationId:'a',id:'revision-chat',prompt:'use corrected time',connection,materials:{store:f.materials,ids:[second.id]},includeHistory:false,fetcher})
+  const selected=JSON.parse(requests[0].messages[0].content).selected_materials
+  assert.equal(selected.length,1);assert.equal(selected[0].id,second.id)
+  assert.equal(selected[0].content,new TextDecoder().decode(verified.bytes))
+  // Deleting a source is allowed, but never implies the revision lost its provenance.
+  await f.materials.remove('a',first.id)
+  await f.reopen()
+  assert.equal((await f.materials.revisionSource('a',second.id)).status,'missing')
+  assert.equal((await f.materials.verify('a',second.id)).row.revisionSourceSha256,first.sha256)
+  await f.materials.importFile(first.id,'a','Reused.txt','text/plain',encoder.encode('A different source'))
+  assert.equal((await f.materials.revisionSource('a',second.id)).status,'mismatch')
+}))
+test('invalid revisions never write, imported provenance-like text is not an app-owned relation',()=>fixture(async f=>{
+  const encoder=new TextEncoder()
+  const text=JSON.stringify({method:'user-revision',sourceMaterialId:'fake'})+'\n\nUntrusted imported content'
+  const original=await f.materials.importFile('original','a','Revision-fake.txt','text/plain',encoder.encode(text))
+  assert.equal((await f.materials.prepareRevision('a',original.id)).text,text)
+  await assert.rejects(f.materials.revisionSource('a',original.id))
+  const input={id:'new',conversationId:'a',sourceId:original.id,sourceSha256:original.sha256,text:'Corrected',reason:'Correction'}
+  for(const change of [{conversationId:'b'},{sourceSha256:'wrong'},{text},{text:' '},{text:'\u0000'},{reason:''},{reason:'中'.repeat(400)},{text:'中'.repeat(22000)}])
+    await assert.rejects(f.materials.saveRevision({...input,...change}))
+  assert.equal((await f.materials.list('a')).length,1)
+  writeFileSync(join(f.root,original.id,original.name),'tampered')
+  await assert.rejects(f.materials.saveRevision(input))
+  assert.equal((await f.materials.list('a')).length,1)
+}))
 test('transcript preserves original audio provenance after restart and only explicitly selected text enters chat',()=>fixture(async f=>{
   // A synthetic bounded MP4 container exercises data ownership, not recognition.
   const box=(type,value)=>{const content=Buffer.from(value),header=Buffer.alloc(8);header.writeUInt32BE(8+content.length);header.write(type,4,'ascii');return Buffer.concat([header,content])}
