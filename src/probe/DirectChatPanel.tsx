@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { View, Text, TextInput, Pressable, StyleSheet, Alert, ScrollView, KeyboardAvoidingView, Platform, BackHandler, useWindowDimensions, Keyboard, Linking, AppState } from 'react-native'
+import { View, Text, TextInput, Pressable, StyleSheet, Alert, ScrollView, KeyboardAvoidingView, Platform, BackHandler, useWindowDimensions, Keyboard, Linking, AppState, Image } from 'react-native'
 import { fetch as expoFetch } from 'expo/fetch'
 import * as Crypto from 'expo-crypto'
 import * as SQLite from 'expo-sqlite'
@@ -15,7 +15,9 @@ import { DirectChatError } from '../model/direct-chat'
 import { MarkdownAnswer } from './MarkdownAnswer'
 import { openLocalMaterials, type LocalMaterials, type MaterialRow } from './local-materials'
 import { boundedRead, materialFile, nativeMaterialFiles } from './native-material-files'
-import { isImageMime } from '../model/image-input'
+import { isImageMime,MAX_IMAGE_BYTES,validateImageBytes } from '../model/image-input'
+import { captureCameraMaterial,CameraMaterialError } from './camera-material'
+import { nativeCameraPort } from './native-camera-material'
 import { canIncludeMaterial, selectionWithinLimits, MATERIAL_LIMIT_NOTE } from './material-context'
 
 import { requireOptionalNativeModule } from 'expo'
@@ -96,7 +98,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const selectedImageCount=selectedMaterials.filter(row=>isImageMime(row.mimeType)).length
   const [materialText,setMaterialText]=useState('')
   const [materialStatus,setMaterialStatus]=useState('')
-  const [preview,setPreview]=useState<{id:string;text:string}|null>(null)
+  const [preview,setPreview]=useState<({id:string;text:string}|{id:string;uri:string})|null>(null)
   const [prompt,setPrompt]=useState('')
   const [busy,setBusy]=useState(false)
   const [error,setError]=useState('')
@@ -362,7 +364,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     pending.current=run
   }
 
-  const materialAction=(action:'pick'|'note'|'answer'|'preview'|'share'|'remove',id?:string)=>{
+  const materialAction=(action:'pick'|'camera'|'note'|'answer'|'preview'|'share'|'remove',id?:string)=>{
     if(!materialStore||!conversationId||busy||active.current||reopening.current)return
     reopening.current=true
     setBusy(true);setMaterialStatus('');setError('')
@@ -374,6 +376,13 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         const bytes=await boundedRead(new File(asset.uri))
         await materialStore.importFile(Crypto.randomUUID(),conversationId,asset.name,asset.mimeType??'application/octet-stream',bytes)
         setMaterialStatus('Local copy saved and verified.')
+      }else if(action==='camera'){
+        if(Platform.OS!=='android')return
+        const result=await captureCameraMaterial({port:nativeCameraPort,store:materialStore,conversationId,id:Crypto.randomUUID()})
+        if(result.kind==='denied'){setMaterialStatus('Camera permission not granted. Enable it in system settings to take a photo.');return}
+        if(result.kind==='canceled'){setMaterialStatus(result.cleanupPending?'Camera canceled. No material saved; temporary camera cache cleanup pending.':'Camera canceled. No material saved.');return}
+        setPreview({id:result.row.id,uri:materialFile(result.row.id,result.row.name).uri})
+        setMaterialStatus(result.cleanupPending?'Photo saved and verified; temporary camera cache cleanup pending. No model request.':'Photo saved and verified locally. No model request.')
       }else if(action==='note'){
         if(!materialText.trim())return
         await materialStore.importFile(Crypto.randomUUID(),conversationId,'Material.txt','text/plain',new TextEncoder().encode(materialText))
@@ -388,8 +397,13 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       }else{
         const {row,bytes}=await materialStore.verify(conversationId,id!)
         if(action==='preview'){
-          if(!row.mimeType.startsWith('text/')||bytes.byteLength>64000)throw new Error('Preview unavailable')
-          setPreview({id:row.id,text:new TextDecoder('utf-8',{fatal:true}).decode(bytes)})
+          if(isImageMime(row.mimeType)){
+            validateImageBytes(bytes,row.mimeType)
+            setPreview({id:row.id,uri:materialFile(row.id,row.name).uri})
+          }else{
+            if(!row.mimeType.startsWith('text/')||bytes.byteLength>64000)throw new Error('Preview unavailable')
+            setPreview({id:row.id,text:new TextDecoder('utf-8',{fatal:true}).decode(bytes)})
+          }
           setMaterialStatus('Saved file verified.')
         }else{
           if(!await Sharing.isAvailableAsync())throw new Error('Sharing unavailable')
@@ -397,7 +411,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           setMaterialStatus('Share sheet closed. Delivery to another app is not verified.')
         }
       }
-    })().catch(()=>{if(mounted.current)setMaterialStatus('File operation failed. Check file availability, size, or pending cleanup.')})
+    })().catch(error=>{if(mounted.current)setMaterialStatus(error instanceof CameraMaterialError?error.message:action==='camera'?'Camera operation did not finish. Check saved materials before trying again.':'File operation failed. Check file availability, size, or pending cleanup.')})
       .then(async()=>{const rows=await materialStore.list(conversationId);if(mounted.current)setMaterials(rows)})
       .catch(()=>{if(mounted.current)setMaterialStatus('Unable to read local file list; reopen storage.')})
       .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
@@ -469,7 +483,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   let destination='Choose a model connection'
   if(selectedProfile!==null){destination=profileInfo||'Saved connection unavailable'}
   else if(connectionReady){try{destination=new URL(baseUrl).origin+' · '+model.trim()}catch{destination='Invalid model URL'}}
-  const previewUrl=preview?readablePageUrl(preview.text,__DEV__):null
+  const previewUrl=preview&&'text' in preview?readablePageUrl(preview.text,__DEV__):null
   const currentTitle=conversations.find(c=>c.id===conversationId)?.title??'Opening local workspace…'
   return <KeyboardAvoidingView style={styles.workspace} behavior={Platform.OS==='ios'?'padding':'height'}>
     <View style={styles.topbar}>
@@ -567,6 +581,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     <Text style={styles.note}>To read a web page, save a single HTTPS URL, preview it, then choose Read web page.</Text>
     <Text style={styles.note}>Private app copies, up to 8 MiB per file. Not automatically sent to a model or uploaded. Selected UTF-8 text and PNG/JPEG images can enter the next request. Images require a vision-capable model; original metadata is included. Device backup policy may apply.</Text>
     <Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('pick')}><Text>Import local file</Text></Pressable>
+    {Platform.OS==='android'&&<Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('camera')}><Text>Take photo</Text></Pressable>}
     <TextInput accessibilityLabel="Material text or link" value={materialText} onChangeText={setMaterialText} style={[styles.input,{minHeight:60}]} multiline maxLength={64000} placeholder="Save text or link without fetching" editable={!busy}/>
     <Pressable accessibilityRole="button" disabled={busy||!materialStore||!materialText.trim()} style={styles.secondary} onPress={()=>materialAction('note')}><Text>Save text or link</Text></Pressable>
     {materials.map(row=><View key={row.id} style={styles.turn}>
@@ -575,10 +590,11 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       {row.state==='ready'&&<>
         {canIncludeMaterial(row)&&<Pressable accessibilityRole="checkbox" accessibilityState={{checked:selectedMaterialIds.includes(row.id)}} accessibilityLabel={'Use '+row.name+' in next request'} disabled={busy} style={[styles.secondary,selectedMaterialIds.includes(row.id)&&styles.selected]} onPress={()=>toggleMaterial(row)}><Text>{selectedMaterialIds.includes(row.id)?'Selected for next request':'Use in next request'}</Text></Pressable>}
         {row.mimeType.startsWith('text/')&&row.size<=64000&&<Pressable accessibilityRole="button" accessibilityLabel={'Preview '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('preview',row.id)}><Text>Preview saved text</Text></Pressable>}
+        {isImageMime(row.mimeType)&&row.size<=MAX_IMAGE_BYTES&&<Pressable accessibilityRole="button" accessibilityLabel={'Preview '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('preview',row.id)}><Text>Preview saved image</Text></Pressable>}
         <Pressable accessibilityRole="button" accessibilityLabel={'Share '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('share',row.id)}><Text>Share saved file</Text></Pressable>
       </>}
       {preview?.id===row.id&&<>
-        <Text selectable style={styles.answer}>{preview.text}</Text>
+        {'text' in preview?<Text selectable style={styles.answer}>{preview.text}</Text>:<Image accessibilityLabel={'Saved image '+row.name} source={{uri:preview.uri}} resizeMode="contain" resizeMethod="resize" style={{width:'100%',height:240}} onError={()=>setMaterialStatus('Saved image could not be displayed.')}/>}
         {previewUrl&&<View style={styles.turn}>
           <Text style={styles.note}>Read this URL directly from your device. The site receives the request. No cookies, model credentials or automatic redirects; the full URL, including query parameters, is saved with the extracted text. Static UTF-8 pages only.</Text>
           <Text selectable style={styles.note}>{previewUrl}</Text>

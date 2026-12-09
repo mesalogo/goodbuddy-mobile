@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openChatStore, runStoredChat } from '../src/probe/direct-chat-store.ts'
 import { openLocalMaterials, MAX_LOCAL_FILE_BYTES, safeFileName } from '../src/probe/local-materials.ts'
+import { captureCameraMaterial } from '../src/probe/camera-material.ts'
 
 async function fixture(fn){
   const dir=mkdtempSync(join(tmpdir(),'gb-materials-'))
@@ -48,6 +49,27 @@ test('binary import stores exact independent bytes and survives reopening withou
   await f.reopen()
   assert.deepEqual(await f.materials.list('a'),[])
   assert.equal(existsSync(join(f.root,'binary')),false)
+}))
+test('captured photo stays in its original conversation after restart and is transmitted only when explicitly selected',()=>fixture(async f=>{
+  const bytes=new Uint8Array(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC','base64'))
+  let cleaned=0
+  const result=await captureCameraMaterial({conversationId:'a',id:'captured',store:f.materials,port:{
+    async requestPermission(){return true},
+    async capture(){return {canceled:false,assets:[{type:'image',uri:'synthetic-camera-cache'}]}},
+    open(){return {async read(){return bytes}}},
+    async cleanup(){cleaned++}
+  }})
+  assert.equal(result.kind,'saved');assert.equal(cleaned,1)
+  await f.reopen()
+  assert.deepEqual((await f.materials.verify('a','captured')).bytes,bytes)
+  assert.deepEqual(await f.materials.list('b'),[])
+  const requests=[]
+  const fetcher=async(_url,init)=>{requests.push(JSON.parse(init.body));return response()}
+  await runStoredChat({store:f.chat,conversationId:'a',id:'without-photo',prompt:'ordinary question',connection,materials:{store:f.materials,ids:[]},includeHistory:false,fetcher})
+  assert.deepEqual(requests[0].messages,[{role:'user',content:'ordinary question'}])
+  await runStoredChat({store:f.chat,conversationId:'a',id:'with-photo',prompt:'inspect photo',connection,materials:{store:f.materials,ids:['captured']},includeHistory:false,fetcher})
+  assert.equal(requests[1].messages[0].content[2].image_url.url,'data:image/png;base64,'+Buffer.from(bytes).toString('base64'))
+  assert.equal((await f.chat.list('a'))[1].requestContext.materials[0].id,'captured')
 }))
 test('completed answer export preserves exact Markdown, excludes reasoning and retains source relationship',()=>fixture(async f=>{
   const answer='# 中文🙂\n\n| A | B |\n|---|---|\n|1|2|\n'

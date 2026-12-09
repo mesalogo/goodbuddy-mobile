@@ -58,11 +58,15 @@ function validJpeg(bytes:Uint8Array):boolean{
   return false
 }
 
-export function verifiedImagePart(bytes:Uint8Array,mime:string):ImagePart{
+export function validateImageBytes(bytes:Uint8Array,mime:string):asserts mime is ImageMime{
   if(!isImageMime(mime)||!bytes.length||bytes.length>MAX_IMAGE_BYTES)throw new Error('Unsupported image type or size')
   const detected=detectSupportedImage(bytes)
   if(detected.mimeType!==mime||!(mime==='image/png'?validPng(bytes):validJpeg(bytes)))
     throw new Error('Image format or structure does not match the saved material')
+}
+
+export function verifiedImagePart(bytes:Uint8Array,mime:string):ImagePart{
+  validateImageBytes(bytes,mime)
   // Chunks divisible by three keep base64 padding at the end and bound argument count.
   const encoded:string[]=[]
   for(let i=0;i<bytes.length;i+=12288)

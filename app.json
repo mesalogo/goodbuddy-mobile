@@ -17,6 +17,10 @@
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": true,
+      "blockedPermissions": [
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE"
+      ],
       "package": "com.anonymous.goodbuddymobileprobe"
     },
     "web": {
@@ -46,6 +50,14 @@
         }
       ],
       "expo-splash-screen",
+      [
+        "expo-image-picker",
+        {
+          "cameraPermission": "Take a photo to save as a GoodBuddy conversation material.",
+          "microphonePermission": false,
+          "photosPermission": false
+        }
+      ],
       [
         "expo-secure-store",
         {
