@@ -28,9 +28,12 @@ import { canIncludeMaterial, selectionWithinLimits, MATERIAL_LIMIT_NOTE } from '
 import { requireOptionalNativeModule } from 'expo'
 import { parseNativeShare,saveNativeShare,type NativeShareState,type IncomingSharePort } from './incoming-share'
 import { readablePageUrl,saveWebReading,WebReadError } from './web-reading'
+import { saveNodeObservation,type NodeObservationPort } from './node-observation'
 
 const incomingPort=Platform.OS==='android'?requireOptionalNativeModule<IncomingSharePort>('GoodBuddyIncomingShare'):null
 const voicePort=Platform.OS==='android'?requireOptionalNativeModule<VoicePort>('GoodBuddyVoice'):null
+
+const nodeObservationPort=Platform.OS==='android'?requireOptionalNativeModule<NodeObservationPort>('GoodBuddyNodeObservation'):null
 
 type RecordingOwner={token:string;conversationId:string;startedAt:number}
 async function readVoiceCache(uri:string,token:string){
@@ -537,7 +540,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     pending.current=run
   }
 
-  const materialAction=(action:'pick'|'camera'|'note'|'answer'|'preview'|'share'|'remove'|'play',id?:string)=>{
+  const materialAction=(action:'pick'|'camera'|'observe-node'|'note'|'answer'|'preview'|'share'|'remove'|'play',id?:string)=>{
     if(!materialStore||!conversationId||busy||active.current||reopening.current)return
     reopening.current=true
     setBusy(true);setMaterialStatus('');setError('')
@@ -557,6 +560,12 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         if(result.kind==='canceled'){setMaterialStatus(result.cleanupPending?'Camera canceled. No material saved; temporary camera cache cleanup pending.':'Camera canceled. No material saved.');return}
         setPreview({id:result.row.id,uri:materialFile(result.row.id,result.row.name).uri})
         setMaterialStatus(result.cleanupPending?'Photo saved and verified; temporary camera cache cleanup pending. No model request.':'Photo saved and verified locally. No model request.')
+      }else if(action==='observe-node'){
+        if(!nodeObservationPort||AppState.currentState!=='active')return
+        const row=await saveNodeObservation({port:nodeObservationPort,store:materialStore,conversationId,id:Crypto.randomUUID()})
+        const {bytes}=await materialStore.verify(conversationId,row.id)
+        setPreview({id:row.id,text:new TextDecoder('utf-8',{fatal:true}).decode(bytes)})
+        setMaterialStatus('Local device observation saved and verified. No remote execution or model request.')
       }else if(action==='note'){
         if(!materialText.trim())return
         await materialStore.importFile(Crypto.randomUUID(),conversationId,'Material.txt','text/plain',new TextEncoder().encode(materialText))
@@ -592,7 +601,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           setMaterialStatus('Share sheet closed. Delivery to another app is not verified.')
         }
       }
-    })().catch(error=>{if(mounted.current)setMaterialStatus(error instanceof CameraMaterialError?error.message:action==='camera'?'Camera operation did not finish. Check saved materials before trying again.':'File operation failed. Check file availability, size, or pending cleanup.')})
+    })().catch(error=>{if(mounted.current)setMaterialStatus(error instanceof CameraMaterialError?error.message:action==='camera'?'Camera operation did not finish. Check saved materials before trying again.':action==='observe-node'?'Local observation did not finish. Check saved materials before retrying.':'File operation failed. Check file availability, size, or pending cleanup.')})
       .then(async()=>{const rows=await materialStore.list(conversationId);if(mounted.current)setMaterials(rows)})
       .catch(()=>{if(mounted.current)setMaterialStatus('Unable to read local file list; reopen storage.')})
       .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
@@ -865,6 +874,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     <Text style={styles.note}>Private app copies, up to 8 MiB per file. Not automatically sent to a model or uploaded. Selected UTF-8 text and PNG/JPEG images can enter the next request. Images require a vision-capable model; original metadata is included. Device backup policy may apply.</Text>
     <Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('pick')}><Text>Import local file</Text></Pressable>
     {Platform.OS==='android'&&<Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('camera')}><Text>Take photo</Text></Pressable>}
+    {nodeObservationPort&&<><Text style={styles.note}>Save a point-in-time observation of this Android device: battery, power source, interactive state and uptime. No remote reachability check or upload.</Text><Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('observe-node')}><Text>Observe this device</Text></Pressable></>}
     {voicePort&&<View style={styles.turn}>
       <Text style={styles.note}>Voice note: up to 120 seconds / 2 MiB. Record only with consent. Local recording and playback; no automatic transcription or model request. Leaving the foreground or reaching the limit discards an unfinished recording.</Text>
       {recording?<><Text accessibilityLiveRegion="polite" style={styles.prompt}>Recording · {recordingSeconds} / 120 s</Text>
