@@ -14,6 +14,7 @@ import { listModels } from '../model/model-catalog'
 import { DirectChatError } from '../model/direct-chat'
 import { MarkdownAnswer } from './MarkdownAnswer'
 import { openLocalMaterials, type LocalMaterials, type MaterialRow } from './local-materials'
+import { openLocalMatters,MATTER_ENTRY_KINDS,type LocalMatters,type LocalMatter,type MatterConversation,type MatterEntry,type MatterEntryKind } from './local-matters'
 import { boundedRead, materialFile, nativeMaterialFiles } from './native-material-files'
 import { isImageMime,MAX_IMAGE_BYTES,validateImageBytes } from '../model/image-input'
 import { captureCameraMaterial,CameraMaterialError } from './camera-material'
@@ -43,7 +44,7 @@ async function readVoiceCache(uri:string,token:string){
 
 const fetcher: typeof fetch = (url,init) => expoFetch(String(url),init)
 
-type Page='incoming'|'projects'|'conversations'|'chat'|'materials'|'models'|'diagnostics'
+type Page='incoming'|'projects'|'matters'|'conversations'|'chat'|'materials'|'models'|'diagnostics'
 const pages: {id:Page;label:string}[]=[
   {id:'conversations',label:'Chats'},{id:'chat',label:'Chat'},{id:'materials',label:'Materials'},{id:'models',label:'Models'}
 ]
@@ -79,6 +80,19 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [store,setStore]=useState<ChatStore|null>(null)
   const [conversations,setConversations]=useState<Conversation[]>([])
   const [projects,setProjects]=useState<LocalProject[]>([])
+  const [matterStore,setMatterStore]=useState<LocalMatters|null>(null)
+  const [matters,setMatters]=useState<LocalMatter[]>([])
+  const [matterId,setMatterId]=useState<string|null>(null)
+  const [matterChats,setMatterChats]=useState<MatterConversation[]>([])
+  const [matterEntries,setMatterEntries]=useState<MatterEntry[]>([])
+  const [matterTitle,setMatterTitle]=useState('')
+  const [matterIntent,setMatterIntent]=useState('')
+  const [matterKind,setMatterKind]=useState<MatterEntryKind>('understanding')
+  const [matterText,setMatterText]=useState('')
+  const [matterSource,setMatterSource]=useState<{id:string;sha256:string}|null>(null)
+  const [matterStatus,setMatterStatus]=useState('')
+  const [matterCheck,setMatterCheck]=useState<{id:string;status:string}|null>(null)
+  const currentMatter=matters.find(m=>m.id===matterId)
   const [projectFilter,setProjectFilter]=useState<{kind:'all'}|{kind:'independent'}|{kind:'project';id:string}>({kind:'all'})
   const [editingProject,setEditingProject]=useState<string|null>(null)
   const [projectName,setProjectName]=useState('')
@@ -88,6 +102,8 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const visibleConversations=conversations.filter(c=>projectFilter.kind==='all'||(projectFilter.kind==='independent'?c.projectId===null:c.projectId===projectFilter.id))
 
   const [conversationId,setConversationId]=useState('')
+  useEffect(()=>{setMatterSource(null);setMatterText('');setMatterCheck(null)},[conversationId,matterId])
+  useEffect(()=>{setMatterCheck(null)},[page])
   const currentProject=projects.find(p=>p.id===conversations.find(c=>c.id===conversationId)?.projectId)
   const [title,setTitle]=useState('')
   const drafts=useRef(new Map<string,string>())
@@ -284,6 +300,8 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       const next=await openChatStore(db)
       const models=await openModelProfiles(db,nativeProfileSecrets)
       const localFiles=await openLocalMaterials(db,nativeMaterialFiles)
+      const localMatters=await openLocalMatters(db,localFiles)
+      const matterRows=await localMatters.list()
       if(!isAlive()){await db.closeAsync();return}
       await next.recoverAll()
       let list=await next.conversations()
@@ -299,6 +317,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       await refreshProfiles(models,isAlive)
       if(!isAlive()){await db.closeAsync();return}
       database.current=db
+      setMatterStore(localMatters);setMatters(matterRows);setMatterId(null);setMatterChats([]);setMatterEntries([]);setMatterCheck(null);setMatterStatus('')
       setProfileStore(models);setMaterialStore(localFiles);setMaterials(files);setSelectedMaterialIds([]);setIncludeHistory(true);setPreview(null);setMaterialText('');setMaterialStatus('')
       setProjects(projectRows);setConversations(list);setConversationId(selected)
       setTitle(list.find(c=>c.id===selected)!.title)
@@ -335,7 +354,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     if(active.current||reopening.current||busy)return
     reopening.current=true
     drafts.current.set(conversationId,prompt)
-    setBusy(true);setStore(null);setProfileStore(null);setMaterialStore(null);setError('')
+    setBusy(true);setStore(null);setProfileStore(null);setMaterialStore(null);setMatterStore(null);setError('')
     const old=database.current
     database.current=null
     const run=(async()=>{
@@ -379,6 +398,40 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   }
 
   const resetProjectForm=()=>{setEditingProject(null);setProjectName('');setProjectDescription('')}
+  const matterAction=(action:'create'|'open'|'link'|'append'|'check',targetId?:string)=>{
+    if(!matterStore||busy||active.current||reopening.current)return
+    if(action!=='create'&&action!=='open'&&!matterId)return
+    reopening.current=true;setBusy(true);setMatterStatus('');setError('')
+    const local=matterStore
+    const run=(async()=>{
+      let selected=matterId
+      if(action==='create'){
+        selected=Crypto.randomUUID()
+        await local.create(selected,matterTitle,matterIntent)
+      }else if(action==='open'){
+        selected=targetId!
+      }else if(action==='link'){
+        await local.linkConversation(selected!,conversationId)
+      }else if(action==='append'){
+        await local.append({id:Crypto.randomUUID(),matterId:selected!,conversationId,kind:matterKind,text:matterText,
+          ...(matterSource?{materialId:matterSource.id,materialSha256:matterSource.sha256}:{})})
+      }else{
+        const status=await local.checkSource(selected!,targetId!)
+        if(mounted.current)setMatterCheck({id:targetId!,status})
+      }
+      const rows=await local.list()
+      if(!selected||!rows.some(m=>m.id===selected))throw new Error('Matter not available')
+      const chats=await local.conversations(selected),entries=await local.entries(selected)
+      if(mounted.current){
+        setMatters(rows);setMatterId(selected);setMatterChats(chats);setMatterEntries(entries)
+        if(action==='create'){setMatterTitle('');setMatterIntent('');setMatterStatus('Matter created. Link a conversation to record progress.')}
+        if(action==='link')setMatterStatus('Conversation linked. Its existing data stays in place.')
+        if(action==='append'){setMatterText('');setMatterSource(null);setMatterStatus('Entry saved. Recorded claims are not independently verified.')}
+      }
+    })().catch(()=>{if(mounted.current)setMatterStatus('Matter operation failed. Check linked conversation, selected source, text limits or saved state.')})
+      .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
+    pending.current=run
+  }
   const editProject=(project:LocalProject)=>{
     setEditingProject(project.id);setProjectName(project.name);setProjectDescription(project.description)
     setProjectStatus('');scroll.current?.scrollTo({y:0,animated:true})
@@ -682,6 +735,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           {page==='conversations'&&<>
     <Text style={styles.heading}>Conversations</Text>
     <Pressable accessibilityRole="button" accessibilityLabel="Manage projects" style={styles.secondary} onPress={()=>navigate('projects')}><Text>Projects · {projects.length}</Text></Pressable>
+    <Pressable accessibilityRole="button" accessibilityLabel="Open matters" style={styles.secondary} onPress={()=>navigate('matters')}><Text>Matters · {matters.length}</Text></Pressable>
     <View style={styles.scopeRow}>
       <Pressable accessibilityRole="button" accessibilityState={{selected:projectFilter.kind==='all'}} disabled={busy} style={[styles.smallButton,projectFilter.kind==='all'&&styles.selected]} onPress={()=>setProjectFilter({kind:'all'})}><Text>All chats</Text></Pressable>
       <Pressable accessibilityRole="button" accessibilityState={{selected:projectFilter.kind==='independent'}} disabled={busy} style={[styles.smallButton,projectFilter.kind==='independent'&&styles.selected]} onPress={()=>setProjectFilter({kind:'independent'})}><Text>Independent</Text></Pressable>
@@ -740,6 +794,39 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
                 <Pressable accessibilityRole="button" accessibilityLabel={(project.status==='active'?'Archive project ':'Restore project ')+project.name} disabled={busy} style={styles.smallButton} onPress={()=>changeProject(project.status==='active'?'archive':'restore',project.id)}><Text>{project.status==='active'?'Archive':'Restore'}</Text></Pressable>
               </View>
             </View>)}
+          </>}
+          {page==='matters'&&<>
+    <Text style={styles.heading}>Matters</Text>
+    <Text style={styles.note}>Keep working on the same concrete matter across conversations. Local records only; no automatic model context, task execution or proof of completion.</Text>
+    {!!matterStatus&&<Text accessibilityLiveRegion="polite" style={styles.note}>{matterStatus}</Text>}
+    <TextInput accessibilityLabel="Matter title" value={matterTitle} onChangeText={setMatterTitle} maxLength={120} editable={!busy} style={styles.input} placeholder="What is the matter?"/>
+    <TextInput accessibilityLabel="Matter intent" value={matterIntent} onChangeText={setMatterIntent} maxLength={2000} editable={!busy} multiline style={[styles.input,{minHeight:70}]} placeholder="What are we trying to achieve?"/>
+    <Pressable accessibilityRole="button" disabled={busy||!matterStore||!matterTitle.trim()||!matterIntent.trim()} style={styles.secondary} onPress={()=>matterAction('create')}><Text>Create matter</Text></Pressable>
+    {matters.map(m=><Pressable key={m.id} accessibilityRole="button" accessibilityLabel={'Open matter '+m.title} accessibilityState={{selected:m.id===matterId}} disabled={busy} style={[styles.secondary,m.id===matterId&&styles.selected]} onPress={()=>matterAction('open',m.id)}><Text>{m.title}</Text></Pressable>)}
+    {currentMatter&&<View style={styles.turn}>
+      <Text selectable style={styles.heading}>{currentMatter.title}</Text>
+      <Text selectable style={styles.answer}>{currentMatter.intent}</Text>
+      <Text style={styles.note}>Linked conversations · {matterChats.length}</Text>
+      {matterChats.map(c=><Pressable key={c.id} accessibilityRole="button" accessibilityLabel={'Open linked conversation '+c.title} disabled={busy} style={styles.secondary} onPress={()=>{if(c.id===conversationId)navigate('chat');else changeConversation('select',c.id)}}><Text>{c.title}{c.id===conversationId?' · current':''}</Text></Pressable>)}
+      {!matterChats.some(c=>c.id===conversationId)?<Pressable accessibilityRole="button" disabled={busy||!conversationId} style={styles.secondary} onPress={()=>matterAction('link')}><Text>Link current conversation</Text></Pressable>:<>
+        <Text style={styles.note}>Record a new entry from this conversation. A result is a recorded observation, not an independently verified outcome.</Text>
+        <View style={styles.scopeRow}>{MATTER_ENTRY_KINDS.map(k=><Pressable key={k} accessibilityRole="button" accessibilityState={{selected:k===matterKind}} disabled={busy} style={[styles.smallButton,k===matterKind&&styles.selected]} onPress={()=>setMatterKind(k)}><Text>{k}</Text></Pressable>)}</View>
+        <TextInput accessibilityLabel="Matter entry text" value={matterText} onChangeText={setMatterText} multiline maxLength={4000} editable={!busy} style={[styles.input,{minHeight:100}]} placeholder="What did we learn, decide, do or observe?"/>
+        <Text style={styles.note}>Optional source from the current conversation (verified at save). Does not prove the claim in the entry.</Text>
+        {materials.filter(m=>m.state==='ready').map(m=><Pressable key={m.id} accessibilityRole="checkbox" accessibilityLabel={'Link source '+m.name} accessibilityState={{checked:matterSource?.id===m.id}} disabled={busy} style={[styles.secondary,matterSource?.id===m.id&&styles.selected]} onPress={()=>setMatterSource(matterSource?.id===m.id?null:{id:m.id,sha256:m.sha256})}><Text>{m.name}</Text></Pressable>)}
+        <Pressable accessibilityRole="button" disabled={busy||!matterText.trim()} style={styles.secondary} onPress={()=>matterAction('append')}><Text>Save matter entry</Text></Pressable>
+      </>}
+      <Text style={styles.heading}>History</Text>
+      {matterEntries.map(e=><View key={e.id} style={styles.turn}>
+        <Text style={styles.note}>{e.kind} · {new Date(e.createdAt).toLocaleString()} · {matterChats.find(c=>c.id===e.conversationId)?.title??e.conversationId}</Text>
+        <Text selectable style={styles.answer}>{e.text}</Text>
+        {!!e.materialId&&<>
+          <Text selectable style={styles.note}>Source: {e.materialName} · SHA-256 {e.materialSha256}</Text>
+          <Pressable accessibilityRole="button" accessibilityLabel={'Check matter source '+e.id} disabled={busy} style={styles.secondary} onPress={()=>matterAction('check',e.id)}><Text>Check source</Text></Pressable>
+          {matterCheck?.id===e.id&&<Text style={styles.note}>Source integrity: {matterCheck.status}. This does not verify the entry's claim.</Text>}
+        </>}
+      </View>)}
+    </View>}
           </>}
           {page==='materials'&&<>
     <Text style={styles.heading}>Local materials and saved answers</Text>
