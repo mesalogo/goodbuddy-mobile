@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { View, Text, TextInput, Pressable, StyleSheet, Alert } from 'react-native'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { View, Text, TextInput, Pressable, StyleSheet, Alert, ScrollView, KeyboardAvoidingView, Platform, BackHandler, useWindowDimensions, Keyboard } from 'react-native'
 import { fetch as expoFetch } from 'expo/fetch'
 import * as Crypto from 'expo-crypto'
 import * as SQLite from 'expo-sqlite'
@@ -19,7 +19,37 @@ import { canIncludeMaterial, MAX_CONTEXT_MATERIAL_BYTES, MAX_CONTEXT_MATERIAL_CO
 
 const fetcher: typeof fetch = (url,init) => expoFetch(String(url),init)
 
-export function DirectChatPanel() {
+type Page='conversations'|'chat'|'materials'|'models'|'diagnostics'
+const pages: {id:Page;label:string}[]=[
+  {id:'conversations',label:'Chats'},{id:'chat',label:'Chat'},{id:'materials',label:'Materials'},{id:'models',label:'Models'}
+]
+function NavigationButton({label,selected,onPress,wide}:{label:string;selected:boolean;onPress:()=>void;wide:boolean}){
+  return <Pressable accessibilityRole="tab" accessibilityState={{selected}} accessibilityLabel={label} onPress={onPress} style={[styles.navButton,wide&&styles.navButtonWide,selected&&styles.navActive]}>
+    <Text style={[styles.navText,selected&&styles.navActiveText]}>{label}</Text>
+  </Pressable>
+}
+export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
+  const [page,setPage]=useState<Page>('chat')
+  const [scopeExpanded,setScopeExpanded]=useState(false)
+  const scroll=useRef<ScrollView>(null)
+  const followLatest=useRef(true)
+  const {width}=useWindowDimensions()
+  const wide=width>=760
+  const navigate=(next:Page)=>{
+    if(next===page||reopening.current)return
+    Keyboard.dismiss()
+    followLatest.current=true
+    setPage(next)
+  }
+  useEffect(()=>{
+    const subscription=BackHandler.addEventListener('hardwareBackPress',()=>{
+      if(reopening.current)return true
+      if(page==='chat')return false
+      setPage('chat');followLatest.current=true;return true
+    })
+    return ()=>subscription.remove()
+  },[page])
+
   const [store,setStore]=useState<ChatStore|null>(null)
   const [conversations,setConversations]=useState<Conversation[]>([])
   const [conversationId,setConversationId]=useState('')
@@ -139,7 +169,7 @@ export function DirectChatPanel() {
 
   const changeConversation=(action:'new'|'select'|'rename',id?:string)=>{
     if(!store||!materialStore||busy||active.current||reopening.current)return
-    if(action==='select'&&id===conversationId)return
+    if(action==='select'&&id===conversationId){navigate('chat');return}
     reopening.current=true
     setBusy(true);setError('')
     drafts.current.set(conversationId,prompt)
@@ -161,6 +191,7 @@ export function DirectChatPanel() {
         setConversations(list);setConversationId(selected)
         setTitle(list.find(c=>c.id===selected)!.title)
         setTurns(rows);setMaterials(files);setSelectedMaterialIds([]);setIncludeHistory(true);setPreview(null);setMaterialText('');setMaterialStatus('');setPrompt(drafts.current.get(selected) ?? '')
+        if(action!=='rename'){followLatest.current=true;setPage('chat')}
       }
     })().catch(()=>{if(mounted.current)setError('Unable to change conversation; reopen storage to read the saved state')})
       .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
@@ -283,6 +314,7 @@ export function DirectChatPanel() {
     active.current=controller
     setBusy(true);setError('')
     const text=prompt
+    followLatest.current=true;Keyboard.dismiss();setScopeExpanded(false)
     const run=(async()=>{
       // Resolve the selected credential immediately before the explicit user send.
       // Never use an ad hoc key or endpoint as a fallback for a saved profile.
@@ -304,9 +336,36 @@ export function DirectChatPanel() {
     pending.current=run
   }
 
-  return <View style={styles.panel}>
-    <Text style={styles.heading}>Direct model · local conversation</Text>
-    <Text style={styles.note}>Foreground text chat. Saved model configurations use device secure storage. Unstored connection fields stay in memory. No remote task ownership.</Text>
+  const connectionReady=selectedProfile!==null?!!profileInfo:!!baseUrl.trim()&&!!model.trim()
+  let destination='Choose a model connection'
+  if(selectedProfile!==null){destination=profileInfo||'Saved connection unavailable'}
+  else if(connectionReady){try{destination=new URL(baseUrl).origin+' · '+model.trim()}catch{destination='Invalid model URL'}}
+  const currentTitle=conversations.find(c=>c.id===conversationId)?.title??'Opening local workspace…'
+  return <KeyboardAvoidingView style={styles.workspace} behavior={Platform.OS==='ios'?'padding':'height'}>
+    <View style={styles.topbar}>
+      <View style={{flex:1,minWidth:0,gap:3}}>
+        <Text style={styles.brand}>GoodBuddy</Text>
+        <Text style={styles.subtitle} numberOfLines={1}>{currentTitle}</Text>
+      </View>
+      <Pressable accessibilityRole="button" accessibilityLabel="Open diagnostics" style={styles.smallButton} onPress={()=>navigate('diagnostics')}><Text style={styles.navText}>Diagnostics</Text></Pressable>
+    </View>
+    <View style={[styles.layout,wide&&styles.layoutWide]}>
+      <View accessibilityRole="tablist" style={[styles.navigation,wide&&styles.navigationWide]}>
+        {pages.map(item=><NavigationButton key={item.id} label={item.label} wide={wide} selected={page===item.id} onPress={()=>navigate(item.id)}/>)}
+      </View>
+      <View style={styles.main}>
+        {busy&&<View style={styles.activity}>
+          <Text style={styles.note}>Working…</Text>
+          {!!active.current&&<Pressable accessibilityRole="button" style={styles.smallButton} onPress={()=>active.current?.abort()}><Text style={styles.navText}>Cancel request</Text></Pressable>}
+        </View>}
+        {!!error&&<View style={styles.notice}><Text accessibilityLiveRegion="polite" style={styles.error}>{error}</Text><Pressable accessibilityRole="button" style={styles.smallButton} disabled={busy} onPress={reopen}><Text style={styles.navText}>Reopen storage</Text></Pressable></View>}
+        <ScrollView key={page==='chat'?'chat-'+conversationId:page} ref={scroll}
+          style={styles.scroll} contentContainerStyle={styles.pageContent}
+          keyboardShouldPersistTaps="handled" nestedScrollEnabled
+          onScroll={event=>{if(page==='chat'){const {contentOffset,contentSize,layoutMeasurement}=event.nativeEvent;followLatest.current=contentSize.height-layoutMeasurement.height-contentOffset.y<100}}}
+          scrollEventThrottle={32}
+          onContentSizeChange={()=>{if(page==='chat'&&followLatest.current)scroll.current?.scrollToEnd({animated:false})}}>
+          {page==='conversations'&&<>
     <Text style={styles.heading}>Conversations</Text>
     <Pressable accessibilityRole="button" disabled={busy||!store} style={styles.secondary} onPress={()=>changeConversation('new')}><Text>New conversation</Text></Pressable>
     {conversations.map(c=><Pressable key={c.id} accessibilityRole="button" accessibilityState={{selected:c.id===conversationId,disabled:busy}} disabled={busy} style={[styles.secondary,c.id===conversationId&&styles.selected]} onPress={()=>changeConversation('select',c.id)}><Text>{c.title} · {c.turnCount} turn(s)</Text></Pressable>)}
@@ -314,6 +373,8 @@ export function DirectChatPanel() {
       <TextInput accessibilityLabel="Conversation title" style={[styles.input,{flex:1}]} maxLength={120} value={title} onChangeText={setTitle} editable={!busy}/>
       <Pressable accessibilityRole="button" disabled={busy||!title.trim()} style={styles.secondary} onPress={()=>changeConversation('rename')}><Text>Rename</Text></Pressable>
     </View>}
+          </>}
+          {page==='materials'&&<>
     <Text style={styles.heading}>Local materials and saved answers</Text>
     <Text style={styles.note}>Private app copies, up to 8 MiB per file. Not automatically sent to a model or uploaded. Only selected UTF-8 text files enter the next request. Device backup policy may apply.</Text>
     <Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('pick')}><Text>Import local file</Text></Pressable>
@@ -331,8 +392,10 @@ export function DirectChatPanel() {
       <Pressable accessibilityRole="button" accessibilityLabel={'Remove '+row.name} disabled={busy} style={styles.secondary} onPress={()=>removeMaterial(row)}><Text>Remove local copy</Text></Pressable>
     </View>)}
     {!!materialStatus&&<Text style={styles.note}>{materialStatus}</Text>}
+          </>}
+          {page==='models'&&<>
     <Text style={styles.heading}>Model connection</Text>
-    <Text style={styles.note}>The selected connection receives the current conversation history when you send. Saved profiles are local to this device.</Text>
+    <Text style={styles.note}>The selected connection receives your message and the materials/history you choose. Saved profiles are local to this device.</Text>
     <Pressable accessibilityRole="button" disabled={busy||!profileStore} style={[styles.secondary,selectedProfile===null&&styles.selected]} onPress={()=>changeProfile('select')}><Text>Unsaved connection</Text></Pressable>
     {profiles.map(p=><View key={p.id} style={styles.rename}>
       <Pressable accessibilityRole="button" accessibilityState={{selected:selectedProfile===p.id}} disabled={busy||!profileStore} style={[styles.secondary,{flex:1},selectedProfile===p.id&&styles.selected]} onPress={()=>changeProfile('select',p.id)}><Text>{p.name}</Text></Pressable>
@@ -357,8 +420,21 @@ export function DirectChatPanel() {
       {matchingModels.length>40&&<Text style={styles.note}>Showing 40 of {matchingModels.length}. Filter to find more models.</Text>}
       {matchingModels.length===0&&<Text style={styles.note}>No matching models.</Text>}
     </>}
+          </>}
+          {page==='diagnostics'&&<>
+            <Text style={styles.heading}>Local workspace storage</Text>
+            <Pressable accessibilityRole="button" disabled={busy||!store} style={styles.secondary} onPress={reopen}><Text>Close + reopen chat storage</Text></Pressable>
+            {diagnostics}
+          </>}
+          {page==='chat'&&<>
+            {!turns.length&&<View style={styles.empty}>
+              <Text style={styles.emptyTitle}>Start a conversation</Text>
+              <Text style={styles.note}>Ask a question, bring in materials, and save useful answers as files.</Text>
+              {!connectionReady&&<Pressable accessibilityRole="button" style={styles.secondary} onPress={()=>navigate('models')}><Text>Configure a model</Text></Pressable>}
+            </View>}
     {turns.map(t=><View key={t.id} style={styles.turn}>
-      <Text selectable style={styles.prompt}>{t.prompt}</Text>
+      <View style={styles.userBubble}><Text style={styles.note}>You</Text><Text selectable style={styles.prompt}>{t.prompt}</Text></View>
+      <Text style={styles.heading}>Assistant</Text>
       {t.requestContext&&<View style={{gap:3}}>
         <Text selectable style={styles.note}>Prepared request: {t.requestContext.origin} · {t.requestContext.model} · {t.requestContext.includeHistory?'with history':'current message only'}</Text>
         <Text style={styles.note}>Prepared materials: {t.requestContext.materials.length} (not delivery proof)</Text>
@@ -369,30 +445,70 @@ export function DirectChatPanel() {
       {!!t.reasoning&&<Text selectable style={styles.note}>Reasoning: {t.reasoning}</Text>}
       <Text style={styles.note}>Saved state: {t.status}{t.error?' · '+t.error:''}</Text>
     </View>)}
-    <Text style={styles.heading}>Next request scope</Text>
+            {!!materialStatus&&<Text style={styles.note}>{materialStatus}</Text>}
+          </>}
+        </ScrollView>
+        {page==='chat'&&<View style={styles.composer}>
+          <Pressable accessibilityRole="button" accessibilityLabel="Change model connection" onPress={()=>navigate('models')} style={styles.connection}>
+            <Text numberOfLines={2} style={styles.connectionText}>{destination}</Text>
+            <Text style={styles.navText}>Change</Text>
+          </Pressable>
+          <View style={styles.scopeRow}>
+            <Pressable accessibilityRole="button" accessibilityLabel="Choose materials" style={styles.smallButton} onPress={()=>navigate('materials')}><Text style={styles.navText}>Materials · {selectedMaterialIds.length}</Text></Pressable>
+            <Pressable accessibilityRole="button" accessibilityLabel="Request scope" accessibilityState={{expanded:scopeExpanded}} style={styles.smallButton} onPress={()=>setScopeExpanded(value=>!value)}><Text style={styles.navText}>{includeHistory?'History on':'History off'} · {scopeExpanded?'Less':'Scope'}</Text></Pressable>
+            <Pressable accessibilityRole="button" accessibilityLabel="Latest message" style={styles.smallButton} onPress={()=>{followLatest.current=true;scroll.current?.scrollToEnd({animated:true})}}><Text style={styles.navText}>Latest</Text></Pressable>
+          </View>
+          {scopeExpanded&&<ScrollView style={{maxHeight:180}} nestedScrollEnabled keyboardShouldPersistTaps="handled" contentContainerStyle={{gap:6}}>
+
     <Text style={styles.note}>Selected materials: {selectedMaterialIds.length} · {selectedBytes} bytes. Full text of selected files is included once; it is not automatically attached to later turns.</Text>
     {selectedMaterials.map(row=><Text key={row.id} style={styles.note}>{row.name} · {row.size} bytes</Text>)}
     {!!selectedMaterialIds.length&&<Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>setSelectedMaterialIds([])}><Text>Clear selected materials</Text></Pressable>}
     <Pressable accessibilityRole="checkbox" accessibilityLabel="Include conversation history" accessibilityState={{checked:includeHistory}} disabled={busy} style={[styles.secondary,includeHistory&&styles.selected]} onPress={()=>setIncludeHistory(value=>!value)}><Text>{includeHistory?'Include conversation history':'Current message only (no history)'}</Text></Pressable>
     <Text style={styles.note}>Earlier messages and answers may quote material content. Turn off history to omit those messages. Sending gives the chosen model service the selected data; its retention policy applies.</Text>
-    <TextInput accessibilityLabel="Direct chat prompt" style={[styles.input,{minHeight:76}]} multiline value={prompt} onChangeText={setPrompt} placeholder="Write a message" editable={!busy}/>
+          </ScrollView>}
+          {!scopeExpanded&&<Text style={styles.note}>{selectedMaterialIds.length} selected file(s) · {selectedBytes} bytes. {includeHistory?'Prior messages may contain material excerpts.':'No prior messages sent.'}</Text>}
+          <View style={styles.composeRow}>
+    <TextInput accessibilityLabel="Direct chat prompt" onFocus={()=>setScopeExpanded(false)} style={[styles.input,styles.composeInput]} multiline value={prompt} onChangeText={setPrompt} placeholder="Write a message" editable={!busy}/>
     <Pressable accessibilityRole="button" disabled={busy||!store||!profileStore||!materialStore||!prompt.trim()||(selectedProfile!==null?!profileInfo:!baseUrl.trim()||!model.trim())} style={styles.button} onPress={send}><Text style={styles.buttonText}>Send to model</Text></Pressable>
-    <Pressable accessibilityRole="button" disabled={!busy} style={styles.secondary} onPress={()=>active.current?.abort()}><Text>Cancel request</Text></Pressable>
-    <Pressable accessibilityRole="button" disabled={busy||!store} style={styles.secondary} onPress={reopen}><Text>Close + reopen chat storage</Text></Pressable>
-    {!!error&&<Text style={styles.error}>{error}</Text>}
-  </View>
+
+          </View>
+        </View>}
+      </View>
+    </View>
+  </KeyboardAvoidingView>
 }
+
 const styles=StyleSheet.create({
-  panel:{backgroundColor:'#fff',padding:16,borderRadius:14,gap:12,borderWidth:1,borderColor:'#dce2e8'},
+  workspace:{flex:1,backgroundColor:'#f7f8fa'},
+  topbar:{paddingHorizontal:16,paddingVertical:10,backgroundColor:'#fff',flexDirection:'row',alignItems:'center',gap:12,borderBottomWidth:1,borderBottomColor:'#dce2e8'},
+  brand:{fontSize:22,fontWeight:'700',color:'#15212b'},subtitle:{fontSize:13,color:'#536273'},
+  layout:{flex:1,minHeight:0},layoutWide:{flexDirection:'row'},
+  navigation:{flexDirection:'row',padding:6,gap:4,backgroundColor:'#fff',borderBottomWidth:1,borderBottomColor:'#dce2e8'},
+  navigationWide:{width:158,flexDirection:'column',borderRightWidth:1,borderRightColor:'#dce2e8',borderBottomWidth:0,alignItems:'stretch'},
+  navButton:{flexGrow:1,minHeight:44,paddingVertical:10,paddingHorizontal:4,justifyContent:'center',alignItems:'center',borderRadius:8},
+  navButtonWide:{flexGrow:0,alignItems:'flex-start',paddingHorizontal:14},
+  navActive:{backgroundColor:'#e2edf5'},navText:{fontSize:13,fontWeight:'600',color:'#24465c'},navActiveText:{color:'#17496b'},
+  main:{flex:1,minWidth:0,minHeight:0},scroll:{flex:1},
+  pageContent:{width:'100%',maxWidth:850,alignSelf:'center',padding:16,paddingBottom:24,gap:12},
+  activity:{flexDirection:'row',justifyContent:'space-between',alignItems:'center',paddingHorizontal:16,backgroundColor:'#e2edf5'},
+  notice:{paddingHorizontal:16,paddingVertical:8,backgroundColor:'#fff0ee',gap:6},
+  smallButton:{minHeight:44,justifyContent:'center',alignItems:'center',paddingHorizontal:9,paddingVertical:7,borderRadius:8,backgroundColor:'#edf2f6'},
+  empty:{padding:20,gap:12,backgroundColor:'#fff',borderRadius:14},emptyTitle:{fontSize:22,fontWeight:'700',color:'#15212b'},
+  userBubble:{backgroundColor:'#e2edf5',padding:12,borderRadius:12,alignSelf:'flex-end',maxWidth:'94%',gap:4},
+  composer:{width:'100%',maxWidth:850,alignSelf:'center',padding:10,gap:6,backgroundColor:'#fff',borderTopWidth:1,borderTopColor:'#dce2e8'},
+  connection:{flexDirection:'row',justifyContent:'space-between',alignItems:'center',gap:8,minHeight:36},
+  connectionText:{flex:1,fontSize:12,color:'#536273'},
+  scopeRow:{flexDirection:'row',gap:5,flexWrap:'wrap'},composeRow:{flexDirection:'row',gap:8,alignItems:'flex-end'},
+  composeInput:{flex:1,minHeight:48,maxHeight:120,textAlignVertical:'top'},
   heading:{fontSize:16,fontWeight:'700',color:'#1e2b36'},
   input:{borderWidth:1,borderColor:'#c8d1da',padding:10,borderRadius:9,color:'#1d2933',backgroundColor:'#fbfcfd'},
   note:{fontSize:12,lineHeight:18,color:'#536273'},
-  turn:{borderTopWidth:1,borderTopColor:'#e3e8ed',paddingTop:8,gap:5},
+  turn:{backgroundColor:'#fff',padding:12,borderRadius:12,borderWidth:1,borderColor:'#e3e8ed',gap:8},
   prompt:{fontSize:14,fontWeight:'600',color:'#263744'},
   answer:{fontSize:15,lineHeight:22,color:'#263744'},
-  button:{backgroundColor:'#1f5f8b',borderRadius:9,padding:12,alignItems:'center'},
+  button:{minHeight:48,justifyContent:'center',backgroundColor:'#1f5f8b',borderRadius:9,padding:12,alignItems:'center'},
   buttonText:{color:'#fff',fontWeight:'700'},
-  secondary:{backgroundColor:'#edf2f6',borderRadius:9,padding:12,alignItems:'center'},
+  secondary:{minHeight:44,justifyContent:'center',backgroundColor:'#edf2f6',borderRadius:9,padding:12,alignItems:'center'},
   rename:{flexDirection:'row',alignItems:'center',gap:8},
   selected:{borderWidth:2,borderColor:'#1f5f8b'},
   error:{color:'#a52d2d',fontSize:13}
