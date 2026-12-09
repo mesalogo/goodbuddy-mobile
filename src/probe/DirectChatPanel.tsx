@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { View, Text, TextInput, Pressable, StyleSheet, Alert, ScrollView, KeyboardAvoidingView, Platform, BackHandler, useWindowDimensions, Keyboard } from 'react-native'
+import { View, Text, TextInput, Pressable, StyleSheet, Alert, ScrollView, KeyboardAvoidingView, Platform, BackHandler, useWindowDimensions, Keyboard, Linking, AppState } from 'react-native'
 import { fetch as expoFetch } from 'expo/fetch'
 import * as Crypto from 'expo-crypto'
 import * as SQLite from 'expo-sqlite'
@@ -17,9 +17,11 @@ import { openLocalMaterials, type LocalMaterials, type MaterialRow } from './loc
 import { boundedRead, materialFile, nativeMaterialFiles } from './native-material-files'
 import { canIncludeMaterial, MAX_CONTEXT_MATERIAL_BYTES, MAX_CONTEXT_MATERIAL_COUNT } from './material-context'
 
+import { parseIncomingShare,equalIncomingShare,saveIncomingShare,type ShareRead } from './incoming-share'
+
 const fetcher: typeof fetch = (url,init) => expoFetch(String(url),init)
 
-type Page='projects'|'conversations'|'chat'|'materials'|'models'|'diagnostics'
+type Page='incoming'|'projects'|'conversations'|'chat'|'materials'|'models'|'diagnostics'
 const pages: {id:Page;label:string}[]=[
   {id:'conversations',label:'Chats'},{id:'chat',label:'Chat'},{id:'materials',label:'Materials'},{id:'models',label:'Models'}
 ]
@@ -98,6 +100,67 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const active=useRef<AbortController|null>(null)
   const mounted=useRef(false)
   const pending=useRef<Promise<unknown>|null>(null)
+
+  const [incoming,setIncoming]=useState<ShareRead>({kind:'empty'})
+  const incomingRef=useRef<ShareRead>({kind:'empty'})
+  const incomingVersion=useRef(0)
+  const savedIncomingVersion=useRef<number|null>(null)
+  const [incomingStatus,setIncomingStatus]=useState('')
+  const refreshIncoming=(newIntent=false)=>{
+    if(Platform.OS!=='android')return
+    try{
+      const next=parseIncomingShare(Sharing.getSharedPayloads())
+      if(newIntent||!equalIncomingShare(next,incomingRef.current)){
+        incomingVersion.current++
+        incomingRef.current=next;setIncoming(next);setIncomingStatus('')
+      }
+    }catch{setIncomingStatus('Unable to read shared text. Share it again from the source app.')}
+  }
+  useEffect(()=>{
+    if(Platform.OS!=='android')return
+    // Raw payloads only: useIncomingShare/getResolvedSharedPayloadsAsync may fetch URLs.
+    refreshIncoming()
+    const link=Linking.addEventListener('url',event=>{
+      if(event.url.endsWith('://expo-sharing'))refreshIncoming(true)
+    })
+    const app=AppState.addEventListener('change',state=>{if(state==='active')refreshIncoming()})
+    return ()=>{link.remove();app.remove()}
+  },[])
+  const finishIncoming=(snapshot:ShareRead,version:number)=>{
+    // A different share may have arrived while the previous file was being saved.
+    const current=parseIncomingShare(Sharing.getSharedPayloads())
+    if(incomingVersion.current!==version||!equalIncomingShare(current,snapshot)){
+      refreshIncoming();return false
+    }
+    Sharing.clearSharedPayloads()
+    incomingVersion.current++;incomingRef.current={kind:'empty'};setIncoming({kind:'empty'})
+    return true
+  }
+  const handleIncoming=(save:boolean)=>{
+    if(Platform.OS!=='android'||busy||active.current||reopening.current)return
+    const snapshot=incomingRef.current,version=incomingVersion.current
+    if(snapshot.kind==='empty'||(save&&(snapshot.kind!=='ready'||!materialStore||!conversationId||savedIncomingVersion.current===version)))return
+    reopening.current=true;setBusy(true);setIncomingStatus('')
+    const target=conversationId
+    const run=(async()=>{
+      // Confirm the raw data still corresponds to the displayed share.
+      if(!equalIncomingShare(parseIncomingShare(Sharing.getSharedPayloads()),snapshot)){
+        refreshIncoming();throw new Error('Share changed')
+      }
+      if(save&&snapshot.kind==='ready'&&materialStore){
+        await saveIncomingShare(materialStore,target,Crypto.randomUUID(),snapshot.share)
+        savedIncomingVersion.current=version
+        const rows=await materialStore.list(target)
+        if(mounted.current)setMaterials(rows)
+      }
+      if(!mounted.current)return
+      const cleared=finishIncoming(snapshot,version)
+      setIncomingStatus(save?'Shared text saved and verified locally. No model request.':'Share discarded.')
+      if(cleared&&save){setMaterialStatus('Shared text saved and verified locally.');setPage('materials')}
+    })().catch(()=>{if(mounted.current)setIncomingStatus('Share operation did not finish. Check saved materials before retrying.')})
+      .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
+    pending.current=run
+  }
 
   async function refreshProfiles(next:ModelProfiles,isAlive:()=>boolean) {
     const [items,pending,selected]=await Promise.all([next.list(),next.pending(),next.selected()])
@@ -394,6 +457,10 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         {pages.map(item=><NavigationButton key={item.id} label={item.label} wide={wide} selected={page===item.id} onPress={()=>navigate(item.id)}/>)}
       </View>
       <View style={styles.main}>
+        {incoming.kind!=='empty'&&page!=='incoming'&&<View style={styles.activity}>
+          <Text style={styles.note}>Incoming share · not saved</Text>
+          <Pressable accessibilityRole="button" disabled={busy} style={styles.smallButton} onPress={()=>navigate('incoming')}><Text>Review incoming share</Text></Pressable>
+        </View>}
         {busy&&<View style={styles.activity}>
           <Text style={styles.note}>Working…</Text>
           {!!active.current&&<Pressable accessibilityRole="button" style={styles.smallButton} onPress={()=>active.current?.abort()}><Text style={styles.navText}>Cancel request</Text></Pressable>}
@@ -420,6 +487,24 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       <TextInput accessibilityLabel="Conversation title" style={[styles.input,{flex:1}]} maxLength={120} value={title} onChangeText={setTitle} editable={!busy}/>
       <Pressable accessibilityRole="button" disabled={busy||!title.trim()} style={styles.secondary} onPress={()=>changeConversation('rename')}><Text>Rename</Text></Pressable>
     </View>}
+          </>}
+          {page==='incoming'&&<>
+            <Text style={styles.heading}>Incoming share</Text>
+            <Text style={styles.note}>Nothing is sent to a model. Links are kept as text without opening them. Save to keep a local copy; a pending system share is temporary.</Text>
+            {incoming.kind==='ready'&&<>
+              <Text style={styles.prompt}>{incoming.share.kind==='url'?'Shared link':'Shared text'} · {incoming.share.size} bytes</Text>
+              <Text selectable style={styles.answer}>{incoming.share.text}</Text>
+              <View style={styles.turn}>
+                <Text style={styles.heading}>Save to current conversation</Text>
+                <Text selectable>{currentProject?currentProject.name+' · ':''}{currentTitle}</Text>
+                <Pressable accessibilityRole="button" disabled={busy||!materialStore||!conversationId||savedIncomingVersion.current===incomingVersion.current} style={styles.secondary} onPress={()=>handleIncoming(true)}><Text>Save shared text here</Text></Pressable>
+                <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>navigate('conversations')}><Text>Choose another conversation</Text></Pressable>
+              </View>
+            </>}
+            {incoming.kind==='unsupported'&&<Text style={styles.note}>Unsupported share. Use plain text or a link up to 64,000 UTF-8 bytes; use file import for files.</Text>}
+            {incoming.kind!=='empty'&&<Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>handleIncoming(false)}><Text>Discard incoming share</Text></Pressable>}
+            {incoming.kind==='empty'&&<Text style={styles.note}>No pending share.</Text>}
+            {!!incomingStatus&&<Text accessibilityLiveRegion="polite" style={styles.note}>{incomingStatus}</Text>}
           </>}
           {page==='projects'&&<>
             <Text style={styles.heading}>Projects</Text>
