@@ -27,6 +27,7 @@ const fixture=async(fn)=>{
   let db=disk(join(dir,'chat.db'))
   try{
     let store=await openChatStore(db)
+    await store.createConversation('c','Test conversation')
     await fn({get store(){return store},async reopen(){db.close();db=disk(join(dir,'chat.db'));store=await openChatStore(db);return store}})
   }finally{db.close();rmSync(dir,{recursive:true,force:true})}
 }
@@ -94,3 +95,60 @@ test('SQL enforces one active turn, scoped writes and terminal immutability',asy
   await assert.rejects(f.store.finish('c','1','failed'))
   assert.equal((await f.store.list('c'))[0].answer,'')
 }))
+
+test('multiple conversations retain titles, empty conversations and selection after reopen, with isolated model context',async()=>fixture(async f=>{
+  await f.store.createConversation('second','Research')
+  await f.store.createConversation('empty','Empty conversation')
+  await f.store.renameConversation('c','First conversation')
+  await f.store.selectConversation('second')
+  const requests=[]
+  const fetcher=async(_url,init)=>{
+    requests.push(JSON.parse(init.body).messages)
+    return resp(chunk({content:'answer '+requests.length})+terminal('stop'))
+  }
+  await runStoredChat({store:f.store,conversationId:'c',id:'a',prompt:'private first',connection,fetcher})
+  await runStoredChat({store:f.store,conversationId:'second',id:'b',prompt:'private second',connection,fetcher})
+  const reopened=await f.reopen()
+  assert.equal(await reopened.selectedConversation(),'second')
+  const summaries=await reopened.conversations()
+  assert.deepEqual(summaries.map(x=>[x.id,x.title,x.turnCount]).sort(),[['c','First conversation',1],['empty','Empty conversation',0],['second','Research',1]])
+  await runStoredChat({store:reopened,conversationId:'second',id:'c2',prompt:'follow up',connection,fetcher})
+  assert.deepEqual(requests[1],[{role:'user',content:'private second'}])
+  assert.deepEqual(requests[2],[{role:'user',content:'private second'},{role:'assistant',content:'answer 2'},{role:'user',content:'follow up'}])
+  assert.equal((await reopened.list('c')).length,1)
+  await assert.rejects(reopened.selectConversation('missing'))
+  await assert.rejects(reopened.renameConversation('c',' '))
+  await assert.rejects(reopened.begin('missing','bad','no orphan'))
+  assert.equal(await reopened.selectedConversation(),'second')
+}))
+
+test('existing single-probe database migrates without rewriting history or overwriting renamed title',async()=>{
+  const directory=mkdtempSync(join(tmpdir(),'gb-chat-legacy-'))
+  const path=join(directory,'chat.db')
+  let db
+  try {
+    const legacy=new DatabaseSync(path)
+    legacy.exec(`CREATE TABLE direct_chat_turns (
+      sequence INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,conversation_id TEXT NOT NULL,
+      prompt TEXT NOT NULL,answer TEXT NOT NULL DEFAULT '',reasoning TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL,error TEXT);
+      INSERT INTO direct_chat_turns(id,conversation_id,prompt,answer,status) VALUES
+        ('legacy','direct-chat-probe','prior question','prior answer','complete'),
+        ('pending','direct-chat-probe','pending question','partial answer','streaming'),
+        ('other','another-legacy','other question','other answer','streaming');`)
+    legacy.close()
+    db=disk(path)
+    let store=await openChatStore(db)
+    assert.equal((await store.conversations()).length,2)
+    await store.recoverAll()
+    assert.deepEqual((await store.list('direct-chat-probe')).map(t=>[t.answer,t.status]),[['prior answer','complete'],['partial answer','interrupted']])
+    assert.equal((await store.list('another-legacy'))[0].status,'interrupted')
+    await store.renameConversation('direct-chat-probe','My old conversation')
+    await store.selectConversation('direct-chat-probe')
+    db.close();db=disk(path)
+    store=await openChatStore(db)
+    assert.equal((await store.conversations()).find(c=>c.id==='direct-chat-probe').title,'My old conversation')
+    assert.equal(await store.selectedConversation(),'direct-chat-probe')
+    assert.equal((await store.list('direct-chat-probe')).length,2)
+  }finally{db?.close();rmSync(directory,{recursive:true,force:true})}
+})

@@ -3,6 +3,7 @@ import { streamDirectChat, DirectChatError, type DirectChatRequest, type DirectC
 
 export type TurnStatus = 'streaming' | 'complete' | 'failed' | 'cancelled' | 'interrupted' | 'truncated' | 'filtered'
 export type ChatTurn = { id: string; prompt: string; answer: string; reasoning: string; status: TurnStatus; error: string | null }
+export type Conversation = { id: string; title: string; createdAt: number; turnCount: number }
 type SqlValue = string | number | null
 /** Narrow SQLite port. Expo and the disk-backed host test use the same SQL. */
 export interface ChatSqlite {
@@ -24,13 +25,59 @@ export async function openChatStore(db: ChatSqlite) {
       status TEXT NOT NULL CHECK(status IN ('streaming','complete','failed','cancelled','interrupted','truncated','filtered')),
       error TEXT
     );
+    CREATE TABLE IF NOT EXISTS direct_chat_conversations (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 120),
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS direct_chat_selection (
+      singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+      conversation_id TEXT NOT NULL
+    );
+    -- Idempotent migration of existing probe conversations; keep every turn and ID.
+    INSERT OR IGNORE INTO direct_chat_conversations(id,title,created_at)
+      SELECT conversation_id,
+        CASE WHEN conversation_id = 'direct-chat-probe' THEN 'Previous conversation' ELSE 'Recovered conversation' END,
+        0
+      FROM direct_chat_turns GROUP BY conversation_id;
+    CREATE INDEX IF NOT EXISTS direct_chat_turn_order ON direct_chat_turns(conversation_id,sequence);
     CREATE UNIQUE INDEX IF NOT EXISTS direct_chat_one_active
       ON direct_chat_turns(conversation_id) WHERE status = 'streaming';
   `)
   const requireChange = (result: {changes:number}) => {
     if(result.changes !== 1) throw new Error('Chat turn is absent or no longer active')
   }
+  const validTitle = (title: string) => {
+    const value = title.trim()
+    if (!value || value.length > 120) throw new Error('Conversation title must be 1–120 characters')
+    return value
+  }
   return {
+    conversations: () => db.getAllAsync<Conversation>(
+      `SELECT c.id,c.title,c.created_at AS createdAt,COUNT(t.id) AS turnCount
+       FROM direct_chat_conversations c LEFT JOIN direct_chat_turns t ON t.conversation_id = c.id
+       GROUP BY c.id ORDER BY c.created_at DESC,c.rowid DESC`),
+    async createConversation(id:string,title:string) {
+      if (!id.trim()) throw new Error('Conversation ID is required')
+      requireChange(await db.runAsync('INSERT INTO direct_chat_conversations(id,title,created_at) VALUES(?,?,?)',id,validTitle(title),Date.now()))
+    },
+    async renameConversation(id:string,title:string) {
+      requireChange(await db.runAsync('UPDATE direct_chat_conversations SET title = ? WHERE id = ?',validTitle(title),id))
+    },
+    async selectConversation(id:string) {
+      requireChange(await db.runAsync(`INSERT INTO direct_chat_selection(singleton,conversation_id)
+        SELECT 1,id FROM direct_chat_conversations WHERE id = ?
+        ON CONFLICT(singleton) DO UPDATE SET conversation_id = excluded.conversation_id`,id))
+    },
+    async selectedConversation() {
+      const rows = await db.getAllAsync<{id:string}>(`SELECT c.id FROM direct_chat_selection s
+        JOIN direct_chat_conversations c ON c.id = s.conversation_id WHERE s.singleton = 1`)
+      return rows[0]?.id ?? null
+    },
+    async recoverAll() {
+      // The foreground owner calls this once during initialization/reopen.
+      await db.runAsync("UPDATE direct_chat_turns SET status = 'interrupted', error = 'Foreground session ended before completion' WHERE status = 'streaming'")
+    },
     list: (conversationId: string) => db.getAllAsync<ChatTurn>(
       'SELECT id,prompt,answer,reasoning,status,error FROM direct_chat_turns WHERE conversation_id = ? ORDER BY sequence', conversationId),
     async recover(conversationId:string) {
@@ -38,7 +85,7 @@ export async function openChatStore(db: ChatSqlite) {
       await db.runAsync("UPDATE direct_chat_turns SET status = 'interrupted', error = 'Foreground session ended before completion' WHERE conversation_id = ? AND status = 'streaming'",conversationId)
     },
     async begin(conversationId:string,id:string,prompt:string) {
-      requireChange(await db.runAsync("INSERT INTO direct_chat_turns(id,conversation_id,prompt,status) VALUES(?,?,?,'streaming')",id,conversationId,prompt))
+      requireChange(await db.runAsync("INSERT INTO direct_chat_turns(id,conversation_id,prompt,status) SELECT ?,id,?,'streaming' FROM direct_chat_conversations WHERE id = ?",id,prompt,conversationId))
     },
     async append(conversationId:string,id:string,event:Extract<DirectChatEvent,{type:'text'|'reasoning'}>) {
       const field=event.type==='text'?'answer':'reasoning'
