@@ -18,6 +18,7 @@ import { boundedRead, materialFile, nativeMaterialFiles } from './native-materia
 import { isImageMime,MAX_IMAGE_BYTES,validateImageBytes } from '../model/image-input'
 import { captureCameraMaterial,CameraMaterialError } from './camera-material'
 import { nativeCameraPort } from './native-camera-material'
+import { canTranscribe,saveVoiceTranscription,transcriptionTarget,TranscriptionError,type TranscriptionTarget } from './voice-transcription'
 import { MAX_VOICE_BYTES,MAX_VOICE_DURATION_MS,VOICE_MIME,VoiceMaterialError,saveVoiceMaterial,validateVoiceBytes,voiceCacheFileName,type VoicePort } from './voice-material'
 import { Paths } from 'expo-file-system'
 import { canIncludeMaterial, selectionWithinLimits, MATERIAL_LIMIT_NOTE } from './material-context'
@@ -113,6 +114,11 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const selectedImageCount=selectedMaterials.filter(row=>isImageMime(row.mimeType)).length
   const [materialText,setMaterialText]=useState('')
   const [materialStatus,setMaterialStatus]=useState('')
+  const [transcribeId,setTranscribeId]=useState<string|null>(null)
+  const [transcribeEndpoint,setTranscribeEndpoint]=useState('')
+  const [transcribeModel,setTranscribeModel]=useState('')
+  const [transcribeKey,setTranscribeKey]=useState('')
+  useEffect(()=>{setTranscribeId(null);setTranscribeKey('')},[conversationId,page])
   const [preview,setPreview]=useState<({id:string;text:string}|{id:string;uri:string})|null>(null)
   const [prompt,setPrompt]=useState('')
   const [busy,setBusy]=useState(false)
@@ -531,6 +537,41 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       .finally(()=>{clearTimeout(timer);active.current=null;reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
     pending.current=run
   }
+  const transcribeSavedVoice=(row:MaterialRow,target:TranscriptionTarget)=>{
+    if(!materialStore||!conversationId||busy||active.current||reopening.current||row.conversationId!==conversationId)return
+    const controller=new AbortController()
+    active.current=controller;reopening.current=true
+    const timer=setTimeout(()=>controller.abort(),60000)
+    const foreground=AppState.addEventListener('change',state=>{if(state==='background')controller.abort()})
+    setBusy(true);setMaterialStatus('Transcribing selected audio…');setError('');setTranscribeKey('');setTranscribeId(null)
+    Keyboard.dismiss()
+    const run=(async()=>{
+      await voicePort?.stopPlayback()
+      const result=await saveVoiceTranscription({store:materialStore,conversationId,sourceId:row.id,sourceSha256:row.sha256,id:Crypto.randomUUID(),target,signal:controller.signal,fetcher,allowLoopback:__DEV__})
+      const verified=await materialStore.verify(conversationId,result.saved.id)
+      if(mounted.current){
+        setPreview({id:result.saved.id,text:new TextDecoder('utf-8',{fatal:true}).decode(verified.bytes)})
+        setMaterialStatus('Unreviewed transcript saved with its audio source. Original audio unchanged. Select the text explicitly for a chat request.')
+      }
+    })().catch(error=>{
+      if(mounted.current)setMaterialStatus(error instanceof TranscriptionError?error.message:'Unable to verify source or save transcript. Check local materials before retrying.')
+    }).then(async()=>{
+      const rows=await materialStore.list(conversationId)
+      if(mounted.current)setMaterials(rows)
+    }).catch(()=>{if(mounted.current)setMaterialStatus('Unable to read saved materials. Reopen storage.')})
+      .finally(()=>{foreground.remove();clearTimeout(timer);active.current=null;reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
+    pending.current=run
+  }
+  const confirmTranscription=(row:MaterialRow)=>{
+    if(busy||active.current||reopening.current)return
+    let target:TranscriptionTarget
+    try{target=transcriptionTarget({endpoint:transcribeEndpoint,model:transcribeModel,apiKey:transcribeKey},__DEV__)}
+    catch(error){setMaterialStatus(error instanceof TranscriptionError?error.message:'Invalid transcription target.');return}
+    Alert.alert('Send this audio for transcription?',row.name+' · '+row.size+' bytes\n\n'+target.endpoint+'\nModel: '+target.model+'\n\nThe service receives this audio and the configured credential, if any. Provider charges and retention may apply. No chat history or other materials are sent. Obtain consent before sending. The returned transcript may contain errors.',[
+      {text:'Cancel',style:'cancel'},
+      {text:'Send audio',onPress:()=>transcribeSavedVoice(row,target)}
+    ])
+  }
   const removeMaterial=(row:MaterialRow)=>Alert.alert('Remove local copy','Remove '+row.name+' from this conversation? The original source and chat are unchanged.',[
     {text:'Cancel',style:'cancel'},{text:'Remove',style:'destructive',onPress:()=>materialAction('remove',row.id)}
   ])
@@ -692,6 +733,15 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         {row.mimeType.startsWith('text/')&&row.size<=64000&&<Pressable accessibilityRole="button" accessibilityLabel={'Preview '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('preview',row.id)}><Text>Preview saved text</Text></Pressable>}
         {isImageMime(row.mimeType)&&row.size<=MAX_IMAGE_BYTES&&<Pressable accessibilityRole="button" accessibilityLabel={'Preview '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('preview',row.id)}><Text>Preview saved image</Text></Pressable>}
         {voicePort&&row.mimeType===VOICE_MIME&&row.size<=MAX_VOICE_BYTES&&<Pressable accessibilityRole="button" accessibilityLabel={'Play '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('play',row.id)}><Text>Play saved voice note</Text></Pressable>}
+        {canTranscribe(row)&&<Pressable accessibilityRole="button" accessibilityLabel={'Transcribe '+row.name} disabled={busy} style={styles.secondary} onPress={()=>{setTranscribeKey('');setTranscribeId(row.id)}}><Text>Transcribe saved audio</Text></Pressable>}
+        {transcribeId===row.id&&canTranscribe(row)&&<View style={styles.turn}>
+          <Text style={styles.note}>Choose an audio transcription service separately from chat. No service is selected by default. The endpoint and model remain in this session; the credential is not saved.</Text>
+          <TextInput accessibilityLabel="Transcription endpoint" value={transcribeEndpoint} onChangeText={setTranscribeEndpoint} autoCapitalize="none" autoCorrect={false} maxLength={1024} editable={!busy} style={styles.input} placeholder="https://host/v1/audio/transcriptions"/>
+          <TextInput accessibilityLabel="Transcription model" value={transcribeModel} onChangeText={setTranscribeModel} autoCapitalize="none" autoCorrect={false} maxLength={256} editable={!busy} style={styles.input} placeholder="Transcription model"/>
+          <TextInput accessibilityLabel="Transcription API key" value={transcribeKey} onChangeText={setTranscribeKey} secureTextEntry autoCapitalize="none" autoCorrect={false} maxLength={2048} editable={!busy} style={styles.input} placeholder="Optional API key"/>
+          <Pressable accessibilityRole="button" disabled={busy||!transcribeEndpoint.trim()||!transcribeModel.trim()} style={styles.secondary} onPress={()=>confirmTranscription(row)}><Text>Review and transcribe</Text></Pressable>
+          <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>{setTranscribeId(null);setTranscribeKey('')}}><Text>Close transcription setup</Text></Pressable>
+        </View>}
         <Pressable accessibilityRole="button" accessibilityLabel={'Share '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('share',row.id)}><Text>Share saved file</Text></Pressable>
       </>}
       {preview?.id===row.id&&<>

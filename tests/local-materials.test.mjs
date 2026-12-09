@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { openChatStore, runStoredChat } from '../src/probe/direct-chat-store.ts'
 import { openLocalMaterials, MAX_LOCAL_FILE_BYTES, safeFileName } from '../src/probe/local-materials.ts'
 import { captureCameraMaterial } from '../src/probe/camera-material.ts'
+import { saveVoiceTranscription } from '../src/probe/voice-transcription.ts'
 
 async function fixture(fn){
   const dir=mkdtempSync(join(tmpdir(),'gb-materials-'))
@@ -49,6 +50,38 @@ test('binary import stores exact independent bytes and survives reopening withou
   await f.reopen()
   assert.deepEqual(await f.materials.list('a'),[])
   assert.equal(existsSync(join(f.root,'binary')),false)
+}))
+test('transcript preserves original audio provenance after restart and only explicitly selected text enters chat',()=>fixture(async f=>{
+  // A synthetic bounded MP4 container exercises data ownership, not recognition.
+  const box=(type,value)=>{const content=Buffer.from(value),header=Buffer.alloc(8);header.writeUInt32BE(8+content.length);header.write(type,4,'ascii');return Buffer.concat([header,content])}
+  const audio=new Uint8Array(Buffer.concat([box('ftyp','M4A 0000'),box('mdat','synthetic audio'),box('moov','tracks')]))
+  const original=await f.materials.importFile('voice-original','a','Voice-fixture.m4a','audio/mp4',audio)
+  const id='11111111-1111-4111-8111-111111111111'
+  const transcript='检查现场之后，记录实际结果。'
+  const target={endpoint:'https://asr.invalid/v1/audio/transcriptions',model:'fixture-asr',apiKey:'synthetic-key'}
+  const result=await saveVoiceTranscription({store:f.materials,conversationId:'a',sourceId:original.id,sourceSha256:original.sha256,id,target,signal:new AbortController().signal,fetcher:async()=>new Response(JSON.stringify({text:transcript}),{headers:{'content-type':'application/json'}})})
+  assert.equal(result.saved.id,id)
+  await f.reopen()
+  assert.deepEqual((await f.materials.verify('a',original.id)).bytes,audio)
+  const derived=await f.materials.verify('a',id)
+  const [header,text]=new TextDecoder().decode(derived.bytes).split('\n\n')
+  assert.equal(JSON.parse(header).sourceMaterialSha256,original.sha256)
+  assert.equal(JSON.parse(header).sourceMaterialId,original.id)
+  assert.equal(JSON.parse(header).reviewStatus,'unreviewed')
+  assert.equal(text,transcript)
+  assert.deepEqual(await f.materials.list('b'),[])
+  await assert.rejects(f.materials.verify('b',id))
+  const requests=[]
+  const fetcher=async(_url,init)=>{requests.push(JSON.parse(init.body));return response()}
+  await runStoredChat({store:f.chat,conversationId:'a',id:'without-transcript',prompt:'ordinary question',connection,materials:{store:f.materials,ids:[]},includeHistory:false,fetcher})
+  assert.deepEqual(requests[0].messages,[{role:'user',content:'ordinary question'}])
+  await runStoredChat({store:f.chat,conversationId:'a',id:'with-transcript',prompt:'organize findings',connection,materials:{store:f.materials,ids:[id]},includeHistory:false,fetcher})
+  const message=JSON.parse(requests[1].messages[0].content)
+  assert.equal(message.selected_materials.length,1)
+  assert.equal(message.selected_materials[0].content,new TextDecoder().decode(derived.bytes))
+  assert.ok(!JSON.stringify(requests[1]).includes('synthetic audio'))
+  assert.ok(!JSON.stringify(requests[1]).includes(target.apiKey))
+  assert.equal((await f.chat.list('a'))[1].requestContext.materials[0].id,id)
 }))
 test('captured photo stays in its original conversation after restart and is transmitted only when explicitly selected',()=>fixture(async f=>{
   const bytes=new Uint8Array(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC','base64'))
