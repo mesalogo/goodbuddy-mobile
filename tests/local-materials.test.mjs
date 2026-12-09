@@ -11,6 +11,7 @@ import { openChatStore, runStoredChat } from '../src/probe/direct-chat-store.ts'
 import { openLocalMaterials, MAX_LOCAL_FILE_BYTES, safeFileName } from '../src/probe/local-materials.ts'
 import { captureCameraMaterial } from '../src/probe/camera-material.ts'
 import { saveVoiceTranscription } from '../src/probe/voice-transcription.ts'
+import { openLocalMatters } from '../src/probe/local-matters.ts'
 
 async function fixture(fn){
   const dir=mkdtempSync(join(tmpdir(),'gb-materials-'))
@@ -31,7 +32,7 @@ async function fixture(fn){
   try{
     await open()
     await chat.createConversation('a','First');await chat.createConversation('b','Second')
-    await fn({get chat(){return chat},get materials(){return materials},files,root,async reopen(){raw.close();await open()}})
+    await fn({get chat(){return chat},get materials(){return materials},get db(){return db},files,root,async reopen(){raw.close();await open()}})
   }finally{raw?.close();rmSync(dir,{recursive:true,force:true})}
 }
 test('binary import stores exact independent bytes and survives reopening without crossing conversations',()=>fixture(async f=>{
@@ -50,6 +51,51 @@ test('binary import stores exact independent bytes and survives reopening withou
   await f.reopen()
   assert.deepEqual(await f.materials.list('a'),[])
   assert.equal(existsSync(join(f.root,'binary')),false)
+}))
+test('a matter spans conversations while preserving recorded decisions, actions and source integrity across restart',()=>fixture(async f=>{
+  let matters=await openLocalMatters(f.db,f.materials)
+  await matters.create('matter','Inspect device','Establish a usable connection')
+  await matters.linkConversation('matter','a')
+  const source=await f.materials.importFile('source','a','Observation.txt','text/plain',new TextEncoder().encode('USB detected'))
+  await matters.append({id:'e1',matterId:'matter',conversationId:'a',kind:'understanding',text:'Device detected',materialId:source.id,materialSha256:source.sha256})
+  await matters.append({id:'e2',matterId:'matter',conversationId:'a',kind:'decision',text:'Test the connection'})
+  await assert.rejects(matters.append({id:'bad',matterId:'matter',conversationId:'b',kind:'result',text:'Not linked'}))
+  await matters.linkConversation('matter','b')
+  await matters.append({id:'e3',matterId:'matter',conversationId:'b',kind:'action',text:'Run connection test'})
+  await matters.append({id:'e4',matterId:'matter',conversationId:'b',kind:'result',text:'Reported connection passed'})
+  await f.reopen()
+  matters=await openLocalMatters(f.db,f.materials)
+  assert.equal((await matters.list())[0].intent,'Establish a usable connection')
+  assert.deepEqual((await matters.conversations('matter')).map(x=>x.id),['a','b'])
+  const entries=await matters.entries('matter')
+  assert.deepEqual(entries.map(e=>[e.id,e.conversationId,e.kind]),[['e1','a','understanding'],['e2','a','decision'],['e3','b','action'],['e4','b','result']])
+  assert.equal(entries[0].materialSha256,source.sha256)
+  assert.equal(await matters.checkSource('matter','e1'),'verified')
+  assert.deepEqual(await f.materials.list('b'),[])
+  assert.equal((await f.materials.verify('a',source.id)).row.sha256,source.sha256)
+  await f.materials.remove('a',source.id)
+  assert.equal(await matters.checkSource('matter','e1'),'missing')
+  await f.materials.importFile('source','a','Other.txt','text/plain',new TextEncoder().encode('Changed'))
+  assert.equal(await matters.checkSource('matter','e1'),'mismatch')
+  assert.equal((await matters.entries('matter')).length,4)
+}))
+test('matter rejects absent scope, wrong hash, invalid record and cross-conversation source; no implicit context',()=>fixture(async f=>{
+  const m=await openLocalMatters(f.db,f.materials)
+  await m.create('one','Matter one','Goal one')
+  await m.create('two','Matter two','Goal two')
+  await m.linkConversation('one','a')
+  await m.linkConversation('two','a')
+  await assert.rejects(m.linkConversation('one','a'))
+  await assert.rejects(m.linkConversation('one','absent'))
+  const src=await f.materials.importFile('other','b','Other.txt','text/plain',new TextEncoder().encode('private other conversation'))
+  const input={id:'record',matterId:'one',conversationId:'a',kind:'question',text:'How to proceed?'}
+  for(const change of [{matterId:'absent'},{kind:'complete'},{text:' '},{text:'中'.repeat(4001)},{materialId:src.id,materialSha256:src.sha256},{materialSha256:'wrong'}])await assert.rejects(m.append({...input,...change}))
+  await m.append(input)
+  assert.deepEqual(await m.entries('two'),[])
+  await assert.rejects(m.checkSource('two','record'))
+  let request
+  await runStoredChat({store:f.chat,conversationId:'a',id:'ordinary',prompt:'Hello',connection,materials:{store:f.materials,ids:[]},includeHistory:false,fetcher:async(_url,init)=>{request=JSON.parse(init.body);return response()}})
+  assert.deepEqual(request.messages,[{role:'user',content:'Hello'}])
 }))
 test('user revisions preserve source, reason, direct relationship and independent selection after reopening',()=>fixture(async f=>{
   const encoder=new TextEncoder()
