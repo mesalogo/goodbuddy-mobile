@@ -1,5 +1,5 @@
 import { buildRuntimeHistory, type HistorySourceMessage } from '../shared/portable/runtime-history.ts'
-import { streamDirectChat, DirectChatError, type DirectChatRequest, type DirectChatEvent } from '../model/direct-chat.ts'
+import { streamDirectChat, DirectChatError, type DirectChatRequest, type DirectChatEvent, type ChatMessage } from '../model/direct-chat.ts'
 
 import { prepareMaterialContext,type RequestContext } from './material-context.ts'
 import type { LocalMaterials } from './local-materials.ts'
@@ -196,7 +196,8 @@ export async function runStoredChat(input:{
   let failure:string|null='Model stream ended without terminal evidence'
   try {
     await refresh()
-    for await(const event of streamDirectChat({...connection,messages:[...(includeHistory?turnHistory(prior):[]),{role:'user',content:selected.prompt}]},fetcher)) {
+    const current:ChatMessage=typeof selected.prompt==='string'?{role:'user',content:selected.prompt}:{role:'user',content:selected.prompt}
+    for await(const event of streamDirectChat({...connection,messages:[...(includeHistory?turnHistory(prior):[]),current]},fetcher)) {
       if(event.type==='finish') {
         status=event.reason==='stop'?'complete':event.reason==='length'?'truncated':'filtered'
         failure=null

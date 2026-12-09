@@ -1,12 +1,12 @@
 import { createOpenAIChatCompletionsUrl } from './openai-endpoint.ts'
+import { checkedUserParts, type UserContentPart } from './image-input.ts'
 import { SseDataParser, SseFramingError } from './sse-data.ts'
 
-export type ChatMessage = {
-  role: 'system' | 'user' | 'assistant'
-  content: string
-}
+export type ChatMessage =
+  | {role:'system'|'assistant'|'user';content:string}
+  | {role:'user';content:readonly UserContentPart[]}
 
-/** Deliberately narrow: text chat only. A caller owns credentials and history. */
+/** Text and explicit inline image input; text output only. A caller owns credentials and history. */
 export type DirectChatRequest = {
   baseUrl: string
   model: string
@@ -60,9 +60,18 @@ function prepare(request: DirectChatRequest): { url: URL; headers: Record<string
   }
   if (typeof request.model !== 'string' || !request.model.trim()) invalid('Model name is required')
   if (!Array.isArray(request.messages) || !request.messages.length ||
-      request.messages.some(m => !m || !['system', 'user', 'assistant'].includes(m.role) || typeof m.content !== 'string')) {
-    invalid('Text chat messages are required')
+      request.messages.some(m => !m || !['system', 'user', 'assistant'].includes(m.role))) {
+    invalid('Chat messages are required')
   }
+  const messages=request.messages.map((m,index)=>{
+    if(typeof m.content==='string')return {role:m.role,content:m.content}
+    if(m.role!=='user'||index!==request.messages.length-1)invalid('Image input is allowed only in the current user message')
+    const parts=checkedUserParts(m.content)
+    if(!parts)invalid('Invalid inline image input')
+    if(url.protocol!=='https:'&&(url.search||!['127.0.0.1','localhost','[::1]'].includes(url.hostname)))
+      invalid('Image input requires HTTPS except loopback test endpoints')
+    return {role:m.role,content:parts}
+  })
   const headers: Record<string, string> = { 'content-type': 'application/json', accept: 'text/event-stream' }
   if (request.authentication === 'api-key') {
     if (typeof request.apiKey !== 'string' || !request.apiKey.trim() || /[\r\n]/u.test(request.apiKey)) invalid('A valid API key is required')
@@ -73,7 +82,7 @@ function prepare(request: DirectChatRequest): { url: URL; headers: Record<string
   }
   return { url, headers, body: JSON.stringify({
     model: request.model.trim(),
-    messages: request.messages.map(({role, content}) => ({role, content})),
+    messages,
     stream: true, n: 1
   }) }
 }
@@ -115,7 +124,7 @@ function readChunk(data: string, priorFinish?: Finish): { events: DirectChatEven
 }
 
 /**
- * Foreground OpenAI-compatible text stream. Inject the platform fetch adapter.
+ * Foreground OpenAI-compatible text output stream. Inject the platform fetch adapter.
  * An explicit finish reason and [DONE] are required for a terminal event.
  * No retry, durable run ownership, tool execution or persistence is implied.
  */

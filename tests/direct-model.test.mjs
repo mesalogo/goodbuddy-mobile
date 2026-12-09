@@ -132,3 +132,17 @@ describe('direct model transport',()=>{
     }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve))}
   })
 })
+
+it('restricts structured input to inline current-user image parts and safe destinations',async()=>{
+  const parts=[{type:'text',text:'inspect'},{type:'text',text:'source'},{type:'image_url',image_url:{url:'data:image/png;base64,aGVsbG8='}}]
+  const user={role:'user',content:parts}
+  for(const input of [
+    {...request,messages:[{role:'system',content:parts}]},
+    {...request,messages:[user,...request.messages]},
+    {...request,messages:[{role:'user',content:[parts[0],parts[1],{type:'image_url',image_url:{url:'https://example.invalid/image.png'}}]}]},
+    {...request,messages:[{role:'user',content:[parts[0],parts[1],{type:'image_url',image_url:{url:'data:image/png;base64,a==='}}]}]},
+    {...request,messages:[{role:'user',content:[parts[0],parts[1]]}]},
+    {...request,messages:[user],baseUrl:'http://192.168.1.1/v1'},
+    {...request,messages:[user],baseUrl:'http://localhost/v1?secret=fixture'},
+  ]) await assert.rejects(collect(input,async()=>assert.fail('unexpected request')),fails('invalid-request'))
+})

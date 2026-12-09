@@ -17,7 +17,7 @@ import java.io.RandomAccessFile;
 /** Supplies a tiny PNG and an oversized stream with either known or unknown size. */
 public final class FixtureProvider extends ContentProvider {
     private static final byte[] PNG = Base64.decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=", Base64.DEFAULT);
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", Base64.DEFAULT);
     private static final int LARGE = 8 * 1024 * 1024 + 1;
 
     @Override public boolean onCreate() { return true; }
