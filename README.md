@@ -14,7 +14,7 @@ npx expo install --check
 npx expo export --platform android
 ```
 
-The direct text chat probe writes each visible delta to a separate local SQLite database, records normal/abnormal termination, and reloads prior turns when sending the next message. It uses Expo fetch and the shared model adapter; API keys are ephemeral and require HTTPS. Connection settings are not persisted. No automatic retry or remote task ownership is implied. This is deliberately a small single-conversation probe, not the final storage or UI design.
+The direct text chat writes each visible delta to local SQLite, records normal/abnormal termination and reloads history from the selected conversation. Local conversations can be created, renamed and selected. Saved model connection envelopes use Expo SecureStore; API keys require HTTPS. An explicit OpenAI-compatible model catalog check uses GET /models without sending chat history or invoking generation. Completed answers support read-only native Markdown formatting (headings, emphasis, lists, quotes, tables and code); raw source remains selectable. Streaming and incomplete answers use plain text. HTML, link navigation and remote image loads are not executed by this renderer. Math and Mermaid remain source text. No automatic retry, knowledge indexing, cross-device sync or remote task ownership is implied.
 
 ## Android development APK
 
@@ -43,6 +43,6 @@ In the probe set the model base URL to http://127.0.0.1:8788/v1, leave the key e
 
 ## Evidence boundary
 
-The integration uses an isolated snapshot of the existing SDK57 probe and the already landed portable/direct-chat modules. Type checking, host tests (including actual HTTP and disk-backed SQLite reopen/reuse), dependency check, Android prebuild and Hermes bundle export have been exercised. ARM64 native debug APK build and signature verification have also succeeded. Installation, Android runtime, real provider and production remote protocol compatibility still need separate verification. No production identifier, distribution account or signing setup is established by the probe. The temporary Android application ID is for development only.
+The integration uses an isolated snapshot of the existing SDK57 probe and the already landed portable/direct-chat modules. Type checking, host tests (including actual HTTP and disk-backed SQLite reopen/reuse), dependency check, Android prebuild and Hermes bundle export have been exercised. ARM64 native debug APK build and signature verification have also succeeded. Dedicated Android emulator installation, standalone startup, local conversation and profile persistence, and mock HTTP model catalog and formatted response behavior have been observed. Physical-device acceptance, real provider compatibility, iOS runtime and production remote protocol compatibility still need separate verification. No production identifier, distribution account or signing setup is established by the probe. The temporary Android application ID is for development only.
 
 Related project: [GoodBuddy Desktop](https://github.com/mesalogo/goodbuddy).
