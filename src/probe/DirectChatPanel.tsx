@@ -3,13 +3,16 @@ import { View, Text, TextInput, Pressable, StyleSheet } from 'react-native'
 import { fetch as expoFetch } from 'expo/fetch'
 import * as Crypto from 'expo-crypto'
 import * as SQLite from 'expo-sqlite'
-import { openChatStore, runStoredChat, type ChatStore, type ChatTurn } from './direct-chat-store'
+import { openChatStore, runStoredChat, type ChatStore, type ChatTurn, type Conversation } from './direct-chat-store'
 
-const conversationId = 'direct-chat-probe'
 const fetcher: typeof fetch = (url,init) => expoFetch(String(url),init)
 
 export function DirectChatPanel() {
   const [store,setStore]=useState<ChatStore|null>(null)
+  const [conversations,setConversations]=useState<Conversation[]>([])
+  const [conversationId,setConversationId]=useState('')
+  const [title,setTitle]=useState('')
+  const drafts=useRef(new Map<string,string>())
   const [turns,setTurns]=useState<ChatTurn[]>([])
   const [baseUrl,setBaseUrl]=useState(process.env.EXPO_PUBLIC_DIRECT_CHAT_BASE_URL ?? '')
   const [model,setModel]=useState('probe-model')
@@ -29,10 +32,20 @@ export function DirectChatPanel() {
     try {
       const next=await openChatStore(db)
       if(!isAlive()){await db.closeAsync();return}
-      await next.recover(conversationId)
-      const rows=await next.list(conversationId)
+      await next.recoverAll()
+      let list=await next.conversations()
+      if(!list.length){
+        await next.createConversation(Crypto.randomUUID(),'New conversation')
+        list=await next.conversations()
+      }
+      const selected=await next.selectedConversation() ?? list[0]!.id
+      await next.selectConversation(selected)
+      const rows=await next.list(selected)
       if(!isAlive()){await db.closeAsync();return}
       database.current=db
+      setConversations(list);setConversationId(selected)
+      setTitle(list.find(c=>c.id===selected)!.title)
+      setPrompt(drafts.current.get(selected) ?? '')
       setTurns(rows);setStore(next)
     } catch(error) {
       await db.closeAsync().catch(()=>undefined)
@@ -60,6 +73,7 @@ export function DirectChatPanel() {
   const reopen=()=>{
     if(active.current||reopening.current||busy)return
     reopening.current=true
+    drafts.current.set(conversationId,prompt)
     setBusy(true);setStore(null);setError('')
     const old=database.current
     database.current=null
@@ -71,19 +85,49 @@ export function DirectChatPanel() {
     pending.current=run
   }
 
+  const changeConversation=(action:'new'|'select'|'rename',id?:string)=>{
+    if(!store||busy||active.current||reopening.current)return
+    if(action==='select'&&id===conversationId)return
+    reopening.current=true
+    setBusy(true);setError('')
+    drafts.current.set(conversationId,prompt)
+    const run=(async()=>{
+      let selected=conversationId
+      if(action==='new'){
+        selected=Crypto.randomUUID()
+        await store.createConversation(selected,'New conversation')
+      } else if(action==='select'){
+        selected=id!
+      } else {
+        await store.renameConversation(selected,title)
+      }
+      await store.selectConversation(selected)
+      const list=await store.conversations()
+      const rows=await store.list(selected)
+      if(mounted.current){
+        setConversations(list);setConversationId(selected)
+        setTitle(list.find(c=>c.id===selected)!.title)
+        setTurns(rows);setPrompt(drafts.current.get(selected) ?? '')
+      }
+    })().catch(()=>{if(mounted.current)setError('Unable to change conversation; reopen storage to read the saved state')})
+      .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
+    pending.current=run
+  }
+
   const send=()=>{
-    if(!store||active.current||reopening.current||!prompt.trim())return
+    if(!store||!conversationId||active.current||reopening.current||!prompt.trim())return
     const controller=new AbortController()
     active.current=controller
     setBusy(true);setError('')
     const text=prompt
-    setPrompt('')
+    setPrompt('');drafts.current.delete(conversationId)
     const run=runStoredChat({
       store,conversationId,id:Crypto.randomUUID(),prompt:text,
       connection:{baseUrl,model,authentication:apiKey?'api-key':'none',
         ...(apiKey?{apiKey}:{}),signal:controller.signal},
       fetcher,onCommitted:rows=>{if(mounted.current)setTurns(rows)}
-    }).catch(()=>{if(mounted.current){setError('Chat or local storage failed; reopen storage to read the actual saved state');setPrompt(text)}})
+    }).then(async()=>{const list=await store.conversations();if(mounted.current)setConversations(list)})
+      .catch(()=>{if(mounted.current){setError('Chat or local storage failed; reopen storage to read the actual saved state');setPrompt(text)}})
       .finally(()=>{active.current=null;pending.current=null;if(mounted.current)setBusy(false)})
     pending.current=run
   }
@@ -91,6 +135,13 @@ export function DirectChatPanel() {
   return <View style={styles.panel}>
     <Text style={styles.heading}>Direct model · local conversation</Text>
     <Text style={styles.note}>Foreground text chat using Expo fetch. API keys stay in memory; this probe does not save connection settings or keys. No remote task ownership.</Text>
+    <Text style={styles.heading}>Conversations</Text>
+    <Pressable accessibilityRole="button" disabled={busy||!store} style={styles.secondary} onPress={()=>changeConversation('new')}><Text>New conversation</Text></Pressable>
+    {conversations.map(c=><Pressable key={c.id} accessibilityRole="button" accessibilityState={{selected:c.id===conversationId,disabled:busy}} disabled={busy} style={[styles.secondary,c.id===conversationId&&styles.selected]} onPress={()=>changeConversation('select',c.id)}><Text>{c.title} · {c.turnCount} turn(s)</Text></Pressable>)}
+    {!!conversationId&&<View style={styles.rename}>
+      <TextInput accessibilityLabel="Conversation title" style={[styles.input,{flex:1}]} maxLength={120} value={title} onChangeText={setTitle} editable={!busy}/>
+      <Pressable accessibilityRole="button" disabled={busy||!title.trim()} style={styles.secondary} onPress={()=>changeConversation('rename')}><Text>Rename</Text></Pressable>
+    </View>}
     <TextInput accessibilityLabel="Model API base URL" style={styles.input} autoCapitalize="none" autoCorrect={false} value={baseUrl} onChangeText={setBaseUrl} placeholder="https://example.com/v1" editable={!busy}/>
     <TextInput accessibilityLabel="Model name" style={styles.input} autoCapitalize="none" autoCorrect={false} value={model} onChangeText={setModel} placeholder="Model name" editable={!busy}/>
     <TextInput accessibilityLabel="Ephemeral API key" style={styles.input} secureTextEntry autoCapitalize="none" autoCorrect={false} value={apiKey} onChangeText={setApiKey} placeholder="API key (optional, HTTPS only)" editable={!busy}/>
@@ -118,5 +169,7 @@ const styles=StyleSheet.create({
   button:{backgroundColor:'#1f5f8b',borderRadius:9,padding:12,alignItems:'center'},
   buttonText:{color:'#fff',fontWeight:'700'},
   secondary:{backgroundColor:'#edf2f6',borderRadius:9,padding:12,alignItems:'center'},
+  rename:{flexDirection:'row',alignItems:'center',gap:8},
+  selected:{borderWidth:2,borderColor:'#1f5f8b'},
   error:{color:'#a52d2d',fontSize:13}
 })
