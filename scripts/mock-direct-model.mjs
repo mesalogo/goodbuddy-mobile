@@ -12,6 +12,10 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' })
     return res.end(JSON.stringify({ ok: true, fixture: true }))
   }
+  if (req.method === 'GET' && new URL(req.url, 'http://localhost').pathname === '/v1/models') {
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+    return res.end(JSON.stringify({ object: 'list', data: [{id:'probe-model'}, {id:'probe-model-secondary'}] }))
+  }
   if (req.method !== 'POST' || new URL(req.url, 'http://localhost').pathname !== '/v1/chat/completions') {
     res.writeHead(404).end()
     return
