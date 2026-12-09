@@ -15,7 +15,8 @@ import { DirectChatError } from '../model/direct-chat'
 import { MarkdownAnswer } from './MarkdownAnswer'
 import { openLocalMaterials, type LocalMaterials, type MaterialRow } from './local-materials'
 import { boundedRead, materialFile, nativeMaterialFiles } from './native-material-files'
-import { canIncludeMaterial, MAX_CONTEXT_MATERIAL_BYTES, MAX_CONTEXT_MATERIAL_COUNT } from './material-context'
+import { isImageMime } from '../model/image-input'
+import { canIncludeMaterial, selectionWithinLimits, MATERIAL_LIMIT_NOTE } from './material-context'
 
 import { requireOptionalNativeModule } from 'expo'
 import { parseNativeShare,saveNativeShare,type NativeShareState,type IncomingSharePort } from './incoming-share'
@@ -92,6 +93,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [includeHistory,setIncludeHistory]=useState(true)
   const selectedMaterials=materials.filter(row=>selectedMaterialIds.includes(row.id))
   const selectedBytes=selectedMaterials.reduce((sum,row)=>sum+row.size,0)
+  const selectedImageCount=selectedMaterials.filter(row=>isImageMime(row.mimeType)).length
   const [materialText,setMaterialText]=useState('')
   const [materialStatus,setMaterialStatus]=useState('')
   const [preview,setPreview]=useState<{id:string;text:string}|null>(null)
@@ -430,8 +432,8 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const toggleMaterial=(row:MaterialRow)=>{
     if(busy||active.current||reopening.current||!canIncludeMaterial(row))return
     if(selectedMaterialIds.includes(row.id)){setSelectedMaterialIds(ids=>ids.filter(id=>id!==row.id));return}
-    if(selectedMaterialIds.length>=MAX_CONTEXT_MATERIAL_COUNT||selectedBytes+row.size>MAX_CONTEXT_MATERIAL_BYTES){
-      setMaterialStatus('Select at most 8 text files and 64000 bytes total.');return
+    if(!selectionWithinLimits([...selectedMaterials,row])){
+      setMaterialStatus(MATERIAL_LIMIT_NOTE);return
     }
     setSelectedMaterialIds(ids=>[...ids,row.id]);setMaterialStatus('')
   }
@@ -458,7 +460,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       })
       const list=await store.conversations()
       if(mounted.current)setConversations(list)
-    })().catch(()=>{if(mounted.current){setError('Chat, model configuration or local storage failed; reopen storage to read the saved state');setPrompt(text);setSelectedMaterialIds(selectedMaterialIds)}})
+    })().catch(()=>{if(mounted.current){setError('Chat preparation failed. Check model configuration, selected file format, size and integrity; reopen storage if needed.');setPrompt(text);setSelectedMaterialIds(selectedMaterialIds)}})
       .finally(()=>{active.current=null;pending.current=null;if(mounted.current)setBusy(false)})
     pending.current=run
   }
@@ -563,13 +565,13 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     <Text style={styles.heading}>Local materials and saved answers</Text>
     {!!materialStatus&&<Text accessibilityLiveRegion="polite" style={styles.note}>{materialStatus}</Text>}
     <Text style={styles.note}>To read a web page, save a single HTTPS URL, preview it, then choose Read web page.</Text>
-    <Text style={styles.note}>Private app copies, up to 8 MiB per file. Not automatically sent to a model or uploaded. Only selected UTF-8 text files enter the next request. Device backup policy may apply.</Text>
+    <Text style={styles.note}>Private app copies, up to 8 MiB per file. Not automatically sent to a model or uploaded. Selected UTF-8 text and PNG/JPEG images can enter the next request. Images require a vision-capable model; original metadata is included. Device backup policy may apply.</Text>
     <Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('pick')}><Text>Import local file</Text></Pressable>
     <TextInput accessibilityLabel="Material text or link" value={materialText} onChangeText={setMaterialText} style={[styles.input,{minHeight:60}]} multiline maxLength={64000} placeholder="Save text or link without fetching" editable={!busy}/>
     <Pressable accessibilityRole="button" disabled={busy||!materialStore||!materialText.trim()} style={styles.secondary} onPress={()=>materialAction('note')}><Text>Save text or link</Text></Pressable>
     {materials.map(row=><View key={row.id} style={styles.turn}>
       <Text selectable style={styles.prompt}>{row.name}</Text>
-      <Text style={styles.note}>{row.kind==='answer'?'Saved answer':'Imported material'} · {row.size} bytes · {row.state}</Text>
+      <Text style={styles.note}>{row.kind==='answer'?'Saved answer':'Imported material'} · {row.mimeType} · {row.size} bytes · {row.state}</Text>
       {row.state==='ready'&&<>
         {canIncludeMaterial(row)&&<Pressable accessibilityRole="checkbox" accessibilityState={{checked:selectedMaterialIds.includes(row.id)}} accessibilityLabel={'Use '+row.name+' in next request'} disabled={busy} style={[styles.secondary,selectedMaterialIds.includes(row.id)&&styles.selected]} onPress={()=>toggleMaterial(row)}><Text>{selectedMaterialIds.includes(row.id)?'Selected for next request':'Use in next request'}</Text></Pressable>}
         {row.mimeType.startsWith('text/')&&row.size<=64000&&<Pressable accessibilityRole="button" accessibilityLabel={'Preview '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('preview',row.id)}><Text>Preview saved text</Text></Pressable>}
@@ -631,7 +633,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       {t.requestContext&&<View style={{gap:3}}>
         <Text selectable style={styles.note}>Prepared request: {t.requestContext.origin} · {t.requestContext.model} · {t.requestContext.includeHistory?'with history':'current message only'}</Text>
         <Text style={styles.note}>Prepared materials: {t.requestContext.materials.length} (not delivery proof)</Text>
-        {t.requestContext.materials.map(ref=><Text key={ref.id} selectable style={styles.note}>{ref.name} · {ref.size} bytes · SHA-256 {ref.sha256}</Text>)}
+        {t.requestContext.materials.map(ref=><Text key={ref.id} selectable style={styles.note}>{ref.name} · {ref.mimeType} · {ref.size} bytes · SHA-256 {ref.sha256}</Text>)}
       </View>}
       <MarkdownAnswer source={t.answer} complete={t.status==='complete'}/>
       {t.status==='complete'&&!!t.answer.trim()&&<Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('answer',t.id)}><Text>Save answer as Markdown</Text></Pressable>}
@@ -653,13 +655,14 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           </View>
           {scopeExpanded&&<ScrollView style={{maxHeight:180}} nestedScrollEnabled keyboardShouldPersistTaps="handled" contentContainerStyle={{gap:6}}>
 
-    <Text style={styles.note}>Selected materials: {selectedMaterialIds.length} · {selectedBytes} bytes. Full text of selected files is included once; it is not automatically attached to later turns.</Text>
+    <Text style={styles.note}>Selected materials: {selectedMaterialIds.length} · {selectedBytes} bytes. Selected text and original image bytes are included once; they are not automatically attached to later turns. Images require a vision-capable model and may contain location or other metadata.</Text>
     {selectedMaterials.map(row=><Text key={row.id} style={styles.note}>{row.name} · {row.size} bytes</Text>)}
     {!!selectedMaterialIds.length&&<Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>setSelectedMaterialIds([])}><Text>Clear selected materials</Text></Pressable>}
     <Pressable accessibilityRole="checkbox" accessibilityLabel="Include conversation history" accessibilityState={{checked:includeHistory}} disabled={busy} style={[styles.secondary,includeHistory&&styles.selected]} onPress={()=>setIncludeHistory(value=>!value)}><Text>{includeHistory?'Include conversation history':'Current message only (no history)'}</Text></Pressable>
     <Text style={styles.note}>Earlier messages and answers may quote material content. Turn off history to omit those messages. Sending gives the chosen model service the selected data; its retention policy applies.</Text>
           </ScrollView>}
           {!scopeExpanded&&<Text style={styles.note}>{selectedMaterialIds.length} selected file(s) · {selectedBytes} bytes. {includeHistory?'Prior messages may contain material excerpts.':'No prior messages sent.'}</Text>}
+          {!scopeExpanded&&selectedImageCount>0&&<Text style={styles.note}>{selectedImageCount} image(s): original bytes and metadata sent to the chosen model. Vision support required.</Text>}
           <View style={styles.composeRow}>
     <TextInput accessibilityLabel="Direct chat prompt" onFocus={()=>setScopeExpanded(false)} style={[styles.input,styles.composeInput]} multiline value={prompt} onChangeText={setPrompt} placeholder="Write a message" editable={!busy}/>
     <Pressable accessibilityRole="button" disabled={busy||!store||!profileStore||!materialStore||!prompt.trim()||(selectedProfile!==null?!profileInfo:!baseUrl.trim()||!model.trim())} style={styles.button} onPress={send}><Text style={styles.buttonText}>Send to model</Text></Pressable>

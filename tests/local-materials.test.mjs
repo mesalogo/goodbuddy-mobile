@@ -1,3 +1,5 @@
+import {createServer} from 'node:http'
+import {once} from 'node:events'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
@@ -216,4 +218,58 @@ test('read web material then explicitly use it in a request and export the resul
   assert.equal((await f.materials.verify('a','result')).row.sourceTurnId,'web-turn')
   assert.equal(exported.kind,'answer')
   assert.deepEqual(await f.materials.list('b'),[])
+}))
+
+const pngFixture=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC','base64'))
+const jpegFixture=Uint8Array.from(Buffer.from('/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAAaADAAQAAAABAAAAAQAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAAQABAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A+L6KKK/lM/38P//Z','base64'))
+
+test('mixed image/text materials reach actual HTTP server exactly once, then answer and provenance survive reopen',()=>fixture(async f=>{
+  const image=await f.materials.importFile('photo','a','Photo.png','image/png',pngFixture)
+  await f.materials.importFile('jpeg','a','Photo.jpg','image/jpeg',jpegFixture)
+  await f.materials.importFile('note','a','Note.txt','text/plain',new TextEncoder().encode('selected note'))
+  await f.materials.importFile('private','a','Private.png','image/png',pngFixture)
+  await f.materials.importFile('other','b','Other.jpg','image/jpeg',jpegFixture)
+  const requests=[]
+  const server=createServer(async(req,res)=>{
+    const chunks=[]
+    for await(const chunk of req)chunks.push(chunk)
+    requests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')).messages)
+    res.writeHead(200,{'content-type':'text/event-stream'})
+    res.end(await response().text())
+  })
+  server.listen(0,'127.0.0.1');await once(server,'listening')
+  const local={baseUrl:'http://127.0.0.1:'+server.address().port+'/v1',model:'fixture-vision',authentication:'none'}
+  try{
+    assert.equal(requests.length,0)
+    await runStoredChat({store:f.chat,conversationId:'a',id:'vision',prompt:'inspect sources',connection:local,includeHistory:false,materials:{store:f.materials,ids:['photo','note','jpeg']}})
+    assert.equal(requests.length,1)
+    const parts=requests[0][0].content
+    assert.equal(parts.length,5)
+    assert.equal(JSON.parse(parts[0].text).selected_materials[0].content,'selected note')
+    assert.deepEqual(JSON.parse(parts[1].text).image_source,{id:'photo',name:'Photo.png'})
+    assert.equal(parts[2].image_url.url,'data:image/png;base64,'+Buffer.from(pngFixture).toString('base64'))
+    assert.deepEqual(JSON.parse(parts[3].text).image_source,{id:'jpeg',name:'Photo.jpg'})
+    assert.equal(parts[4].image_url.url,'data:image/jpeg;base64,'+Buffer.from(jpegFixture).toString('base64'))
+    assert.ok(!JSON.stringify(parts).includes('Private.png'))
+    const result=await f.materials.saveAnswer('result','a','vision')
+    await f.reopen()
+    assert.equal((await f.chat.list('a'))[0].status,'complete')
+    assert.equal((await f.chat.list('a'))[0].requestContext.materials[0].sha256,image.sha256)
+    assert.equal((await f.materials.verify('a','result')).row.sha256,result.sha256)
+    assert.equal(requests.length,1)
+    await runStoredChat({store:f.chat,conversationId:'a',id:'later',prompt:'continue',connection:local})
+    assert.deepEqual(requests[1],[{role:'user',content:'inspect sources'},{role:'assistant',content:'fixture answer'},{role:'user',content:'continue'}])
+    assert.ok(!JSON.stringify(await f.chat.list('a')).includes('data:image/'))
+  }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve))}
+}))
+
+test('reject spoofed, truncated, CRC-damaged, cross-conversation and excessive image selections before network or turn',()=>fixture(async f=>{
+  const damaged=pngFixture.slice();damaged[damaged.length-5]^=1
+  const sources=[['bad-crc','a','image/png',damaged],['truncated','a','image/png',pngFixture.slice(0,-12)],['spoof','a','image/jpeg',pngFixture],['foreign','b','image/png',pngFixture],['large-image','a','image/png',new Uint8Array(4*1024*1024+1)],['bad-jpeg','a','image/jpeg',jpegFixture.slice(0,-2)]]
+  for(const [id,c,mime,bytes] of sources)await f.materials.importFile(id,c,id,mime,bytes)
+  for(let i=0;i<5;i++)await f.materials.importFile('valid'+i,'a','image'+i+'.png','image/png',pngFixture)
+  for(const ids of [...sources.map(([id])=>[id]),Array.from({length:5},(_,i)=>'valid'+i)]){
+    await assert.rejects(runStoredChat({store:f.chat,conversationId:'a',id:'invalid',prompt:'inspect',connection,materials:{store:f.materials,ids},fetcher:async()=>assert.fail('unexpected request')}))
+  }
+  assert.deepEqual(await f.chat.list('a'),[])
 }))
