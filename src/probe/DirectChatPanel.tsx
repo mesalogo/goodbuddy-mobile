@@ -17,7 +17,10 @@ import { openLocalMaterials, type LocalMaterials, type MaterialRow } from './loc
 import { boundedRead, materialFile, nativeMaterialFiles } from './native-material-files'
 import { canIncludeMaterial, MAX_CONTEXT_MATERIAL_BYTES, MAX_CONTEXT_MATERIAL_COUNT } from './material-context'
 
-import { parseIncomingShare,equalIncomingShare,saveIncomingShare,type ShareRead } from './incoming-share'
+import { requireOptionalNativeModule } from 'expo'
+import { parseNativeShare,saveNativeShare,type NativeShareState,type IncomingSharePort } from './incoming-share'
+
+const incomingPort=Platform.OS==='android'?requireOptionalNativeModule<IncomingSharePort>('GoodBuddyIncomingShare'):null
 
 const fetcher: typeof fetch = (url,init) => expoFetch(String(url),init)
 
@@ -101,63 +104,61 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const mounted=useRef(false)
   const pending=useRef<Promise<unknown>|null>(null)
 
-  const [incoming,setIncoming]=useState<ShareRead>({kind:'empty'})
-  const incomingRef=useRef<ShareRead>({kind:'empty'})
-  const incomingVersion=useRef(0)
-  const savedIncomingVersion=useRef<number|null>(null)
+  const [incoming,setIncoming]=useState<NativeShareState>({kind:'empty'})
+  const incomingRef=useRef<NativeShareState>({kind:'empty'})
+  const incomingRead=useRef(0)
+  const savedIncomingToken=useRef<string|null>(null)
   const [incomingStatus,setIncomingStatus]=useState('')
-  const refreshIncoming=(newIntent=false)=>{
-    if(Platform.OS!=='android')return
+  const applyIncoming=(next:NativeShareState)=>{
+    incomingRef.current=next;setIncoming(next)
+  }
+  const refreshIncoming=async()=>{
+    if(!incomingPort)return
+    const version=++incomingRead.current
     try{
-      const next=parseIncomingShare(Sharing.getSharedPayloads())
-      if(newIntent||!equalIncomingShare(next,incomingRef.current)){
-        incomingVersion.current++
-        incomingRef.current=next;setIncoming(next);setIncomingStatus('')
+      const next=parseNativeShare(await incomingPort.snapshot())
+      if(version!==incomingRead.current)return
+      const previous=incomingRef.current
+      if(previous.kind==='empty'||next.kind==='empty'||previous.token!==next.token){
+        applyIncoming(next);setIncomingStatus('')
       }
-    }catch{setIncomingStatus('Unable to read shared text. Share it again from the source app.')}
+    }catch{if(version===incomingRead.current)setIncomingStatus('Unable to read shared content. Share it again from the source app.')}
   }
   useEffect(()=>{
-    if(Platform.OS!=='android')return
-    // Raw payloads only: useIncomingShare/getResolvedSharedPayloadsAsync may fetch URLs.
-    refreshIncoming()
+    if(!incomingPort)return
+    void refreshIncoming()
     const link=Linking.addEventListener('url',event=>{
-      if(event.url.endsWith('://expo-sharing'))refreshIncoming(true)
+      if(event.url.endsWith('://expo-sharing'))void refreshIncoming()
     })
-    const app=AppState.addEventListener('change',state=>{if(state==='active')refreshIncoming()})
-    return ()=>{link.remove();app.remove()}
+    const app=AppState.addEventListener('change',state=>{if(state==='active')void refreshIncoming()})
+    return ()=>{incomingRead.current++;link.remove();app.remove()}
   },[])
-  const finishIncoming=(snapshot:ShareRead,version:number)=>{
-    // A different share may have arrived while the previous file was being saved.
-    const current=parseIncomingShare(Sharing.getSharedPayloads())
-    if(incomingVersion.current!==version||!equalIncomingShare(current,snapshot)){
-      refreshIncoming();return false
-    }
-    Sharing.clearSharedPayloads()
-    incomingVersion.current++;incomingRef.current={kind:'empty'};setIncoming({kind:'empty'})
-    return true
-  }
   const handleIncoming=(save:boolean)=>{
-    if(Platform.OS!=='android'||busy||active.current||reopening.current)return
-    const snapshot=incomingRef.current,version=incomingVersion.current
-    if(snapshot.kind==='empty'||(save&&(snapshot.kind!=='ready'||!materialStore||!conversationId||savedIncomingVersion.current===version)))return
+    if(!incomingPort||busy||active.current||reopening.current)return
+    const port=incomingPort,snapshot=incomingRef.current
+    if(snapshot.kind==='empty'||(save&&(snapshot.kind!=='ready'||!materialStore||!conversationId||savedIncomingToken.current===snapshot.token)))return
     reopening.current=true;setBusy(true);setIncomingStatus('')
     const target=conversationId
     const run=(async()=>{
-      // Confirm the raw data still corresponds to the displayed share.
-      if(!equalIncomingShare(parseIncomingShare(Sharing.getSharedPayloads()),snapshot)){
-        refreshIncoming();throw new Error('Share changed')
+      const current=parseNativeShare(await port.snapshot())
+      if(current.kind==='empty'||current.token!==snapshot.token){
+        applyIncoming(current);throw new Error('Share changed')
       }
       if(save&&snapshot.kind==='ready'&&materialStore){
-        await saveIncomingShare(materialStore,target,Crypto.randomUUID(),snapshot.share)
-        savedIncomingVersion.current=version
+        await saveNativeShare(materialStore,port,target,Crypto.randomUUID(),snapshot)
+        savedIncomingToken.current=snapshot.token
         const rows=await materialStore.list(target)
         if(mounted.current)setMaterials(rows)
       }
       if(!mounted.current)return
-      const cleared=finishIncoming(snapshot,version)
-      setIncomingStatus(save?'Shared text saved and verified locally. No model request.':'Share discarded.')
-      if(cleared&&save){setMaterialStatus('Shared text saved and verified locally.');setPage('materials')}
-    })().catch(()=>{if(mounted.current)setIncomingStatus('Share operation did not finish. Check saved materials before retrying.')})
+      // Native compare-and-clear is serialized with new intent delivery.
+      const cleared=await port.clear(snapshot.token)
+      await refreshIncoming()
+      setIncomingStatus(save?(cleared?'Shared material saved and verified locally. No model request.':'Previous material saved locally; newer share retained.'):(cleared?'Share discarded.':'Share changed; newest share retained.'))
+      if(cleared&&save&&incomingRef.current.kind==='empty'){
+        setMaterialStatus('Shared material saved and verified locally.');setPage('materials')
+      }
+    })().catch(()=>{if(mounted.current)setIncomingStatus('Share operation did not finish. File may exceed 8 MiB or lack a read grant. Check saved materials before retrying.')})
       .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
     pending.current=run
   }
@@ -490,18 +491,19 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           </>}
           {page==='incoming'&&<>
             <Text style={styles.heading}>Incoming share</Text>
-            <Text style={styles.note}>Nothing is sent to a model. Links are kept as text without opening them. Save to keep a local copy; a pending system share is temporary.</Text>
+            <Text style={styles.note}>Nothing is sent to a model. Links are kept as text without opening them. Shared files are read only after you confirm save, up to 8 MiB. A pending system share is temporary.</Text>
             {incoming.kind==='ready'&&<>
-              <Text style={styles.prompt}>{incoming.share.kind==='url'?'Shared link':'Shared text'} · {incoming.share.size} bytes</Text>
-              <Text selectable style={styles.answer}>{incoming.share.text}</Text>
+              {incoming.share.kind==='file'
+                ? <Text selectable style={styles.prompt}>Shared file · {incoming.share.mimeType} · filename and size checked on save</Text>
+                : <><Text style={styles.prompt}>{incoming.share.kind==='url'?'Shared link':'Shared text'} · {incoming.share.size} bytes</Text><Text selectable style={styles.answer}>{incoming.share.text}</Text></>}
               <View style={styles.turn}>
                 <Text style={styles.heading}>Save to current conversation</Text>
                 <Text selectable>{currentProject?currentProject.name+' · ':''}{currentTitle}</Text>
-                <Pressable accessibilityRole="button" disabled={busy||!materialStore||!conversationId||savedIncomingVersion.current===incomingVersion.current} style={styles.secondary} onPress={()=>handleIncoming(true)}><Text>Save shared text here</Text></Pressable>
+                <Pressable accessibilityRole="button" disabled={busy||!materialStore||!conversationId||savedIncomingToken.current===incoming.token} style={styles.secondary} onPress={()=>handleIncoming(true)}><Text>{incoming.share.kind==='file'?'Save shared file here':'Save shared text here'}</Text></Pressable>
                 <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>navigate('conversations')}><Text>Choose another conversation</Text></Pressable>
               </View>
             </>}
-            {incoming.kind==='unsupported'&&<Text style={styles.note}>Unsupported share. Use plain text or a link up to 64,000 UTF-8 bytes; use file import for files.</Text>}
+            {incoming.kind==='unsupported'&&<Text style={styles.note}>Unsupported share. Use a single plain text, link, image, PDF or supported document with a read grant.</Text>}
             {incoming.kind!=='empty'&&<Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>handleIncoming(false)}><Text>Discard incoming share</Text></Pressable>}
             {incoming.kind==='empty'&&<Text style={styles.note}>No pending share.</Text>}
             {!!incomingStatus&&<Text accessibilityLiveRegion="polite" style={styles.note}>{incomingStatus}</Text>}

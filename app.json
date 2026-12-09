@@ -30,7 +30,13 @@
           "android": {
             "enabled": true,
             "singleShareMimeTypes": [
-              "text/plain"
+              "text/plain",
+              "image/*",
+              "application/pdf",
+              "application/octet-stream",
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              "application/vnd.openxmlformats-officedocument.presentationml.presentation"
             ],
             "multipleShareMimeTypes": []
           },

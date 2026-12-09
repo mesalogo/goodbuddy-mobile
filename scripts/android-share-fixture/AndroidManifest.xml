@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.goodbuddy.test.sharefixture">
+  <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="30"/>
+  <application android:label="GoodBuddy synthetic share fixture" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:allowBackup="false">
+    <activity android:name=".SendActivity" android:exported="true"/>
+    <provider android:name=".FixtureProvider" android:authorities="org.goodbuddy.test.sharefixture.files" android:exported="false" android:grantUriPermissions="true"/>
+  </application>
+</manifest>
