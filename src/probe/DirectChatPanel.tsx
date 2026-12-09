@@ -9,6 +9,7 @@ import { openModelProfiles, type ModelProfiles } from '../model/model-profiles'
 import { nativeProfileSecrets } from '../model/native-profile-secrets'
 import { listModels } from '../model/model-catalog'
 import { DirectChatError } from '../model/direct-chat'
+import { MarkdownAnswer } from './MarkdownAnswer'
 
 const fetcher: typeof fetch = (url,init) => expoFetch(String(url),init)
 
@@ -269,7 +270,7 @@ export function DirectChatPanel() {
     </>}
     {turns.map(t=><View key={t.id} style={styles.turn}>
       <Text selectable style={styles.prompt}>{t.prompt}</Text>
-      <Text selectable style={styles.answer}>{t.answer||'—'}</Text>
+      <MarkdownAnswer source={t.answer} complete={t.status==='complete'}/>
       {!!t.reasoning&&<Text selectable style={styles.note}>Reasoning: {t.reasoning}</Text>}
       <Text style={styles.note}>Saved state: {t.status}{t.error?' · '+t.error:''}</Text>
     </View>)}
