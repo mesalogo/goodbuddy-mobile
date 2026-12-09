@@ -24,7 +24,21 @@
     },
     "plugins": [
       "expo-sqlite",
-      "expo-sharing",
+      [
+        "expo-sharing",
+        {
+          "android": {
+            "enabled": true,
+            "singleShareMimeTypes": [
+              "text/plain"
+            ],
+            "multipleShareMimeTypes": []
+          },
+          "ios": {
+            "enabled": false
+          }
+        }
+      ],
       "expo-splash-screen",
       [
         "expo-secure-store",
