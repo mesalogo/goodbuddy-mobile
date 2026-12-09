@@ -31,3 +31,28 @@ test('explicit save passes exact bytes, destination and safe filename to existin
   await assert.rejects(saveIncomingShare(store,'chosen-conversation','bad',{...share,size:0}))
   assert.equal(calls.length,1)
 })
+
+test('native snapshots preserve distinct intent tokens, reject malformed state and keep files as metadata',async()=>{
+  const {parseNativeShare}=await import('../src/probe/incoming-share.ts')
+  const a='11111111-1111-1111-1111-111111111111',b='22222222-2222-2222-2222-222222222222'
+  assert.deepEqual(parseNativeShare({kind:'file',token:a,mimeType:'image/png'}),{kind:'ready',token:a,share:{kind:'file',mimeType:'image/png'}})
+  assert.notDeepEqual(parseNativeShare({kind:'text',token:a,text:'same'}),parseNativeShare({kind:'text',token:b,text:'same'}))
+  assert.deepEqual(parseNativeShare({kind:'unsupported',token:a}),{kind:'unsupported',token:a})
+  assert.throws(()=>parseNativeShare({kind:'file',token:'bad',mimeType:'image/png'}))
+})
+
+test('file saving accepts bounded native bytes only and never reads arbitrary paths or network URLs',async()=>{
+  const {parseNativeShare,saveNativeShare}=await import('../src/probe/incoming-share.ts')
+  const token='11111111-1111-1111-1111-111111111111'
+  const selected=parseNativeShare({kind:'file',token,mimeType:'image/png'})
+  const calls=[]
+  const store={async importFile(...args){calls.push(args);return {id:args[0]}}}
+  const payload={name:'fixture.png',mimeType:'image/png',size:4,base64:'AP+AAg=='}
+  const port={async readFile(id){assert.equal(id,token);return payload}}
+  await saveNativeShare(store,port,'chosen','id',selected)
+  assert.deepEqual(calls,[['id','chosen','fixture.png','image/png',Uint8Array.of(0,255,128,2)]])
+  for(const bad of [{...payload,size:8388609},{...payload,size:5},{...payload,mimeType:'text/plain'},{...payload,base64:'not base64'}]){
+    await assert.rejects(saveNativeShare(store,{async readFile(){return bad}},'chosen','bad',selected))
+  }
+  assert.equal(calls.length,1)
+})

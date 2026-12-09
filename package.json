@@ -24,7 +24,7 @@
     "expo-document-picker": "~57.0.3",
     "expo-file-system": "~57.0.7",
     "expo-secure-store": "~57.0.4",
-    "expo-sharing": "~57.0.27",
+    "expo-sharing": "57.0.27",
     "expo-splash-screen": "~57.0.12",
     "expo-sqlite": "~57.0.7",
     "expo-status-bar": "~57.0.1",
@@ -38,5 +38,10 @@
     "@types/react": "~19.2.2",
     "tsx": "^4.23.15",
     "typescript": "~6.0.3"
+  },
+  "expo": {
+    "autolinking": {
+      "nativeModulesDir": "./modules"
+    }
   }
 }
