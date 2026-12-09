@@ -1,0 +1,87 @@
+import type { ChatSqlite } from './direct-chat-store.ts'
+
+export const MAX_LOCAL_FILE_BYTES=8*1024*1024
+export type Material={id:string;conversationId:string;name:string;mimeType:string;size:number;sha256:string;kind:'material'|'answer';sourceTurnId:string|null;createdAt:number}
+export type MaterialRow=Material & {state:'staging'|'ready'|'deleting'}
+export interface MaterialFiles {
+  write(id:string,name:string,bytes:Uint8Array):Promise<void>
+  read(id:string,name:string):Promise<Uint8Array>
+  remove(id:string):Promise<void>
+  digest(bytes:Uint8Array):Promise<string>
+}
+const columns='id,conversation_id AS conversationId,name,mime_type AS mimeType,size,sha256,kind,source_turn_id AS sourceTurnId,created_at AS createdAt,state'
+function validId(id:string){
+  if(!/^[a-zA-Z0-9-]{1,80}$/u.test(id))throw new Error('Invalid local file ID')
+}
+export function safeFileName(name:string){
+  const result=Array.from(name.replace(/[\\/\u0000-\u001f\u007f:*?"<>|]/gu,'_').trim().replace(/^\.+/u,'_')).slice(0,100).join('').trim()
+  const encoder=new TextEncoder()
+  let bounded=result
+  while(encoder.encode(bounded).byteLength>180)bounded=Array.from(bounded).slice(0,-1).join('').trim()
+  return bounded||'material'
+}
+function validMime(value:string){
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/iu.test(value)&&value.length<=100?value:'application/octet-stream'
+}
+export async function openLocalMaterials(db:ChatSqlite,files:MaterialFiles){
+  await db.execAsync(`
+    CREATE TABLE IF NOT EXISTS local_materials(
+      id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,name TEXT NOT NULL,mime_type TEXT NOT NULL,
+      size INTEGER NOT NULL,sha256 TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('material','answer')),
+      source_turn_id TEXT,created_at INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('staging','ready','deleting'))
+    );
+    CREATE INDEX IF NOT EXISTS local_material_conversation ON local_materials(conversation_id,created_at);
+  `)
+  const one=(r:{changes:number})=>{if(r.changes!==1)throw new Error('Local material state changed')}
+  const find=async(conversationId:string,id:string)=>(await db.getAllAsync<MaterialRow>('SELECT '+columns+' FROM local_materials WHERE conversation_id=? AND id=?',conversationId,id))[0]
+  const removePending=async(row:MaterialRow)=>{
+    validId(row.id)
+    await files.remove(row.id)
+    one(await db.runAsync("DELETE FROM local_materials WHERE id=? AND conversation_id=? AND state<>'ready'",row.id,row.conversationId))
+  }
+  // Only the single foreground owner opens this store, never during a mutation.
+  for(const row of await db.getAllAsync<MaterialRow>("SELECT "+columns+" FROM local_materials WHERE state<>'ready'")){
+    try{await removePending(row)}catch{/* Keep explicit pending cleanup record. */}
+  }
+  async function save(input:{id:string;conversationId:string;name:string;mimeType:string;bytes:Uint8Array;kind:'material'|'answer';sourceTurnId:string|null}){
+    validId(input.id)
+    if(input.bytes.byteLength>MAX_LOCAL_FILE_BYTES)throw new Error('Local file exceeds 8 MiB limit')
+    const row:MaterialRow={id:input.id,conversationId:input.conversationId,name:safeFileName(input.name),mimeType:validMime(input.mimeType),size:input.bytes.byteLength,sha256:await files.digest(input.bytes),kind:input.kind,sourceTurnId:input.sourceTurnId,createdAt:Date.now(),state:'staging'}
+    one(await db.runAsync(`INSERT INTO local_materials(id,conversation_id,name,mime_type,size,sha256,kind,source_turn_id,created_at,state)
+      SELECT ?,id,?,?,?,?,?,?,?,'staging' FROM direct_chat_conversations WHERE id=?`,row.id,row.name,row.mimeType,row.size,row.sha256,row.kind,row.sourceTurnId,row.createdAt,row.conversationId))
+    try{
+      await files.write(row.id,row.name,input.bytes)
+      const actual=await files.read(row.id,row.name)
+      if(actual.byteLength!==row.size||await files.digest(actual)!==row.sha256)throw new Error('Local file readback mismatch')
+    }catch{
+      try{await removePending(row)}catch{/* Retry pending cleanup on reopen. */}
+      throw new Error('Unable to save and verify local file')
+    }
+    one(await db.runAsync("UPDATE local_materials SET state='ready' WHERE id=? AND state='staging'",row.id))
+    return {...row,state:'ready' as const}
+  }
+  return {
+    list:(conversationId:string)=>db.getAllAsync<MaterialRow>("SELECT "+columns+" FROM local_materials WHERE conversation_id=? ORDER BY created_at DESC,rowid DESC",conversationId),
+    importFile:(id:string,conversationId:string,name:string,mimeType:string,bytes:Uint8Array)=>save({id,conversationId,name,mimeType,bytes,kind:'material',sourceTurnId:null}),
+    async saveAnswer(id:string,conversationId:string,turnId:string){
+      const turn=(await db.getAllAsync<{answer:string}>("SELECT answer FROM direct_chat_turns WHERE conversation_id=? AND id=? AND status='complete'",conversationId,turnId))[0]
+      if(!turn||!turn.answer.trim())throw new Error('No completed answer to save')
+      return save({id,conversationId,name:'Answer-'+id+'.md',mimeType:'text/markdown',bytes:new TextEncoder().encode(turn.answer),kind:'answer',sourceTurnId:turnId})
+    },
+    async verify(conversationId:string,id:string){
+      const row=await find(conversationId,id)
+      if(!row||row.state!=='ready')throw new Error('Local file is unavailable')
+      const bytes=await files.read(row.id,row.name)
+      if(bytes.byteLength!==row.size||await files.digest(bytes)!==row.sha256)throw new Error('Local file integrity check failed')
+      return {row,bytes}
+    },
+    async remove(conversationId:string,id:string){
+      const row=await find(conversationId,id)
+      if(!row)throw new Error('Local file does not exist')
+      if(row.state==='ready')one(await db.runAsync("UPDATE local_materials SET state='deleting' WHERE id=? AND conversation_id=? AND state='ready'",id,conversationId))
+      await removePending(row)
+    }
+  }
+}
+export type LocalMaterials=Awaited<ReturnType<typeof openLocalMaterials>>
