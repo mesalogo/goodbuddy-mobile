@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { DatabaseSync } from 'node:sqlite'
+import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { openModelProfiles } from '../src/model/model-profiles.ts'
+import { streamDirectChat } from '../src/model/direct-chat.ts'
+
+const connection={baseUrl:'https://example.invalid/v1?version=fixture&token=fixture-query-only',model:'fixture-model',authentication:'api-key',apiKey:'fixture-key-only'}
+const noauth={baseUrl:'http://127.0.0.1:8788/v1',model:'fixture',authentication:'none'}
+async function fixture(fn){
+  const dir=mkdtempSync(join(tmpdir(),'gb-profile-test-'))
+  const path=join(dir,'profile.db')
+  const values=new Map()
+  const secrets={async get(key){return values.get(key)??null},async set(key,value){values.set(key,value)},async remove(key){values.delete(key)}}
+  let raw,db,profiles
+  async function open(){
+    raw=new DatabaseSync(path)
+    db={async execAsync(sql){raw.exec(sql)},async runAsync(sql,...params){return raw.prepare(sql).run(...params)},async getAllAsync(sql,...params){return raw.prepare(sql).all(...params).map(row=>({...row}))}}
+    profiles=await openModelProfiles(db,secrets)
+  }
+  try{
+    await open()
+    await fn({get profiles(){return profiles},get db(){return db},secrets,values,path,async reopen(){raw.close();await open()}})
+  }finally{raw?.close();rmSync(dir,{recursive:true,force:true})}
+}
+
+test('profiles survive database reopen, select distinct connection envelopes, and never store keys or URL queries in SQL',()=>fixture(async f=>{
+  await f.profiles.create('one','Research',connection)
+  await f.profiles.create('two','Local fixture',noauth)
+  await f.profiles.select('one')
+  await f.reopen()
+  assert.equal(await f.profiles.selected(),'one')
+  assert.deepEqual(await f.profiles.resolve('one'),connection)
+  assert.deepEqual(await f.profiles.resolve('two'),noauth)
+  assert.deepEqual(await f.profiles.list(),[{id:'two',name:'Local fixture'},{id:'one',name:'Research'}])
+  const bytes=readFileSync(f.path).toString('utf8')
+  for(const secret of [connection.apiKey,'fixture-query-only',connection.baseUrl]) assert.equal(bytes.includes(secret),false)
+  let seen
+  for await(const _ of streamDirectChat({...await f.profiles.resolve('one'),messages:[{role:'user',content:'synthetic'}]},async(url,init)=>{
+    seen={url,authorization:init.headers.authorization,body:JSON.parse(init.body)}
+    return new Response('data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}})
+  })){}
+  assert.equal(seen.authorization,'Bearer '+connection.apiKey)
+  assert.equal(seen.url,'https://example.invalid/v1/chat/completions?version=fixture&token=fixture-query-only')
+  assert.equal(seen.body.model,connection.model)
+  await f.profiles.select('two')
+  await f.reopen()
+  assert.equal(await f.profiles.selected(),'two')
+  await f.profiles.remove('one')
+  assert.equal(f.values.has('model-profile.one'),false)
+  assert.deepEqual(await f.profiles.list(),[{id:'two',name:'Local fixture'}])
+}))
+
+test('unavailable secure envelope never downgrades a selected authenticated profile to anonymous',()=>fixture(async f=>{
+  await f.profiles.create('one','Private',connection)
+  await f.profiles.select('one')
+  f.values.delete('model-profile.one')
+  await f.reopen()
+  assert.equal(await f.profiles.selected(),'one')
+  await assert.rejects(f.profiles.resolve('one'),/missing/)
+  await assert.rejects(f.profiles.select('one'),/missing/)
+  assert.equal(await f.profiles.selected(),'one')
+  await f.profiles.remove('one')
+  assert.equal(await f.profiles.selected(),null)
+}))
+
+test('invalid or oversized profile is rejected before writing any secret',()=>fixture(async f=>{
+  for(const c of [{...connection,baseUrl:'http://example.invalid/v1'},{...connection,baseUrl:'https://user:pass@example.invalid/v1'},{...noauth,baseUrl:'http://127.0.0.1/v1?token=secret'},{...noauth,apiKey:'should-not-store'},{...connection,apiKey:'x'.repeat(1900)}]){
+    await assert.rejects(f.profiles.create('bad','Invalid',c))
+  }
+  assert.equal(f.values.size,0)
+  assert.deepEqual(await f.profiles.list(),[])
+}))
+
+test('interrupted secure write never publishes a callable profile and pending cleanup survives restart',()=>fixture(async f=>{
+  const originalSet=f.secrets.set,originalRemove=f.secrets.remove
+  f.secrets.set=async(key,value)=>{await originalSet(key,value);throw new Error('native details must not escape')}
+  f.secrets.remove=async()=>{throw new Error('device locked')}
+  await assert.rejects(f.profiles.create('one','Incomplete',connection),/Unable to securely save/)
+  assert.deepEqual(await f.profiles.list(),[])
+  assert.deepEqual(await f.profiles.pending(),[{id:'one',name:'Incomplete'}])
+  await assert.rejects(f.profiles.resolve('one'),/unavailable/)
+  f.secrets.set=originalSet;f.secrets.remove=originalRemove
+  await f.reopen()
+  assert.equal(f.values.size,0)
+  assert.deepEqual(await f.profiles.pending(),[])
+}))
+
+test('failed deletion makes profile non-callable immediately and cleanup completes after reopen',()=>fixture(async f=>{
+  await f.profiles.create('one','Private',connection)
+  await f.profiles.select('one')
+  const original=f.secrets.remove
+  f.secrets.remove=async()=>{throw new Error('locked')}
+  await assert.rejects(f.profiles.remove('one'),/pending/)
+  assert.equal(await f.profiles.selected(),'one')
+  assert.deepEqual(await f.profiles.list(),[])
+  await assert.rejects(f.profiles.resolve('one'),/unavailable/)
+  f.secrets.remove=original
+  await f.reopen()
+  assert.equal(await f.profiles.selected(),null)
+  assert.equal(f.values.size,0)
+  assert.deepEqual(await f.profiles.pending(),[])
+}))
