@@ -3,6 +3,9 @@ import { View, Text, TextInput, Pressable, StyleSheet, Alert } from 'react-nativ
 import { fetch as expoFetch } from 'expo/fetch'
 import * as Crypto from 'expo-crypto'
 import * as SQLite from 'expo-sqlite'
+import * as DocumentPicker from 'expo-document-picker'
+import * as Sharing from 'expo-sharing'
+import { File } from 'expo-file-system'
 import { openChatStore, runStoredChat, type ChatStore, type ChatTurn, type Conversation } from './direct-chat-store'
 
 import { openModelProfiles, type ModelProfiles } from '../model/model-profiles'
@@ -10,6 +13,8 @@ import { nativeProfileSecrets } from '../model/native-profile-secrets'
 import { listModels } from '../model/model-catalog'
 import { DirectChatError } from '../model/direct-chat'
 import { MarkdownAnswer } from './MarkdownAnswer'
+import { openLocalMaterials, type LocalMaterials, type MaterialRow } from './local-materials'
+import { boundedRead, materialFile, nativeMaterialFiles } from './native-material-files'
 
 const fetcher: typeof fetch = (url,init) => expoFetch(String(url),init)
 
@@ -34,6 +39,11 @@ export function DirectChatPanel() {
   const [catalogFilter,setCatalogFilter]=useState('')
   const clearCatalog=()=>{setCatalog(null);setCatalogStatus('');setCatalogFilter('')}
   const matchingModels=catalog?.filter(id=>id.toLowerCase().includes(catalogFilter.trim().toLowerCase()))??[]
+  const [materialStore,setMaterialStore]=useState<LocalMaterials|null>(null)
+  const [materials,setMaterials]=useState<MaterialRow[]>([])
+  const [materialText,setMaterialText]=useState('')
+  const [materialStatus,setMaterialStatus]=useState('')
+  const [preview,setPreview]=useState<{id:string;text:string}|null>(null)
   const [prompt,setPrompt]=useState('')
   const [busy,setBusy]=useState(false)
   const [error,setError]=useState('')
@@ -64,6 +74,7 @@ export function DirectChatPanel() {
     try {
       const next=await openChatStore(db)
       const models=await openModelProfiles(db,nativeProfileSecrets)
+      const localFiles=await openLocalMaterials(db,nativeMaterialFiles)
       if(!isAlive()){await db.closeAsync();return}
       await next.recoverAll()
       let list=await next.conversations()
@@ -74,10 +85,11 @@ export function DirectChatPanel() {
       const selected=await next.selectedConversation() ?? list[0]!.id
       await next.selectConversation(selected)
       const rows=await next.list(selected)
+      const files=await localFiles.list(selected)
       await refreshProfiles(models,isAlive)
       if(!isAlive()){await db.closeAsync();return}
       database.current=db
-      setProfileStore(models)
+      setProfileStore(models);setMaterialStore(localFiles);setMaterials(files);setPreview(null);setMaterialText('');setMaterialStatus('')
       setConversations(list);setConversationId(selected)
       setTitle(list.find(c=>c.id===selected)!.title)
       setPrompt(drafts.current.get(selected) ?? '')
@@ -109,7 +121,7 @@ export function DirectChatPanel() {
     if(active.current||reopening.current||busy)return
     reopening.current=true
     drafts.current.set(conversationId,prompt)
-    setBusy(true);setStore(null);setProfileStore(null);setError('')
+    setBusy(true);setStore(null);setProfileStore(null);setMaterialStore(null);setError('')
     const old=database.current
     database.current=null
     const run=(async()=>{
@@ -121,7 +133,7 @@ export function DirectChatPanel() {
   }
 
   const changeConversation=(action:'new'|'select'|'rename',id?:string)=>{
-    if(!store||busy||active.current||reopening.current)return
+    if(!store||!materialStore||busy||active.current||reopening.current)return
     if(action==='select'&&id===conversationId)return
     reopening.current=true
     setBusy(true);setError('')
@@ -139,10 +151,11 @@ export function DirectChatPanel() {
       await store.selectConversation(selected)
       const list=await store.conversations()
       const rows=await store.list(selected)
+      const files=await materialStore.list(selected)
       if(mounted.current){
         setConversations(list);setConversationId(selected)
         setTitle(list.find(c=>c.id===selected)!.title)
-        setTurns(rows);setPrompt(drafts.current.get(selected) ?? '')
+        setTurns(rows);setMaterials(files);setPreview(null);setMaterialText('');setMaterialStatus('');setPrompt(drafts.current.get(selected) ?? '')
       }
     })().catch(()=>{if(mounted.current)setError('Unable to change conversation; reopen storage to read the saved state')})
       .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
@@ -206,6 +219,50 @@ export function DirectChatPanel() {
     pending.current=run
   }
 
+  const materialAction=(action:'pick'|'note'|'answer'|'preview'|'share'|'remove',id?:string)=>{
+    if(!materialStore||!conversationId||busy||active.current||reopening.current)return
+    reopening.current=true
+    setBusy(true);setMaterialStatus('');setError('')
+    const run=(async()=>{
+      if(action==='pick'){
+        const picked=await DocumentPicker.getDocumentAsync({copyToCacheDirectory:true,multiple:false})
+        if(picked.canceled)return
+        const asset=picked.assets[0]!
+        const bytes=await boundedRead(new File(asset.uri))
+        await materialStore.importFile(Crypto.randomUUID(),conversationId,asset.name,asset.mimeType??'application/octet-stream',bytes)
+        setMaterialStatus('Local copy saved and verified.')
+      }else if(action==='note'){
+        if(!materialText.trim())return
+        await materialStore.importFile(Crypto.randomUUID(),conversationId,'Material.txt','text/plain',new TextEncoder().encode(materialText))
+        setMaterialText('');setMaterialStatus('Text saved locally. Links have not been fetched.')
+      }else if(action==='answer'){
+        await materialStore.saveAnswer(Crypto.randomUUID(),conversationId,id!)
+        setMaterialStatus('Markdown answer saved as a separate file.')
+      }else if(action==='remove'){
+        await materialStore.remove(conversationId,id!)
+        setPreview(null);setMaterialStatus('Local copy removed. Original source and chat remain.')
+      }else{
+        const {row,bytes}=await materialStore.verify(conversationId,id!)
+        if(action==='preview'){
+          if(!row.mimeType.startsWith('text/')||bytes.byteLength>64000)throw new Error('Preview unavailable')
+          setPreview({id:row.id,text:new TextDecoder('utf-8',{fatal:true}).decode(bytes)})
+          setMaterialStatus('Saved file verified.')
+        }else{
+          if(!await Sharing.isAvailableAsync())throw new Error('Sharing unavailable')
+          await Sharing.shareAsync(materialFile(row.id,row.name).uri,{mimeType:row.mimeType,dialogTitle:'Share saved file'})
+          setMaterialStatus('Share sheet closed. Delivery to another app is not verified.')
+        }
+      }
+    })().catch(()=>{if(mounted.current)setMaterialStatus('File operation failed. Check file availability, size, or pending cleanup.')})
+      .then(async()=>{const rows=await materialStore.list(conversationId);if(mounted.current)setMaterials(rows)})
+      .catch(()=>{if(mounted.current)setMaterialStatus('Unable to read local file list; reopen storage.')})
+      .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
+    pending.current=run
+  }
+  const removeMaterial=(row:MaterialRow)=>Alert.alert('Remove local copy','Remove '+row.name+' from this conversation? The original source and chat are unchanged.',[
+    {text:'Cancel',style:'cancel'},{text:'Remove',style:'destructive',onPress:()=>materialAction('remove',row.id)}
+  ])
+
   const send=()=>{
     if(!store||!profileStore||!conversationId||active.current||reopening.current||!prompt.trim()||(selectedProfile&&!profileInfo))return
     const controller=new AbortController()
@@ -242,6 +299,22 @@ export function DirectChatPanel() {
       <TextInput accessibilityLabel="Conversation title" style={[styles.input,{flex:1}]} maxLength={120} value={title} onChangeText={setTitle} editable={!busy}/>
       <Pressable accessibilityRole="button" disabled={busy||!title.trim()} style={styles.secondary} onPress={()=>changeConversation('rename')}><Text>Rename</Text></Pressable>
     </View>}
+    <Text style={styles.heading}>Local materials and saved answers</Text>
+    <Text style={styles.note}>Private app copies, up to 8 MiB per file. Not automatically sent to a model or uploaded. Device backup policy may apply.</Text>
+    <Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('pick')}><Text>Import local file</Text></Pressable>
+    <TextInput accessibilityLabel="Material text or link" value={materialText} onChangeText={setMaterialText} style={[styles.input,{minHeight:60}]} multiline maxLength={64000} placeholder="Save text or link without fetching" editable={!busy}/>
+    <Pressable accessibilityRole="button" disabled={busy||!materialStore||!materialText.trim()} style={styles.secondary} onPress={()=>materialAction('note')}><Text>Save text or link</Text></Pressable>
+    {materials.map(row=><View key={row.id} style={styles.turn}>
+      <Text selectable style={styles.prompt}>{row.name}</Text>
+      <Text style={styles.note}>{row.kind==='answer'?'Saved answer':'Imported material'} · {row.size} bytes · {row.state}</Text>
+      {row.state==='ready'&&<>
+        {row.mimeType.startsWith('text/')&&row.size<=64000&&<Pressable accessibilityRole="button" accessibilityLabel={'Preview '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('preview',row.id)}><Text>Preview saved text</Text></Pressable>}
+        <Pressable accessibilityRole="button" accessibilityLabel={'Share '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('share',row.id)}><Text>Share saved file</Text></Pressable>
+      </>}
+      {preview?.id===row.id&&<Text selectable style={styles.answer}>{preview.text}</Text>}
+      <Pressable accessibilityRole="button" accessibilityLabel={'Remove '+row.name} disabled={busy} style={styles.secondary} onPress={()=>removeMaterial(row)}><Text>Remove local copy</Text></Pressable>
+    </View>)}
+    {!!materialStatus&&<Text style={styles.note}>{materialStatus}</Text>}
     <Text style={styles.heading}>Model connection</Text>
     <Text style={styles.note}>The selected connection receives the current conversation history when you send. Saved profiles are local to this device.</Text>
     <Pressable accessibilityRole="button" disabled={busy||!profileStore} style={[styles.secondary,selectedProfile===null&&styles.selected]} onPress={()=>changeProfile('select')}><Text>Unsaved connection</Text></Pressable>
@@ -271,6 +344,7 @@ export function DirectChatPanel() {
     {turns.map(t=><View key={t.id} style={styles.turn}>
       <Text selectable style={styles.prompt}>{t.prompt}</Text>
       <MarkdownAnswer source={t.answer} complete={t.status==='complete'}/>
+      {t.status==='complete'&&!!t.answer.trim()&&<Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('answer',t.id)}><Text>Save answer as Markdown</Text></Pressable>}
       {!!t.reasoning&&<Text selectable style={styles.note}>Reasoning: {t.reasoning}</Text>}
       <Text style={styles.note}>Saved state: {t.status}{t.error?' · '+t.error:''}</Text>
     </View>)}
