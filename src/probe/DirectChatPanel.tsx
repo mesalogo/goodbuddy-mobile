@@ -7,6 +7,8 @@ import { openChatStore, runStoredChat, type ChatStore, type ChatTurn, type Conve
 
 import { openModelProfiles, type ModelProfiles } from '../model/model-profiles'
 import { nativeProfileSecrets } from '../model/native-profile-secrets'
+import { listModels } from '../model/model-catalog'
+import { DirectChatError } from '../model/direct-chat'
 
 const fetcher: typeof fetch = (url,init) => expoFetch(String(url),init)
 
@@ -26,6 +28,11 @@ export function DirectChatPanel() {
   const [selectedProfile,setSelectedProfile]=useState<string|null>(null)
   const [profileInfo,setProfileInfo]=useState('')
   const [profileName,setProfileName]=useState('')
+  const [catalog,setCatalog]=useState<string[]|null>(null)
+  const [catalogStatus,setCatalogStatus]=useState('')
+  const [catalogFilter,setCatalogFilter]=useState('')
+  const clearCatalog=()=>{setCatalog(null);setCatalogStatus('');setCatalogFilter('')}
+  const matchingModels=catalog?.filter(id=>id.toLowerCase().includes(catalogFilter.trim().toLowerCase()))??[]
   const [prompt,setPrompt]=useState('')
   const [busy,setBusy]=useState(false)
   const [error,setError]=useState('')
@@ -46,6 +53,7 @@ export function DirectChatPanel() {
       }catch{ /* Never fall back to the ad hoc fields on missing credentials. */ }
     }
     if(!isAlive())return
+    clearCatalog()
     setProfiles(items);setPendingProfiles(pending);setSelectedProfile(selected);setProfileInfo(info)
     if(selected){setApiKey('');setBaseUrl('');setModel('')}
   }
@@ -170,6 +178,33 @@ export function DirectChatPanel() {
     {text:'Remove',style:'destructive',onPress:()=>changeProfile('remove',id)}
   ])
 
+  const checkCatalog=()=>{
+    if(!profileStore||busy||active.current||reopening.current||(selectedProfile?!profileInfo:!baseUrl.trim()))return
+    const controller=new AbortController()
+    active.current=controller
+    let timedOut=false
+    const timer=setTimeout(()=>{timedOut=true;controller.abort()},15000)
+    setBusy(true);setError('');clearCatalog();setCatalogStatus('Checking model catalog…')
+    const run=(async()=>{
+      const connection=selectedProfile ? await profileStore.resolve(selectedProfile) :
+        {baseUrl,model,authentication:apiKey?'api-key' as const:'none' as const,...(apiKey?{apiKey}:{})}
+      const ids=await listModels({...connection,signal:controller.signal},fetcher)
+      if(mounted.current){
+        setCatalog(ids)
+        const selected=connection.model.trim()
+        setCatalogStatus('Catalog reachable · '+ids.length+' model(s). '+(selected
+          ? (ids.includes(selected)?'Current model is listed. ':'Current model is not listed. ')
+          : '')+'Generation not tested.')
+      }
+    })().catch(error=>{
+      if(!mounted.current)return
+      setCatalogStatus(timedOut?'Catalog query timed out.':
+        error instanceof DirectChatError?error.message+' Manual model entry is still available.':
+        'Model configuration or catalog is unavailable. Manual model entry is still available.')
+    }).finally(()=>{clearTimeout(timer);active.current=null;pending.current=null;if(mounted.current)setBusy(false)})
+    pending.current=run
+  }
+
   const send=()=>{
     if(!store||!profileStore||!conversationId||active.current||reopening.current||!prompt.trim()||(selectedProfile&&!profileInfo))return
     const controller=new AbortController()
@@ -215,11 +250,22 @@ export function DirectChatPanel() {
     </View>)}
     {pendingProfiles.map(p=><Pressable key={p.id} disabled={busy||!profileStore} style={styles.secondary} onPress={()=>confirmRemoval(p.id,p.name)}><Text>Retry secure removal: {p.name}</Text></Pressable>)}
     {selectedProfile!==null ? <Text style={profileInfo?styles.note:styles.error}>{profileInfo||'Saved model configuration is unavailable. Remove or select another profile.'}</Text> : <>
-      <TextInput accessibilityLabel="Model API base URL" style={styles.input} autoCapitalize="none" autoCorrect={false} value={baseUrl} onChangeText={setBaseUrl} placeholder="https://example.com/v1" editable={!busy}/>
-      <TextInput accessibilityLabel="Model name" style={styles.input} autoCapitalize="none" autoCorrect={false} value={model} onChangeText={setModel} placeholder="Model name" editable={!busy}/>
-      <TextInput accessibilityLabel="Ephemeral API key" style={styles.input} secureTextEntry autoCapitalize="none" autoCorrect={false} value={apiKey} onChangeText={setApiKey} placeholder="API key (optional, HTTPS only)" editable={!busy}/>
+      <TextInput accessibilityLabel="Model API base URL" style={styles.input} autoCapitalize="none" autoCorrect={false} value={baseUrl} onChangeText={value=>{setBaseUrl(value);clearCatalog()}} placeholder="https://example.com/v1" editable={!busy}/>
+      <TextInput accessibilityLabel="Model name" style={styles.input} autoCapitalize="none" autoCorrect={false} value={model} onChangeText={value=>{setModel(value);if(catalog!==null)setCatalogStatus('Catalog reachable · '+catalog.length+' model(s). Generation not tested.')}} placeholder="Model name" editable={!busy}/>
+      <TextInput accessibilityLabel="Ephemeral API key" style={styles.input} secureTextEntry autoCapitalize="none" autoCorrect={false} value={apiKey} onChangeText={value=>{setApiKey(value);clearCatalog()}} placeholder="API key (optional, HTTPS only)" editable={!busy}/>
       <TextInput accessibilityLabel="Model profile name" style={styles.input} value={profileName} onChangeText={setProfileName} maxLength={80} placeholder="Name to save this connection" editable={!busy}/>
       <Pressable accessibilityRole="button" disabled={busy||!profileStore||!profileName.trim()||!baseUrl.trim()||!model.trim()} style={styles.secondary} onPress={()=>changeProfile('create')}><Text>Save model profile</Text></Pressable>
+    </>}
+    <Pressable accessibilityRole="button" disabled={busy||!profileStore||(selectedProfile!==null?!profileInfo:!baseUrl.trim())} style={styles.secondary} onPress={checkCatalog}><Text>Check connection / list models</Text></Pressable>
+    {!!catalogStatus&&<Text style={styles.note}>{catalogStatus}</Text>}
+    {catalog!==null&&catalog.length>0&&<>
+      <TextInput accessibilityLabel="Filter models" style={styles.input} value={catalogFilter} onChangeText={setCatalogFilter} placeholder="Filter returned models" editable={!busy}/>
+      {selectedProfile!==null&&<Text style={styles.note}>Saved profiles are read-only here. Use an unsaved connection to choose another model.</Text>}
+      {matchingModels.slice(0,40).map(id=>selectedProfile===null
+        ? <Pressable accessibilityRole="button" key={id} disabled={busy} accessibilityState={{selected:model===id}} style={[styles.secondary,model===id&&styles.selected]} onPress={()=>{setModel(id);setCatalogStatus('Selected model from reachable catalog. Generation not tested.')}}><Text>{id}</Text></Pressable>
+        : <Text selectable key={id} style={styles.note}>{id}</Text>)}
+      {matchingModels.length>40&&<Text style={styles.note}>Showing 40 of {matchingModels.length}. Filter to find more models.</Text>}
+      {matchingModels.length===0&&<Text style={styles.note}>No matching models.</Text>}
     </>}
     {turns.map(t=><View key={t.id} style={styles.turn}>
       <Text selectable style={styles.prompt}>{t.prompt}</Text>
@@ -229,7 +275,7 @@ export function DirectChatPanel() {
     </View>)}
     <TextInput accessibilityLabel="Direct chat prompt" style={[styles.input,{minHeight:76}]} multiline value={prompt} onChangeText={setPrompt} placeholder="Write a message" editable={!busy}/>
     <Pressable accessibilityRole="button" disabled={busy||!store||!profileStore||!prompt.trim()||(selectedProfile!==null?!profileInfo:!baseUrl.trim()||!model.trim())} style={styles.button} onPress={send}><Text style={styles.buttonText}>Send to model</Text></Pressable>
-    <Pressable accessibilityRole="button" disabled={!busy} style={styles.secondary} onPress={()=>active.current?.abort()}><Text>Cancel response</Text></Pressable>
+    <Pressable accessibilityRole="button" disabled={!busy} style={styles.secondary} onPress={()=>active.current?.abort()}><Text>Cancel request</Text></Pressable>
     <Pressable accessibilityRole="button" disabled={busy||!store} style={styles.secondary} onPress={reopen}><Text>Close + reopen chat storage</Text></Pressable>
     {!!error&&<Text style={styles.error}>{error}</Text>}
   </View>

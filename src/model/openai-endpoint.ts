@@ -20,6 +20,10 @@ function createOpenAIRequestUrl(baseUrl: string, path: string): URL {
   return url
 }
 
+export function createOpenAIModelsUrl(baseUrl: string): URL {
+  return createOpenAIRequestUrl(baseUrl, '/models')
+}
+
 export function createOpenAIChatCompletionsUrl(baseUrl: string): URL {
   return createOpenAIRequestUrl(baseUrl, '/chat/completions')
 }
