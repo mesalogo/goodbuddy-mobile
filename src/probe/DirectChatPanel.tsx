@@ -15,6 +15,7 @@ import { DirectChatError } from '../model/direct-chat'
 import { MarkdownAnswer } from './MarkdownAnswer'
 import { openLocalMaterials, type LocalMaterials, type MaterialRow } from './local-materials'
 import { boundedRead, materialFile, nativeMaterialFiles } from './native-material-files'
+import { canIncludeMaterial, MAX_CONTEXT_MATERIAL_BYTES, MAX_CONTEXT_MATERIAL_COUNT } from './material-context'
 
 const fetcher: typeof fetch = (url,init) => expoFetch(String(url),init)
 
@@ -41,6 +42,10 @@ export function DirectChatPanel() {
   const matchingModels=catalog?.filter(id=>id.toLowerCase().includes(catalogFilter.trim().toLowerCase()))??[]
   const [materialStore,setMaterialStore]=useState<LocalMaterials|null>(null)
   const [materials,setMaterials]=useState<MaterialRow[]>([])
+  const [selectedMaterialIds,setSelectedMaterialIds]=useState<string[]>([])
+  const [includeHistory,setIncludeHistory]=useState(true)
+  const selectedMaterials=materials.filter(row=>selectedMaterialIds.includes(row.id))
+  const selectedBytes=selectedMaterials.reduce((sum,row)=>sum+row.size,0)
   const [materialText,setMaterialText]=useState('')
   const [materialStatus,setMaterialStatus]=useState('')
   const [preview,setPreview]=useState<{id:string;text:string}|null>(null)
@@ -64,7 +69,7 @@ export function DirectChatPanel() {
       }catch{ /* Never fall back to the ad hoc fields on missing credentials. */ }
     }
     if(!isAlive())return
-    clearCatalog()
+    clearCatalog();setSelectedMaterialIds([])
     setProfiles(items);setPendingProfiles(pending);setSelectedProfile(selected);setProfileInfo(info)
     if(selected){setApiKey('');setBaseUrl('');setModel('')}
   }
@@ -89,7 +94,7 @@ export function DirectChatPanel() {
       await refreshProfiles(models,isAlive)
       if(!isAlive()){await db.closeAsync();return}
       database.current=db
-      setProfileStore(models);setMaterialStore(localFiles);setMaterials(files);setPreview(null);setMaterialText('');setMaterialStatus('')
+      setProfileStore(models);setMaterialStore(localFiles);setMaterials(files);setSelectedMaterialIds([]);setIncludeHistory(true);setPreview(null);setMaterialText('');setMaterialStatus('')
       setConversations(list);setConversationId(selected)
       setTitle(list.find(c=>c.id===selected)!.title)
       setPrompt(drafts.current.get(selected) ?? '')
@@ -155,7 +160,7 @@ export function DirectChatPanel() {
       if(mounted.current){
         setConversations(list);setConversationId(selected)
         setTitle(list.find(c=>c.id===selected)!.title)
-        setTurns(rows);setMaterials(files);setPreview(null);setMaterialText('');setMaterialStatus('');setPrompt(drafts.current.get(selected) ?? '')
+        setTurns(rows);setMaterials(files);setSelectedMaterialIds([]);setIncludeHistory(true);setPreview(null);setMaterialText('');setMaterialStatus('');setPrompt(drafts.current.get(selected) ?? '')
       }
     })().catch(()=>{if(mounted.current)setError('Unable to change conversation; reopen storage to read the saved state')})
       .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
@@ -240,6 +245,7 @@ export function DirectChatPanel() {
         setMaterialStatus('Markdown answer saved as a separate file.')
       }else if(action==='remove'){
         await materialStore.remove(conversationId,id!)
+        setSelectedMaterialIds(ids=>ids.filter(value=>value!==id))
         setPreview(null);setMaterialStatus('Local copy removed. Original source and chat remain.')
       }else{
         const {row,bytes}=await materialStore.verify(conversationId,id!)
@@ -263,8 +269,16 @@ export function DirectChatPanel() {
     {text:'Cancel',style:'cancel'},{text:'Remove',style:'destructive',onPress:()=>materialAction('remove',row.id)}
   ])
 
+  const toggleMaterial=(row:MaterialRow)=>{
+    if(busy||active.current||reopening.current||!canIncludeMaterial(row))return
+    if(selectedMaterialIds.includes(row.id)){setSelectedMaterialIds(ids=>ids.filter(id=>id!==row.id));return}
+    if(selectedMaterialIds.length>=MAX_CONTEXT_MATERIAL_COUNT||selectedBytes+row.size>MAX_CONTEXT_MATERIAL_BYTES){
+      setMaterialStatus('Select at most 8 text files and 64000 bytes total.');return
+    }
+    setSelectedMaterialIds(ids=>[...ids,row.id]);setMaterialStatus('')
+  }
   const send=()=>{
-    if(!store||!profileStore||!conversationId||active.current||reopening.current||!prompt.trim()||(selectedProfile&&!profileInfo))return
+    if(!store||!profileStore||!materialStore||!conversationId||active.current||reopening.current||!prompt.trim()||(selectedProfile&&!profileInfo))return
     const controller=new AbortController()
     active.current=controller
     setBusy(true);setError('')
@@ -275,16 +289,17 @@ export function DirectChatPanel() {
       const connection=selectedProfile ? await profileStore.resolve(selectedProfile) :
         {baseUrl,model,authentication:apiKey?'api-key' as const:'none' as const,...(apiKey?{apiKey}:{})}
       if(controller.signal.aborted)return
-      if(mounted.current)setPrompt('')
+      if(mounted.current){setPrompt('');setSelectedMaterialIds([])}
       drafts.current.delete(conversationId)
       await runStoredChat({
         store,conversationId,id:Crypto.randomUUID(),prompt:text,
         connection:{...connection,signal:controller.signal},
+        materials:{store:materialStore,ids:selectedMaterialIds},includeHistory,
         fetcher,onCommitted:rows=>{if(mounted.current)setTurns(rows)}
       })
       const list=await store.conversations()
       if(mounted.current)setConversations(list)
-    })().catch(()=>{if(mounted.current){setError('Chat, model configuration or local storage failed; reopen storage to read the saved state');setPrompt(text)}})
+    })().catch(()=>{if(mounted.current){setError('Chat, model configuration or local storage failed; reopen storage to read the saved state');setPrompt(text);setSelectedMaterialIds(selectedMaterialIds)}})
       .finally(()=>{active.current=null;pending.current=null;if(mounted.current)setBusy(false)})
     pending.current=run
   }
@@ -300,7 +315,7 @@ export function DirectChatPanel() {
       <Pressable accessibilityRole="button" disabled={busy||!title.trim()} style={styles.secondary} onPress={()=>changeConversation('rename')}><Text>Rename</Text></Pressable>
     </View>}
     <Text style={styles.heading}>Local materials and saved answers</Text>
-    <Text style={styles.note}>Private app copies, up to 8 MiB per file. Not automatically sent to a model or uploaded. Device backup policy may apply.</Text>
+    <Text style={styles.note}>Private app copies, up to 8 MiB per file. Not automatically sent to a model or uploaded. Only selected UTF-8 text files enter the next request. Device backup policy may apply.</Text>
     <Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('pick')}><Text>Import local file</Text></Pressable>
     <TextInput accessibilityLabel="Material text or link" value={materialText} onChangeText={setMaterialText} style={[styles.input,{minHeight:60}]} multiline maxLength={64000} placeholder="Save text or link without fetching" editable={!busy}/>
     <Pressable accessibilityRole="button" disabled={busy||!materialStore||!materialText.trim()} style={styles.secondary} onPress={()=>materialAction('note')}><Text>Save text or link</Text></Pressable>
@@ -308,6 +323,7 @@ export function DirectChatPanel() {
       <Text selectable style={styles.prompt}>{row.name}</Text>
       <Text style={styles.note}>{row.kind==='answer'?'Saved answer':'Imported material'} · {row.size} bytes · {row.state}</Text>
       {row.state==='ready'&&<>
+        {canIncludeMaterial(row)&&<Pressable accessibilityRole="checkbox" accessibilityState={{checked:selectedMaterialIds.includes(row.id)}} accessibilityLabel={'Use '+row.name+' in next request'} disabled={busy} style={[styles.secondary,selectedMaterialIds.includes(row.id)&&styles.selected]} onPress={()=>toggleMaterial(row)}><Text>{selectedMaterialIds.includes(row.id)?'Selected for next request':'Use in next request'}</Text></Pressable>}
         {row.mimeType.startsWith('text/')&&row.size<=64000&&<Pressable accessibilityRole="button" accessibilityLabel={'Preview '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('preview',row.id)}><Text>Preview saved text</Text></Pressable>}
         <Pressable accessibilityRole="button" accessibilityLabel={'Share '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('share',row.id)}><Text>Share saved file</Text></Pressable>
       </>}
@@ -324,9 +340,9 @@ export function DirectChatPanel() {
     </View>)}
     {pendingProfiles.map(p=><Pressable key={p.id} disabled={busy||!profileStore} style={styles.secondary} onPress={()=>confirmRemoval(p.id,p.name)}><Text>Retry secure removal: {p.name}</Text></Pressable>)}
     {selectedProfile!==null ? <Text style={profileInfo?styles.note:styles.error}>{profileInfo||'Saved model configuration is unavailable. Remove or select another profile.'}</Text> : <>
-      <TextInput accessibilityLabel="Model API base URL" style={styles.input} autoCapitalize="none" autoCorrect={false} value={baseUrl} onChangeText={value=>{setBaseUrl(value);clearCatalog()}} placeholder="https://example.com/v1" editable={!busy}/>
-      <TextInput accessibilityLabel="Model name" style={styles.input} autoCapitalize="none" autoCorrect={false} value={model} onChangeText={value=>{setModel(value);if(catalog!==null)setCatalogStatus('Catalog reachable · '+catalog.length+' model(s). Generation not tested.')}} placeholder="Model name" editable={!busy}/>
-      <TextInput accessibilityLabel="Ephemeral API key" style={styles.input} secureTextEntry autoCapitalize="none" autoCorrect={false} value={apiKey} onChangeText={value=>{setApiKey(value);clearCatalog()}} placeholder="API key (optional, HTTPS only)" editable={!busy}/>
+      <TextInput accessibilityLabel="Model API base URL" style={styles.input} autoCapitalize="none" autoCorrect={false} value={baseUrl} onChangeText={value=>{setBaseUrl(value);clearCatalog();setSelectedMaterialIds([])}} placeholder="https://example.com/v1" editable={!busy}/>
+      <TextInput accessibilityLabel="Model name" style={styles.input} autoCapitalize="none" autoCorrect={false} value={model} onChangeText={value=>{setModel(value);setSelectedMaterialIds([]);if(catalog!==null)setCatalogStatus('Catalog reachable · '+catalog.length+' model(s). Generation not tested.')}} placeholder="Model name" editable={!busy}/>
+      <TextInput accessibilityLabel="Ephemeral API key" style={styles.input} secureTextEntry autoCapitalize="none" autoCorrect={false} value={apiKey} onChangeText={value=>{setApiKey(value);clearCatalog();setSelectedMaterialIds([])}} placeholder="API key (optional, HTTPS only)" editable={!busy}/>
       <TextInput accessibilityLabel="Model profile name" style={styles.input} value={profileName} onChangeText={setProfileName} maxLength={80} placeholder="Name to save this connection" editable={!busy}/>
       <Pressable accessibilityRole="button" disabled={busy||!profileStore||!profileName.trim()||!baseUrl.trim()||!model.trim()} style={styles.secondary} onPress={()=>changeProfile('create')}><Text>Save model profile</Text></Pressable>
     </>}
@@ -336,20 +352,31 @@ export function DirectChatPanel() {
       <TextInput accessibilityLabel="Filter models" style={styles.input} value={catalogFilter} onChangeText={setCatalogFilter} placeholder="Filter returned models" editable={!busy}/>
       {selectedProfile!==null&&<Text style={styles.note}>Saved profiles are read-only here. Use an unsaved connection to choose another model.</Text>}
       {matchingModels.slice(0,40).map(id=>selectedProfile===null
-        ? <Pressable accessibilityRole="button" key={id} disabled={busy} accessibilityState={{selected:model===id}} style={[styles.secondary,model===id&&styles.selected]} onPress={()=>{setModel(id);setCatalogStatus('Selected model from reachable catalog. Generation not tested.')}}><Text>{id}</Text></Pressable>
+        ? <Pressable accessibilityRole="button" key={id} disabled={busy} accessibilityState={{selected:model===id}} style={[styles.secondary,model===id&&styles.selected]} onPress={()=>{setModel(id);setSelectedMaterialIds([]);setCatalogStatus('Selected model from reachable catalog. Generation not tested.')}}><Text>{id}</Text></Pressable>
         : <Text selectable key={id} style={styles.note}>{id}</Text>)}
       {matchingModels.length>40&&<Text style={styles.note}>Showing 40 of {matchingModels.length}. Filter to find more models.</Text>}
       {matchingModels.length===0&&<Text style={styles.note}>No matching models.</Text>}
     </>}
     {turns.map(t=><View key={t.id} style={styles.turn}>
       <Text selectable style={styles.prompt}>{t.prompt}</Text>
+      {t.requestContext&&<View style={{gap:3}}>
+        <Text selectable style={styles.note}>Prepared request: {t.requestContext.origin} · {t.requestContext.model} · {t.requestContext.includeHistory?'with history':'current message only'}</Text>
+        <Text style={styles.note}>Prepared materials: {t.requestContext.materials.length} (not delivery proof)</Text>
+        {t.requestContext.materials.map(ref=><Text key={ref.id} selectable style={styles.note}>{ref.name} · {ref.size} bytes · SHA-256 {ref.sha256}</Text>)}
+      </View>}
       <MarkdownAnswer source={t.answer} complete={t.status==='complete'}/>
       {t.status==='complete'&&!!t.answer.trim()&&<Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('answer',t.id)}><Text>Save answer as Markdown</Text></Pressable>}
       {!!t.reasoning&&<Text selectable style={styles.note}>Reasoning: {t.reasoning}</Text>}
       <Text style={styles.note}>Saved state: {t.status}{t.error?' · '+t.error:''}</Text>
     </View>)}
+    <Text style={styles.heading}>Next request scope</Text>
+    <Text style={styles.note}>Selected materials: {selectedMaterialIds.length} · {selectedBytes} bytes. Full text of selected files is included once; it is not automatically attached to later turns.</Text>
+    {selectedMaterials.map(row=><Text key={row.id} style={styles.note}>{row.name} · {row.size} bytes</Text>)}
+    {!!selectedMaterialIds.length&&<Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>setSelectedMaterialIds([])}><Text>Clear selected materials</Text></Pressable>}
+    <Pressable accessibilityRole="checkbox" accessibilityLabel="Include conversation history" accessibilityState={{checked:includeHistory}} disabled={busy} style={[styles.secondary,includeHistory&&styles.selected]} onPress={()=>setIncludeHistory(value=>!value)}><Text>{includeHistory?'Include conversation history':'Current message only (no history)'}</Text></Pressable>
+    <Text style={styles.note}>Earlier messages and answers may quote material content. Turn off history to omit those messages. Sending gives the chosen model service the selected data; its retention policy applies.</Text>
     <TextInput accessibilityLabel="Direct chat prompt" style={[styles.input,{minHeight:76}]} multiline value={prompt} onChangeText={setPrompt} placeholder="Write a message" editable={!busy}/>
-    <Pressable accessibilityRole="button" disabled={busy||!store||!profileStore||!prompt.trim()||(selectedProfile!==null?!profileInfo:!baseUrl.trim()||!model.trim())} style={styles.button} onPress={send}><Text style={styles.buttonText}>Send to model</Text></Pressable>
+    <Pressable accessibilityRole="button" disabled={busy||!store||!profileStore||!materialStore||!prompt.trim()||(selectedProfile!==null?!profileInfo:!baseUrl.trim()||!model.trim())} style={styles.button} onPress={send}><Text style={styles.buttonText}>Send to model</Text></Pressable>
     <Pressable accessibilityRole="button" disabled={!busy} style={styles.secondary} onPress={()=>active.current?.abort()}><Text>Cancel request</Text></Pressable>
     <Pressable accessibilityRole="button" disabled={busy||!store} style={styles.secondary} onPress={reopen}><Text>Close + reopen chat storage</Text></Pressable>
     {!!error&&<Text style={styles.error}>{error}</Text>}

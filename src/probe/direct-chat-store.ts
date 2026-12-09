@@ -1,8 +1,12 @@
 import { buildRuntimeHistory, type HistorySourceMessage } from '../shared/portable/runtime-history.ts'
 import { streamDirectChat, DirectChatError, type DirectChatRequest, type DirectChatEvent } from '../model/direct-chat.ts'
 
+import { prepareMaterialContext,type RequestContext } from './material-context.ts'
+import type { LocalMaterials } from './local-materials.ts'
+import { createOpenAIChatCompletionsUrl } from '../model/openai-endpoint.ts'
+
 export type TurnStatus = 'streaming' | 'complete' | 'failed' | 'cancelled' | 'interrupted' | 'truncated' | 'filtered'
-export type ChatTurn = { id: string; prompt: string; answer: string; reasoning: string; status: TurnStatus; error: string | null }
+export type ChatTurn = { id: string; prompt: string; answer: string; reasoning: string; status: TurnStatus; error: string | null; requestContext: RequestContext | null }
 export type Conversation = { id: string; title: string; createdAt: number; turnCount: number }
 type SqlValue = string | number | null
 /** Narrow SQLite port. Expo and the disk-backed host test use the same SQL. */
@@ -23,7 +27,8 @@ export async function openChatStore(db: ChatSqlite) {
       answer TEXT NOT NULL DEFAULT '',
       reasoning TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL CHECK(status IN ('streaming','complete','failed','cancelled','interrupted','truncated','filtered')),
-      error TEXT
+      error TEXT,
+      request_context TEXT
     );
     CREATE TABLE IF NOT EXISTS direct_chat_conversations (
       id TEXT PRIMARY KEY,
@@ -44,6 +49,10 @@ export async function openChatStore(db: ChatSqlite) {
     CREATE UNIQUE INDEX IF NOT EXISTS direct_chat_one_active
       ON direct_chat_turns(conversation_id) WHERE status = 'streaming';
   `)
+  // A single foreground owner initializes the store. Existing turns retain NULL.
+  const columns=await db.getAllAsync<{name:string}>('PRAGMA table_info(direct_chat_turns)')
+  if(!columns.some(column=>column.name==='request_context'))
+    await db.execAsync('ALTER TABLE direct_chat_turns ADD COLUMN request_context TEXT')
   const requireChange = (result: {changes:number}) => {
     if(result.changes !== 1) throw new Error('Chat turn is absent or no longer active')
   }
@@ -78,14 +87,17 @@ export async function openChatStore(db: ChatSqlite) {
       // The foreground owner calls this once during initialization/reopen.
       await db.runAsync("UPDATE direct_chat_turns SET status = 'interrupted', error = 'Foreground session ended before completion' WHERE status = 'streaming'")
     },
-    list: (conversationId: string) => db.getAllAsync<ChatTurn>(
-      'SELECT id,prompt,answer,reasoning,status,error FROM direct_chat_turns WHERE conversation_id = ? ORDER BY sequence', conversationId),
+    async list(conversationId:string):Promise<ChatTurn[]>{
+      const rows=await db.getAllAsync<Omit<ChatTurn,'requestContext'>&{requestContext:string|null}>(
+        'SELECT id,prompt,answer,reasoning,status,error,request_context AS requestContext FROM direct_chat_turns WHERE conversation_id = ? ORDER BY sequence',conversationId)
+      return rows.map(row=>({...row,requestContext:row.requestContext===null?null:JSON.parse(row.requestContext) as RequestContext}))
+    },
     async recover(conversationId:string) {
       // Only the owning foreground session calls this on startup, not during a run.
       await db.runAsync("UPDATE direct_chat_turns SET status = 'interrupted', error = 'Foreground session ended before completion' WHERE conversation_id = ? AND status = 'streaming'",conversationId)
     },
-    async begin(conversationId:string,id:string,prompt:string) {
-      requireChange(await db.runAsync("INSERT INTO direct_chat_turns(id,conversation_id,prompt,status) SELECT ?,id,?,'streaming' FROM direct_chat_conversations WHERE id = ?",id,prompt,conversationId))
+    async begin(conversationId:string,id:string,prompt:string,context:RequestContext|null=null) {
+      requireChange(await db.runAsync("INSERT INTO direct_chat_turns(id,conversation_id,prompt,status,request_context) SELECT ?,id,?,'streaming',? FROM direct_chat_conversations WHERE id = ?",id,prompt,context===null?null:JSON.stringify(context),conversationId))
     },
     async append(conversationId:string,id:string,event:Extract<DirectChatEvent,{type:'text'|'reasoning'}>) {
       const field=event.type==='text'?'answer':'reasoning'
@@ -115,6 +127,7 @@ export function turnHistory(turns: readonly ChatTurn[]) {
 export async function runStoredChat(input:{
   store:ChatStore; conversationId:string; id:string; prompt:string;
   connection:Omit<DirectChatRequest,'messages'>; fetcher?:typeof fetch;
+  materials?: {store:LocalMaterials;ids:readonly string[]}; includeHistory?:boolean;
   onCommitted?: (turns:ChatTurn[])=>void
 }):Promise<ChatTurn[]> {
   const {store,conversationId,id,connection,fetcher,onCommitted}=input
@@ -122,13 +135,24 @@ export async function runStoredChat(input:{
   if(!prompt) throw new Error('Prompt is required')
   const prior=await store.list(conversationId)
   if(prior.some(t=>t.status==='streaming')) throw new Error('Conversation already has an active request')
-  await store.begin(conversationId,id,prompt)
+  const includeHistory=input.includeHistory!==false
+  const selected=input.materials
+    ? await prepareMaterialContext({store:input.materials.store,ids:input.materials.ids,conversationId,prompt})
+    : {references:[],prompt}
+  const url=createOpenAIChatCompletionsUrl(connection.baseUrl)
+  if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw new Error('Invalid model endpoint')
+  if(selected.references.length && url.protocol!=='https:' && (url.search || !['127.0.0.1','localhost','[::1]'].includes(url.hostname)))
+    throw new Error('Selected materials require HTTPS except loopback development endpoints')
+  if(connection.signal?.aborted)throw new Error('Request cancelled before preparation')
+  // Atomically persist the intended input manifest with the turn, not the
+  // material content itself. This is preparation evidence, not delivery proof.
+  await store.begin(conversationId,id,prompt,{materials:selected.references,origin:url.origin,model:connection.model.trim(),includeHistory})
   const refresh=async()=>{const rows=await store.list(conversationId);onCommitted?.(rows);return rows}
   let status:Exclude<TurnStatus,'streaming'>='failed'
   let failure:string|null='Model stream ended without terminal evidence'
   try {
     await refresh()
-    for await(const event of streamDirectChat({...connection,messages:[...turnHistory(prior),{role:'user',content:prompt}]},fetcher)) {
+    for await(const event of streamDirectChat({...connection,messages:[...(includeHistory?turnHistory(prior):[]),{role:'user',content:selected.prompt}]},fetcher)) {
       if(event.type==='finish') {
         status=event.reason==='stop'?'complete':event.reason==='length'?'truncated':'filtered'
         failure=null

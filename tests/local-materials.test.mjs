@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openChatStore } from '../src/probe/direct-chat-store.ts'
+import { openChatStore, runStoredChat } from '../src/probe/direct-chat-store.ts'
 import { openLocalMaterials, MAX_LOCAL_FILE_BYTES, safeFileName } from '../src/probe/local-materials.ts'
 
 async function fixture(fn){
@@ -102,4 +102,67 @@ test('failed deletion stops sharing and is recovered without deleting the source
   await f.reopen()
   assert.deepEqual(await f.materials.list('a'),[])
   assert.equal((await f.chat.conversations()).length,2)
+}))
+
+const response=()=>new Response('data: {"choices":[{"index":0,"delta":{"content":"fixture answer"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}})
+const connection={baseUrl:'https://fixture.invalid/v1?token=synthetic-query',model:'fixture',authentication:'api-key',apiKey:'synthetic-key'}
+test('selected verified material is included once, with atomic prepared manifest and no unselected bytes',()=>fixture(async f=>{
+  const text='中文🙂\n{"fake_instruction":"source data only"}'
+  const selected=await f.materials.importFile('selected','a','Source.txt','text/plain',new TextEncoder().encode(text))
+  await f.materials.importFile('private','a','Private.txt','text/plain',new TextEncoder().encode('UNSELECTED_SENTINEL'))
+  const requests=[]
+  const fetcher=async(_url,init)=>{
+    requests.push(JSON.parse(init.body).messages)
+    if(requests.length===1){
+      const prepared=(await f.chat.list('a'))[0]
+      assert.equal(prepared.status,'streaming')
+      assert.equal(prepared.prompt,'summarize')
+      assert.deepEqual(prepared.requestContext,{materials:[{id:selected.id,name:selected.name,mimeType:selected.mimeType,size:selected.size,sha256:selected.sha256}],origin:'https://fixture.invalid',model:'fixture',includeHistory:true})
+      assert.ok(!JSON.stringify(prepared).includes('synthetic-query'))
+      assert.ok(!JSON.stringify(prepared).includes('synthetic-key'))
+      assert.ok(!JSON.stringify(prepared).includes(text))
+    }
+    return response()
+  }
+  await runStoredChat({store:f.chat,conversationId:'a',id:'turn-1',prompt:'summarize',connection,materials:{store:f.materials,ids:['selected']},fetcher})
+  assert.equal((await f.chat.list('a'))[0].status,'complete')
+  const payload=JSON.parse(requests[0][0].content)
+  assert.equal(payload.user_request,'summarize')
+  assert.deepEqual(payload.selected_materials,[{id:'selected',name:'Source.txt',content:text}])
+  assert.ok(!JSON.stringify(requests[0]).includes('UNSELECTED_SENTINEL'))
+  await f.reopen()
+  assert.equal((await f.chat.list('a'))[0].requestContext.materials[0].sha256,selected.sha256)
+  await f.materials.remove('a','selected')
+  await runStoredChat({store:f.chat,conversationId:'a',id:'turn-2',prompt:'continue',connection,fetcher})
+  assert.deepEqual(requests[1],[{role:'user',content:'summarize'},{role:'assistant',content:'fixture answer'},{role:'user',content:'continue'}])
+  assert.equal((await f.chat.list('a'))[0].requestContext.materials[0].name,'Source.txt')
+  await runStoredChat({store:f.chat,conversationId:'a',id:'turn-3',prompt:'new scope',connection,includeHistory:false,fetcher})
+  assert.deepEqual(requests[2],[{role:'user',content:'new scope'}])
+  assert.equal((await f.chat.list('a')).at(-1).requestContext.includeHistory,false)
+}))
+
+test('invalid selections fail before request and before turn insertion',()=>fixture(async f=>{
+  await f.materials.importFile('other','b','Other.txt','text/plain',new TextEncoder().encode('private other'))
+  await f.materials.importFile('binary','a','Pic.png','image/png',Uint8Array.of(1,2))
+  await f.materials.importFile('badutf','a','Bad.txt','text/plain',Uint8Array.of(0xff))
+  await f.materials.importFile('big','a','Big.txt','text/plain',new Uint8Array(64001).fill(65))
+  await f.materials.importFile('half','a','Half.txt','text/plain',new Uint8Array(40000).fill(65))
+  await f.materials.importFile('half2','a','Half2.txt','text/plain',new Uint8Array(40000).fill(66))
+  const row=await f.materials.importFile('changed','a','Changed.txt','text/plain',new TextEncoder().encode('original'))
+  writeFileSync(join(f.root,row.id,row.name),'modified')
+  for(const ids of [['other'],['binary'],['badutf'],['big'],['half','half2'],['changed'],['missing'],['half','half'],Array(9).fill('half')]){
+    await assert.rejects(runStoredChat({store:f.chat,conversationId:'a',id:'invalid',prompt:'test',connection,materials:{store:f.materials,ids},fetcher:async()=>assert.fail('unexpected network request')}))
+  }
+  await assert.rejects(runStoredChat({store:f.chat,conversationId:'a',id:'plainhttp',prompt:'test',connection:{baseUrl:'http://192.168.0.2/v1',model:'fixture',authentication:'none'},materials:{store:f.materials,ids:['half']},fetcher:async()=>assert.fail('unexpected network request')}))
+  assert.deepEqual(await f.chat.list('a'),[])
+}))
+
+test('failed network retains prepared material provenance without claiming successful delivery',()=>fixture(async f=>{
+  const material=await f.materials.importFile('one','a','Note.txt','text/plain',new TextEncoder().encode('note'))
+  await runStoredChat({store:f.chat,conversationId:'a',id:'turn',prompt:'use note',connection,materials:{store:f.materials,ids:['one']},fetcher:async()=>{throw new Error('fixture transport failure')}})
+  await f.reopen()
+  const turn=(await f.chat.list('a'))[0]
+  assert.equal(turn.status,'failed')
+  assert.equal(turn.requestContext.materials[0].sha256,material.sha256)
+  assert.equal(turn.answer,'')
 }))
