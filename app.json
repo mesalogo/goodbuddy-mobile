@@ -54,7 +54,7 @@
         "expo-image-picker",
         {
           "cameraPermission": "Take a photo to save as a GoodBuddy conversation material.",
-          "microphonePermission": false,
+          "microphonePermission": "Record a voice note only when you choose to capture it as a GoodBuddy material.",
           "photosPermission": false
         }
       ],

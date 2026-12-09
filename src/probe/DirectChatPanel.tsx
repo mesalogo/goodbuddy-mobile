@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { View, Text, TextInput, Pressable, StyleSheet, Alert, ScrollView, KeyboardAvoidingView, Platform, BackHandler, useWindowDimensions, Keyboard, Linking, AppState, Image } from 'react-native'
+import { View, Text, TextInput, Pressable, StyleSheet, Alert, ScrollView, KeyboardAvoidingView, Platform, BackHandler, useWindowDimensions, Keyboard, Linking, AppState, Image, PermissionsAndroid } from 'react-native'
 import { fetch as expoFetch } from 'expo/fetch'
 import * as Crypto from 'expo-crypto'
 import * as SQLite from 'expo-sqlite'
@@ -18,6 +18,8 @@ import { boundedRead, materialFile, nativeMaterialFiles } from './native-materia
 import { isImageMime,MAX_IMAGE_BYTES,validateImageBytes } from '../model/image-input'
 import { captureCameraMaterial,CameraMaterialError } from './camera-material'
 import { nativeCameraPort } from './native-camera-material'
+import { MAX_VOICE_BYTES,MAX_VOICE_DURATION_MS,VOICE_MIME,VoiceMaterialError,saveVoiceMaterial,validateVoiceBytes,voiceCacheFileName,type VoicePort } from './voice-material'
+import { Paths } from 'expo-file-system'
 import { canIncludeMaterial, selectionWithinLimits, MATERIAL_LIMIT_NOTE } from './material-context'
 
 import { requireOptionalNativeModule } from 'expo'
@@ -25,6 +27,17 @@ import { parseNativeShare,saveNativeShare,type NativeShareState,type IncomingSha
 import { readablePageUrl,saveWebReading,WebReadError } from './web-reading'
 
 const incomingPort=Platform.OS==='android'?requireOptionalNativeModule<IncomingSharePort>('GoodBuddyIncomingShare'):null
+const voicePort=Platform.OS==='android'?requireOptionalNativeModule<VoicePort>('GoodBuddyVoice'):null
+
+type RecordingOwner={token:string;conversationId:string;startedAt:number}
+async function readVoiceCache(uri:string,token:string){
+  const name=voiceCacheFileName(Paths.cache.uri,uri,token)
+  if(!name)throw new Error('Unexpected voice cache file')
+  const file=new File(Paths.cache,'GoodBuddyVoice',name)
+  if(!file.exists||!Number.isSafeInteger(file.size)||file.size<=0||file.size>MAX_VOICE_BYTES)
+    throw new Error('Recording is unavailable or exceeds 2 MiB')
+  return boundedRead(file)
+}
 
 const fetcher: typeof fetch = (url,init) => expoFetch(String(url),init)
 
@@ -46,6 +59,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const wide=width>=760
   const navigate=(next:Page)=>{
     if(next===page||reopening.current)return
+    void voicePort?.stopPlayback().catch(()=>undefined)
     Keyboard.dismiss()
     followLatest.current=true
     setPage(next)
@@ -54,6 +68,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     const subscription=BackHandler.addEventListener('hardwareBackPress',()=>{
       if(reopening.current)return true
       if(page==='chat')return false
+      void voicePort?.stopPlayback().catch(()=>undefined)
       setPage('chat');followLatest.current=true;return true
     })
     return ()=>subscription.remove()
@@ -108,6 +123,73 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const active=useRef<AbortController|null>(null)
   const mounted=useRef(false)
   const pending=useRef<Promise<unknown>|null>(null)
+  const recordingOwner=useRef<RecordingOwner|null>(null)
+  const [recording,setRecording]=useState<RecordingOwner|null>(null)
+  const [recordingSeconds,setRecordingSeconds]=useState(0)
+
+  const startVoice=()=>{
+    if(!voicePort||!materialStore||!conversationId||busy||active.current||reopening.current)return
+    const port=voicePort,token=Crypto.randomUUID(),target=conversationId
+    reopening.current=true;setBusy(true);setMaterialStatus('');setError('')
+    Keyboard.dismiss()
+    const run=(async()=>{
+      if(!await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO)){
+        const permission=await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO)
+        if(mounted.current)setMaterialStatus(permission===PermissionsAndroid.RESULTS.GRANTED?'Microphone permission granted. Tap Record voice note again to begin.':'Microphone permission not granted. No recording started.')
+        return
+      }
+      if(!mounted.current||AppState.currentState!=='active')return
+      await port.start(token)
+      if(!mounted.current||AppState.currentState!=='active'){await port.discard(token);return}
+      const owner={token,conversationId:target,startedAt:Date.now()}
+      recordingOwner.current=owner
+      setRecording(owner);setRecordingSeconds(0)
+      setMaterialStatus('Recording locally. Stop and save or discard. Leaving the app interrupts the recording.')
+    })().catch(async()=>{
+      await port.discard(token).catch(()=>undefined)
+      if(mounted.current)setMaterialStatus('Recording could not start. No material saved.')
+    }).finally(()=>{
+      pending.current=null
+      if(!recordingOwner.current){reopening.current=false;if(mounted.current)setBusy(false)}
+    })
+    pending.current=run
+  }
+  const finishVoice=(save:boolean)=>{
+    const owner=recordingOwner.current
+    if(!owner||!voicePort||!materialStore)return
+    const port=voicePort,local=materialStore
+    recordingOwner.current=null;setRecording(null)
+    const run=(async()=>{
+      if(save){
+        const result=await saveVoiceMaterial({port,store:local,conversationId:owner.conversationId,token:owner.token,read:readVoiceCache})
+        const rows=await local.list(owner.conversationId)
+        if(mounted.current){setMaterials(rows);setMaterialStatus('Voice note saved and verified locally ('+Math.ceil(result.durationMs/1000)+' s). '+(result.cleanupPending?'Temporary cache cleanup pending. ':'')+'Not transcribed or sent to a model.')}
+      }else{
+        await port.discard(owner.token)
+        if(mounted.current)setMaterialStatus('Recording discarded or interrupted. No material saved.')
+      }
+    })().catch(error=>{if(mounted.current)setMaterialStatus(error instanceof VoiceMaterialError?error.message+' No material saved.':'Recording could not be saved or cleared. Check local materials before retrying.')})
+      .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
+    pending.current=run
+  }
+  useEffect(()=>{
+    if(!recording||!voicePort)return
+    let checking=false,alive=true
+    const port=voicePort
+    const timer=setInterval(()=>{
+      if(!alive||recordingOwner.current?.token!==recording.token||checking)return
+      setRecordingSeconds(Math.min(MAX_VOICE_DURATION_MS/1000,Math.floor((Date.now()-recording.startedAt)/1000)))
+      checking=true
+      void port.isRecording(recording.token).then(value=>{
+        if(alive&&!value&&recordingOwner.current?.token===recording.token)finishVoice(false)
+      }).catch(()=>{if(alive&&recordingOwner.current?.token===recording.token)finishVoice(false)})
+        .finally(()=>{checking=false})
+    },500)
+    const subscription=AppState.addEventListener('change',state=>{
+      if(state==='background'&&recordingOwner.current?.token===recording.token)finishVoice(false)
+    })
+    return ()=>{alive=false;clearInterval(timer);subscription.remove()}
+  },[recording])
 
   const [incoming,setIncoming]=useState<NativeShareState>({kind:'empty'})
   const incomingRef=useRef<NativeShareState>({kind:'empty'})
@@ -223,6 +305,10 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     })
     return ()=>{
       alive=false;mounted.current=false
+      const owner=recordingOwner.current
+      recordingOwner.current=null
+      if(owner)void voicePort?.discard(owner.token).catch(()=>undefined)
+      void voicePort?.stopPlayback().catch(()=>undefined)
       active.current?.abort()
       const init=initialization.current
       const running=pending.current
@@ -364,11 +450,12 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     pending.current=run
   }
 
-  const materialAction=(action:'pick'|'camera'|'note'|'answer'|'preview'|'share'|'remove',id?:string)=>{
+  const materialAction=(action:'pick'|'camera'|'note'|'answer'|'preview'|'share'|'remove'|'play',id?:string)=>{
     if(!materialStore||!conversationId||busy||active.current||reopening.current)return
     reopening.current=true
     setBusy(true);setMaterialStatus('');setError('')
     const run=(async()=>{
+      await voicePort?.stopPlayback()
       if(action==='pick'){
         const picked=await DocumentPicker.getDocumentAsync({copyToCacheDirectory:true,multiple:false})
         if(picked.canceled)return
@@ -396,7 +483,12 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         setPreview(null);setMaterialStatus('Local copy removed. Original source and chat remain.')
       }else{
         const {row,bytes}=await materialStore.verify(conversationId,id!)
-        if(action==='preview'){
+        if(action==='play'){
+          if(!voicePort||row.mimeType!==VOICE_MIME)throw new Error('Voice playback unavailable')
+          validateVoiceBytes(bytes)
+          await voicePort.play(materialFile(row.id,row.name).uri)
+          setMaterialStatus('Local voice playback started. Use Stop playback to stop it.')
+        }else if(action==='preview'){
           if(isImageMime(row.mimeType)){
             validateImageBytes(bytes,row.mimeType)
             setPreview({id:row.id,uri:materialFile(row.id,row.name).uri})
@@ -582,6 +674,14 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     <Text style={styles.note}>Private app copies, up to 8 MiB per file. Not automatically sent to a model or uploaded. Selected UTF-8 text and PNG/JPEG images can enter the next request. Images require a vision-capable model; original metadata is included. Device backup policy may apply.</Text>
     <Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('pick')}><Text>Import local file</Text></Pressable>
     {Platform.OS==='android'&&<Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('camera')}><Text>Take photo</Text></Pressable>}
+    {voicePort&&<View style={styles.turn}>
+      <Text style={styles.note}>Voice note: up to 120 seconds / 2 MiB. Record only with consent. Local recording and playback; no automatic transcription or model request. Leaving the foreground or reaching the limit discards an unfinished recording.</Text>
+      {recording?<><Text accessibilityLiveRegion="polite" style={styles.prompt}>Recording · {recordingSeconds} / 120 s</Text>
+        <Pressable accessibilityRole="button" style={styles.secondary} onPress={()=>finishVoice(true)}><Text>Stop and save recording</Text></Pressable>
+        <Pressable accessibilityRole="button" style={styles.secondary} onPress={()=>finishVoice(false)}><Text>Discard recording</Text></Pressable>
+      </>:<Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={startVoice}><Text>Record voice note</Text></Pressable>}
+      {!recording&&<Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>{void voicePort.stopPlayback().then(()=>setMaterialStatus('Local playback stopped.')).catch(()=>setMaterialStatus('Unable to stop playback.'))}}><Text>Stop playback</Text></Pressable>}
+    </View>}
     <TextInput accessibilityLabel="Material text or link" value={materialText} onChangeText={setMaterialText} style={[styles.input,{minHeight:60}]} multiline maxLength={64000} placeholder="Save text or link without fetching" editable={!busy}/>
     <Pressable accessibilityRole="button" disabled={busy||!materialStore||!materialText.trim()} style={styles.secondary} onPress={()=>materialAction('note')}><Text>Save text or link</Text></Pressable>
     {materials.map(row=><View key={row.id} style={styles.turn}>
@@ -591,6 +691,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         {canIncludeMaterial(row)&&<Pressable accessibilityRole="checkbox" accessibilityState={{checked:selectedMaterialIds.includes(row.id)}} accessibilityLabel={'Use '+row.name+' in next request'} disabled={busy} style={[styles.secondary,selectedMaterialIds.includes(row.id)&&styles.selected]} onPress={()=>toggleMaterial(row)}><Text>{selectedMaterialIds.includes(row.id)?'Selected for next request':'Use in next request'}</Text></Pressable>}
         {row.mimeType.startsWith('text/')&&row.size<=64000&&<Pressable accessibilityRole="button" accessibilityLabel={'Preview '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('preview',row.id)}><Text>Preview saved text</Text></Pressable>}
         {isImageMime(row.mimeType)&&row.size<=MAX_IMAGE_BYTES&&<Pressable accessibilityRole="button" accessibilityLabel={'Preview '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('preview',row.id)}><Text>Preview saved image</Text></Pressable>}
+        {voicePort&&row.mimeType===VOICE_MIME&&row.size<=MAX_VOICE_BYTES&&<Pressable accessibilityRole="button" accessibilityLabel={'Play '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('play',row.id)}><Text>Play saved voice note</Text></Pressable>}
         <Pressable accessibilityRole="button" accessibilityLabel={'Share '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('share',row.id)}><Text>Share saved file</Text></Pressable>
       </>}
       {preview?.id===row.id&&<>
