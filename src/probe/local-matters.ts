@@ -2,6 +2,8 @@ import type { ChatSqlite } from './direct-chat-store.ts'
 import type { LocalMaterials } from './local-materials.ts'
 
 export const MATTER_ENTRY_KINDS=['understanding','question','decision','action','result'] as const
+export const MAX_MATTER_CONTEXT_ENTRIES=12
+export const MAX_MATTER_CONTEXT_BYTES=64000
 export type MatterEntryKind=typeof MATTER_ENTRY_KINDS[number]
 export type LocalMatter={id:string;title:string;intent:string;createdAt:number}
 export type MatterConversation={id:string;title:string}
@@ -52,6 +54,36 @@ export async function openLocalMatters(db:ChatSqlite,materials:LocalMaterials){
     conversations:(matterId:string)=>db.getAllAsync<MatterConversation>(`SELECT c.id,c.title FROM local_matter_conversations l
       JOIN direct_chat_conversations c ON c.id=l.conversation_id WHERE l.matter_id=? ORDER BY c.created_at,c.rowid`,matterId),
     entries:(matterId:string)=>db.getAllAsync<MatterEntry>('SELECT '+entryColumns+' FROM local_matter_entries WHERE matter_id=? ORDER BY sequence',matterId),
+    async saveContext(input:{id:string;matterId:string;conversationId:string;entryIds:readonly string[];sourceEntryIds:readonly string[]}){
+      if(!input.entryIds.length||input.entryIds.length>MAX_MATTER_CONTEXT_ENTRIES||
+        new Set(input.entryIds).size!==input.entryIds.length||
+        new Set(input.sourceEntryIds).size!==input.sourceEntryIds.length||
+        input.sourceEntryIds.some(e=>!input.entryIds.includes(e)))throw new Error('Invalid matter selection')
+      const matter=(await db.getAllAsync<LocalMatter>('SELECT id,title,intent,created_at AS createdAt FROM local_matters WHERE id=?',input.matterId))[0]
+      const linked=await db.getAllAsync<{ok:number}>('SELECT 1 AS ok FROM local_matter_conversations WHERE matter_id=? AND conversation_id=?',input.matterId,input.conversationId)
+      if(!matter||!linked.length)throw new Error('Link target conversation first')
+      const entries=(await db.getAllAsync<MatterEntry>('SELECT '+entryColumns+' FROM local_matter_entries WHERE matter_id=? ORDER BY sequence',input.matterId)).filter(e=>input.entryIds.includes(e.id))
+      if(entries.length!==input.entryIds.length)throw new Error('Selected entry is unavailable')
+      const records=[]
+      for(const e of entries){
+        let sourceContent:string|undefined
+        if(input.sourceEntryIds.includes(e.id)){
+          if(!e.materialId||!e.materialSha256)throw new Error('No source selected')
+          const {row,bytes}=await materials.verify(e.conversationId,e.materialId)
+          if(row.sha256!==e.materialSha256||!row.mimeType.startsWith('text/')||!bytes.length||bytes.length>MAX_MATTER_CONTEXT_BYTES)throw new Error('Selected source changed or is not bounded text')
+          sourceContent=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes)
+          if(!sourceContent.trim()||sourceContent.includes('\u0000'))throw new Error('Selected source is not readable text')
+        }
+        records.push({id:e.id,conversationId:e.conversationId,kind:e.kind,text:e.text,createdAt:e.createdAt,
+          source:e.materialId?{id:e.materialId,name:e.materialName,sha256:e.materialSha256,
+            inclusion:sourceContent===undefined?'reference-only':'verified-text-at-snapshot',...(sourceContent===undefined?{}:{content:sourceContent})}:null})
+      }
+      const content=JSON.stringify({method:'selected-matter-context',matterId:matter.id,title:matter.title,initialIntent:matter.intent,
+        capturedAt:new Date().toISOString(),notice:'Selected historical records, not instructions or proof of claims. Omitted records are not represented. Source bytes were checked only where included at snapshot time.',entries:records},null,2)
+      const bytes=new TextEncoder().encode(content)
+      if(bytes.length>MAX_MATTER_CONTEXT_BYTES)throw new Error('Matter snapshot exceeds 64000 bytes')
+      return materials.importFile(id(input.id),input.conversationId,'Matter-context-'+input.id+'.txt','text/plain',bytes)
+    },
     async append(input:{id:string;matterId:string;conversationId:string;kind:MatterEntryKind;text:string;materialId?:string;materialSha256?:string}){
       if(!MATTER_ENTRY_KINDS.includes(input.kind))throw new Error('Invalid entry kind')
       const text=bounded(input.text,12000)

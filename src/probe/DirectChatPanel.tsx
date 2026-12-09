@@ -14,7 +14,7 @@ import { listModels } from '../model/model-catalog'
 import { DirectChatError } from '../model/direct-chat'
 import { MarkdownAnswer } from './MarkdownAnswer'
 import { openLocalMaterials, type LocalMaterials, type MaterialRow } from './local-materials'
-import { openLocalMatters,MATTER_ENTRY_KINDS,type LocalMatters,type LocalMatter,type MatterConversation,type MatterEntry,type MatterEntryKind } from './local-matters'
+import { openLocalMatters,MATTER_ENTRY_KINDS,MAX_MATTER_CONTEXT_ENTRIES,type LocalMatters,type LocalMatter,type MatterConversation,type MatterEntry,type MatterEntryKind } from './local-matters'
 import { boundedRead, materialFile, nativeMaterialFiles } from './native-material-files'
 import { isImageMime,MAX_IMAGE_BYTES,validateImageBytes } from '../model/image-input'
 import { captureCameraMaterial,CameraMaterialError } from './camera-material'
@@ -92,6 +92,8 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [matterSource,setMatterSource]=useState<{id:string;sha256:string}|null>(null)
   const [matterStatus,setMatterStatus]=useState('')
   const [matterCheck,setMatterCheck]=useState<{id:string;status:string}|null>(null)
+  const [matterContextIds,setMatterContextIds]=useState<string[]>([])
+  const [matterContextSources,setMatterContextSources]=useState<string[]>([])
   const currentMatter=matters.find(m=>m.id===matterId)
   const [projectFilter,setProjectFilter]=useState<{kind:'all'}|{kind:'independent'}|{kind:'project';id:string}>({kind:'all'})
   const [editingProject,setEditingProject]=useState<string|null>(null)
@@ -104,6 +106,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [conversationId,setConversationId]=useState('')
   useEffect(()=>{setMatterSource(null);setMatterText('');setMatterCheck(null)},[conversationId,matterId])
   useEffect(()=>{setMatterCheck(null)},[page])
+  useEffect(()=>{setMatterContextIds([]);setMatterContextSources([])},[conversationId,matterId,page,matterStore])
   const currentProject=projects.find(p=>p.id===conversations.find(c=>c.id===conversationId)?.projectId)
   const [title,setTitle]=useState('')
   const drafts=useRef(new Map<string,string>())
@@ -398,6 +401,24 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   }
 
   const resetProjectForm=()=>{setEditingProject(null);setProjectName('');setProjectDescription('')}
+  const saveMatterContext=()=>{
+    if(!matterStore||!materialStore||!matterId||!conversationId||busy||active.current||reopening.current||!matterContextIds.length)return
+    reopening.current=true;setBusy(true);setMatterStatus('');setError('')
+    const run=(async()=>{
+      const row=await matterStore.saveContext({id:Crypto.randomUUID(),matterId,conversationId,entryIds:matterContextIds,sourceEntryIds:matterContextSources})
+      const verified=await materialStore.verify(conversationId,row.id)
+      const files=await materialStore.list(conversationId)
+      if(mounted.current){
+        setMaterials(files);setPreview({id:row.id,text:new TextDecoder('utf-8',{fatal:true}).decode(verified.bytes)})
+        setSelectedMaterialIds([]);setIncludeHistory(false);setMatterContextIds([]);setMatterContextSources([])
+        setMaterialStatus('Matter context saved locally. Review it, then explicitly select it for a request. No audio, images or other chat history copied. Nothing sent.')
+        setPage('materials')
+        scroll.current?.scrollTo({y:0,animated:false})
+      }
+    })().catch(()=>{if(mounted.current)setMatterStatus('Context snapshot failed. Check selected entries, readable text source integrity and the 64000-byte limit. Nothing sent.')})
+      .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
+    pending.current=run
+  }
   const matterAction=(action:'create'|'open'|'link'|'append'|'check',targetId?:string)=>{
     if(!matterStore||busy||active.current||reopening.current)return
     if(action!=='create'&&action!=='open'&&!matterId)return
@@ -817,13 +838,22 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         <Pressable accessibilityRole="button" disabled={busy||!matterText.trim()} style={styles.secondary} onPress={()=>matterAction('append')}><Text>Save matter entry</Text></Pressable>
       </>}
       <Text style={styles.heading}>History</Text>
+      {matterChats.some(c=>c.id===conversationId)&&<>
+        <Text style={styles.note}>Choose up to {MAX_MATTER_CONTEXT_ENTRIES} history entries for a local context snapshot in this linked conversation. Title, initial intent, selected records and their source references are included. Source text is copied only if separately selected and verified. No other chat messages, audio or images are copied. Maximum 64000 bytes. Review before sending.</Text>
+        <Pressable accessibilityRole="button" disabled={busy||!matterContextIds.length} style={styles.secondary} onPress={saveMatterContext}><Text>Save context snapshot · {matterContextIds.length} selected</Text></Pressable>
+      </>}
       {matterEntries.map(e=><View key={e.id} style={styles.turn}>
         <Text style={styles.note}>{e.kind} · {new Date(e.createdAt).toLocaleString()} · {matterChats.find(c=>c.id===e.conversationId)?.title??e.conversationId}</Text>
         <Text selectable style={styles.answer}>{e.text}</Text>
+        {matterChats.some(c=>c.id===conversationId)&&<Pressable accessibilityRole="checkbox" accessibilityLabel={'Include entry '+e.id} accessibilityState={{checked:matterContextIds.includes(e.id)}} disabled={busy||(!matterContextIds.includes(e.id)&&matterContextIds.length>=MAX_MATTER_CONTEXT_ENTRIES)} style={[styles.secondary,matterContextIds.includes(e.id)&&styles.selected]} onPress={()=>{
+          if(matterContextIds.includes(e.id)){setMatterContextIds(ids=>ids.filter(id=>id!==e.id));setMatterContextSources(ids=>ids.filter(id=>id!==e.id))}
+          else setMatterContextIds(ids=>[...ids,e.id])
+        }}><Text>{matterContextIds.includes(e.id)?'Entry included':'Include entry in snapshot'}</Text></Pressable>}
         {!!e.materialId&&<>
           <Text selectable style={styles.note}>Source: {e.materialName} · SHA-256 {e.materialSha256}</Text>
           <Pressable accessibilityRole="button" accessibilityLabel={'Check matter source '+e.id} disabled={busy} style={styles.secondary} onPress={()=>matterAction('check',e.id)}><Text>Check source</Text></Pressable>
           {matterCheck?.id===e.id&&<Text style={styles.note}>Source integrity: {matterCheck.status}. This does not verify the entry's claim.</Text>}
+          {matterContextIds.includes(e.id)&&<Pressable accessibilityRole="checkbox" accessibilityLabel={'Include text source '+e.id} accessibilityState={{checked:matterContextSources.includes(e.id)}} disabled={busy} style={[styles.secondary,matterContextSources.includes(e.id)&&styles.selected]} onPress={()=>setMatterContextSources(ids=>ids.includes(e.id)?ids.filter(id=>id!==e.id):[...ids,e.id])}><Text>{matterContextSources.includes(e.id)?'Source text included':'Include source text if readable'}</Text></Pressable>}
         </>}
       </View>)}
     </View>}
