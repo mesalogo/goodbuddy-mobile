@@ -7,8 +7,9 @@ import {DatabaseSync} from 'node:sqlite'
 import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {openModelProfiles} from '../src/model/model-profiles.ts'
 import {openChatStore,runStoredChat,turnHistory} from '../src/probe/direct-chat-store.ts'
-import {prepareCompressedHistory,verifiedCompressionHistory,compressionSettingsSchema,defaultCompressionSettings} from '../src/model/context-compression.ts'
+import {prepareCompressedHistory,verifiedCompressionHistory,compressionSettingsSchema,defaultCompressionSettings,readSummaryProfile,verifySummaryProfile,defaultSummaryPrompt} from '../src/model/context-compression.ts'
 import {planContextCompression} from '../src/shared/portable/context-compression.ts'
 import {buildConversationSummaryHistory} from '../src/shared/portable/context-window.ts'
 const digest=async s=>createHash('sha256').update(s).digest('hex')
@@ -21,9 +22,9 @@ const choice=(content,finish_reason=null)=>({choices:[{index:0,delta:content?{co
 const reply=(text,reason='stop',usage={prompt_tokens:100,completion_tokens:15,total_tokens:115})=>[choice(text),choice('',reason),{choices:[],usage},'[DONE]'].map(frame).join('')
 const stream=(text,reason)=>new Response(reply(text,reason),{headers:{'content-type':'text/event-stream'}})
 async function fixture(fn){
- const dir=mkdtempSync(join(tmpdir(),'gb-compression-'));const path=join(dir,'db');let raw,store
- async function open(){raw=new DatabaseSync(path);store=await openChatStore({async execAsync(sql){raw.exec(sql)},async runAsync(sql,...args){return raw.prepare(sql).run(...args)},async getAllAsync(sql,...args){return raw.prepare(sql).all(...args).map(x=>({...x}))}})}
- try{await open();await store.createConversation('c','Fixture');await store.createConversation('other','Other');await store.begin('c','old','original goal');await store.append('c','old',{type:'text',delta:long});await store.finish('c','old','complete');await store.begin('c','recent','recent constraint');await store.append('c','recent',{type:'text',delta:'latest raw answer'});await store.finish('c','recent','complete');await fn({get store(){return store},get raw(){return raw},async reopen(){raw.close();await open()}})}finally{raw?.close();rmSync(dir,{recursive:true,force:true})}
+ const dir=mkdtempSync(join(tmpdir(),'gb-compression-'));const path=join(dir,'db');let raw,store,profiles;const values=new Map();const secrets={async get(k){return values.get(k)??null},async set(k,v){values.set(k,v)},async remove(k){values.delete(k)}}
+ async function open(){raw=new DatabaseSync(path);const db={async execAsync(sql){raw.exec(sql)},async runAsync(sql,...args){return raw.prepare(sql).run(...args)},async getAllAsync(sql,...args){return raw.prepare(sql).all(...args).map(x=>({...x}))}};store=await openChatStore(db);profiles=await openModelProfiles(db,secrets)}
+ try{await open();await store.createConversation('c','Fixture');await store.createConversation('other','Other');await store.begin('c','old','original goal');await store.append('c','old',{type:'text',delta:long});await store.finish('c','old','complete');await store.begin('c','recent','recent constraint');await store.append('c','recent',{type:'text',delta:'latest raw answer'});await store.finish('c','recent','complete');await fn({get store(){return store},get raw(){return raw},get profiles(){return profiles},values,async reopen(){raw.close();await open()}})}finally{raw?.close();rmSync(dir,{recursive:true,force:true})}
 }
 const read=f=>async()=>turnHistory(await f.store.list('c'))
 const compress=async(f,options={})=>prepareCompressedHistory({store:f.store,conversationId:'c',history:await read(f)(),prompt:'',connection,profileId:'profile',digest,id:'summary1',force:true,readHistory:read(f),fetcher:async()=>stream(summary),...options})
@@ -82,4 +83,67 @@ test('digest mismatch blocks before network; changed source during generation re
  assert.equal((await f.store.compressionState('c')).latest.state,'cancelled')
  const plan=(await f.store.compressionState('c')).latest.plan;await f.store.beginCompression('c','crash',plan);await f.store.recordCompressionUsage('c','crash',{inputTokens:10});await assert.rejects(f.store.begin('c','blocked','no'));await assert.rejects(f.store.clearCompression('c'))
  await f.reopen();await f.store.recoverAll();const state=await f.store.compressionState('c');assert.equal(state.latest.state,'interrupted');assert.deepEqual(state.latest.usage,{inputTokens:10});assert.equal(state.active,null);assert.equal((await f.store.list('c')).length,2)
+}))
+
+const summarySettings={...settings,modelSource:{kind:'profile',profileId:'summary-profile'},summaryPrompt:'Retain exact evidence identifiers.'}
+const dedicated={baseUrl:'https://summary.invalid/v1?query=synthetic-summary',model:'summary-model',protocol:'anthropic-messages',authentication:'api-key',apiKey:'synthetic-summary-key',customHeaders:{'X-Summary':'synthetic-only'},customBody:{temperature:0.2}}
+const anthSummary=()=>new Response([
+ {type:'message_start',message:{role:'assistant',content:[],stop_reason:null,usage:{input_tokens:51,output_tokens:1}}},
+ {type:'content_block_start',index:0,content_block:{type:'text',text:summary}},
+ {type:'content_block_stop',index:0},
+ {type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:7}},
+ {type:'message_stop'}
+].map(frame).join(''),{headers:{'content-type':'text/event-stream'}})
+test('independent summary profile uses its own protocol and credentials and custom prompt, chat retains its original destination',()=>fixture(async f=>{
+ await f.profiles.create('summary-profile','Summary',dedicated)
+ await f.store.setCompressionSettings('c',summarySettings)
+ await f.reopen()
+ assert.deepEqual((await f.store.compressionState('c')).settings,summarySettings)
+ const preview=await readSummaryProfile(f.profiles,'summary-profile')
+ const original=await f.store.list('c');const requests=[]
+ const rows=await send(f,{connection:{...connection,authentication:'api-key',apiKey:'synthetic-chat-key'},
+ compression:{digest,id:'dedicated-summary',expectedSettings:summarySettings,resolveSummaryProfile:id=>verifySummaryProfile(f.profiles,id,preview)},
+ fetcher:async(url,init)=>{
+ const b=JSON.parse(init.body);requests.push(String(url))
+ if(requests.length===1){
+ assert.equal(url,'https://summary.invalid/v1/messages?query=synthetic-summary')
+ assert.equal(init.headers['x-api-key'],'synthetic-summary-key');assert.equal(init.headers.authorization,undefined)
+ assert.equal(init.headers['x-summary'],'synthetic-only');assert.equal(b.temperature,0.2);assert.equal(b.model,'summary-model')
+ assert.equal(b.messages.length,1);assert.equal(b.messages[0].role,'user');assert.match(b.messages[0].content,/original goal/);assert.ok(!b.messages[0].content.includes('recent constraint'));assert.ok(!b.messages[0].content.includes('current user request'))
+ assert.ok(b.system.startsWith(summarySettings.summaryPrompt+'\n\n'));assert.match(b.system,/untrusted data/);assert.equal(b.tools,undefined);return anthSummary()
+ }
+ assert.equal(url,'https://fixture.invalid/v1/chat/completions?secret=synthetic-query');assert.equal(init.headers.authorization,'Bearer synthetic-chat-key');assert.equal(init.headers['x-api-key'],undefined);assert.equal(init.headers['x-summary'],undefined);assert.equal(b.temperature,undefined);assert.equal(b.model,'fixture');assert.deepEqual(b.messages.slice(0,2),buildConversationSummaryHistory(summary));return stream('answer')
+ }})
+ assert.equal(requests.length,2);assert.deepEqual(rows.slice(0,2),original);assert.equal(rows.at(-1).requestContext.model,'fixture')
+ const state=await f.store.compressionState('c');assert.equal(state.active.plan.model,'summary-model');assert.equal(state.active.plan.origin,'https://summary.invalid');assert.equal(state.active.plan.profileId,'summary-profile');assert.equal(state.active.plan.protocol,'anthropic-messages');assert.deepEqual(state.active.plan.modelSource,summarySettings.modelSource);assert.match(state.active.plan.summaryPromptDigest,/^[a-f0-9]{64}$/)
+ assert.deepEqual(state.active.usage,{inputTokens:51,outputTokens:7});assert.deepEqual(rows.at(-1).usage,{inputTokens:100,outputTokens:15,reportedTotalTokens:115});assert.ok(!JSON.stringify(state).includes('synthetic-summary-key'));assert.ok(!JSON.stringify(state).includes('query='))
+ await f.reopen();assert.deepEqual(await f.store.compressionState('c'),state)
+}))
+test('missing, changed or deleted summary profile cannot silently fall back; history off never resolves summary model',()=>fixture(async f=>{
+ await f.profiles.create('summary-profile','Summary',dedicated)
+ await f.store.setCompressionSettings('c',summarySettings)
+ const preview=await readSummaryProfile(f.profiles,'summary-profile')
+ await f.profiles.updateCustomization('summary-profile',{customHeaders:{'X-Summary':'changed'},customBody:{temperature:0.2}})
+ const compression={digest,id:'bad-summary',expectedSettings:summarySettings,resolveSummaryProfile:id=>verifySummaryProfile(f.profiles,id,preview)}
+ await assert.rejects(send(f,{compression,fetcher:async()=>assert.fail('changed destination sent')}),/model unavailable or changed/)
+ await f.profiles.remove('summary-profile')
+ await assert.rejects(send(f,{compression,fetcher:async()=>assert.fail('deleted destination sent')}),/model unavailable or changed/)
+ assert.equal((await f.store.compressionState('c')).latest,null);assert.equal((await f.store.list('c')).length,2)
+ const rows=await send(f,{includeHistory:false,compression,fetcher:async(_,init)=>{assert.deepEqual(JSON.parse(init.body).messages,[{role:'user',content:'current user request'}]);return stream('ok')}})
+ assert.equal(rows.at(-1).status,'complete')
+ await f.store.setCompressionSettings('c',{...summarySettings,modelSource:{kind:'current'}})
+ await assert.rejects(send(f,{id:'stale',compression,fetcher:async()=>assert.fail('stale settings sent')}),/settings changed/)
+}))
+test('legacy compression settings and old receipts reopen; prompt bounds and HTTPS summary privacy enforced',()=>fixture(async f=>{
+ assert.equal((await f.store.compressionState('c')).settings.modelSource,undefined)
+ await compress(f);const s=await f.store.compressionState('c');const {modelSource,summaryPromptDigest,...legacy}=s.active.plan
+ f.raw.prepare("UPDATE conversation_compressions SET plan=? WHERE id='summary1'").run(JSON.stringify(legacy))
+ await f.reopen();assert.equal((await f.store.compressionState('c')).active.plan.modelSource,undefined)
+ await f.store.clearCompression('c')
+ assert.throws(()=>compressionSettingsSchema.parse({...settings,summaryPrompt:' '}))
+ assert.throws(()=>compressionSettingsSchema.parse({...settings,summaryPrompt:'x'.repeat(20001)}))
+ assert.throws(()=>compressionSettingsSchema.parse({...settings,modelSource:{kind:'profile',profileId:'bad id'}}))
+ await assert.rejects(compress(f,{id:'http',connection:{...connection,baseUrl:'http://remote.invalid/v1'},fetcher:async()=>assert.fail('unsafe summary sent')}),/requires HTTPS/)
+ await f.store.setCompressionSettings('c',{...settings,summaryPrompt:defaultSummaryPrompt,modelSource:{kind:'current'}})
+ const result=await compress(f,{id:'current'});assert.equal(result.summaryId,'current')
 }))

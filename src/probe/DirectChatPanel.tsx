@@ -15,7 +15,7 @@ import { listModels } from '../model/model-catalog'
 import { DirectChatError } from '../model/direct-chat'
 import { parseCustomizationDraft } from '../model/request-customization'
 import {usageLabel} from '../model/model-usage'
-import {defaultCompressionSettings,compressionSettingsSchema,prepareCompressedHistory} from '../model/context-compression'
+import {defaultCompressionSettings,compressionSettingsSchema,prepareCompressedHistory,defaultSummaryPrompt,readSummaryProfile,verifySummaryProfile,type SummaryModelSource,type SummaryProfilePreview} from '../model/context-compression'
 import {estimateContextInputTokens} from '../shared/portable/context-window'
 import { protocolLabel, defaultAnthropicMaximumOutputTokens, type SupportedTextProtocol } from '../model/model-protocol'
 import { MarkdownAnswer } from './MarkdownAnswer'
@@ -189,11 +189,26 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [compressionTrigger,setCompressionTrigger]=useState(String(defaultCompressionSettings.triggerTokens))
   const [compressionRecent,setCompressionRecent]=useState(String(defaultCompressionSettings.recentRawTokens))
   const [compressionStatus,setCompressionStatus]=useState('')
+  const [summarySource,setSummarySource]=useState<SummaryModelSource>({kind:'current'})
+  const [summaryPromptDraft,setSummaryPromptDraft]=useState(defaultSummaryPrompt)
+  const [summaryPreview,setSummaryPreview]=useState<{id:string;profiles:typeof profiles;store:ModelProfiles;preview:SummaryProfilePreview}|null>(null)
+  const savedSummarySource=compressionState?.settings.modelSource
+  const savedSummaryId=savedSummarySource?.kind==='profile'?savedSummarySource.profileId:null
+  const summaryPreviewCurrent=summaryPreview?.id===savedSummaryId&&summaryPreview?.profiles===profiles&&summaryPreview?.store===profileStore?summaryPreview.preview:null
+  useEffect(()=>{
+    let alive=true
+    if(!profileStore||!savedSummaryId){setSummaryPreview(null);return}
+    void readSummaryProfile(profileStore,savedSummaryId).then(preview=>{if(alive)setSummaryPreview({id:savedSummaryId,profiles,store:profileStore,preview})})
+    return ()=>{alive=false}
+  },[profileStore,profiles,savedSummaryId,compressionRevision])
+  const summaryDestination=savedSummaryId?(summaryPreviewCurrent?'Summary connection: '+(profiles.find(p=>p.id===savedSummaryId)?.name??'Saved connection')+' · '+new URL(summaryPreviewCurrent.connection.baseUrl).origin+' · '+summaryPreviewCurrent.connection.model+' · '+protocolLabel(summaryPreviewCurrent.connection.protocol):'Saved summary connection unavailable or reading. Review Context settings.'):'Summary connection: current chat model'
+  const resolveSummaryProfile=(id:string)=>verifySummaryProfile(profileStore!,id,summaryPreviewCurrent)
+
   useEffect(()=>{
     let alive=true
     if(!store||!conversationId){setCompressionRead(null);return}
     void store.compressionState(conversationId).then(value=>{
-      if(alive){setCompressionRead({conversationId,value});setCompressionEnabled(value.settings.enabled);setCompressionTrigger(String(value.settings.triggerTokens));setCompressionRecent(String(value.settings.recentRawTokens))}
+      if(alive){setCompressionRead({conversationId,value});setCompressionEnabled(value.settings.enabled);setCompressionTrigger(String(value.settings.triggerTokens));setCompressionRecent(String(value.settings.recentRawTokens));setSummarySource(value.settings.modelSource??{kind:'current'});setSummaryPromptDraft(value.settings.summaryPrompt??defaultSummaryPrompt)}
     }).catch(()=>{if(alive){setCompressionRead(null);setCompressionStatus('Unable to read saved context state. Reopen storage before sending.')}})
     return ()=>{alive=false}
   },[store,conversationId,compressionRevision])
@@ -815,7 +830,8 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     const changed=()=>{if(mounted.current)setCompressionRevision(v=>v+1)}
     const run=(async()=>{
       if(action==='save'){
-        const settings=compressionSettingsSchema.parse({enabled:compressionEnabled,triggerTokens:Number(compressionTrigger),recentRawTokens:Number(compressionRecent)})
+        const settings=compressionSettingsSchema.parse({enabled:compressionEnabled,triggerTokens:Number(compressionTrigger),recentRawTokens:Number(compressionRecent),modelSource:summarySource,summaryPrompt:summaryPromptDraft})
+        if(settings.modelSource?.kind==='profile')await profileStore.resolve(settings.modelSource.profileId)
         await store.setCompressionSettings(conversationId,settings)
         if(JSON.stringify((await store.compressionState(conversationId)).settings)!==JSON.stringify(settings))throw new Error('Settings not confirmed')
         if(mounted.current)setCompressionStatus('Compression settings saved.')
@@ -827,7 +843,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         const connection=fresh.connection??unsavedConnection()
         const readHistory=async()=>turnHistory(await store.list(conversationId))
         const previous=(await store.compressionState(conversationId)).active?.id
-        const result=await prepareCompressedHistory({store,conversationId,history:await readHistory(),prompt:'',connection:{...connection,signal:controller.signal},profileId:fresh.choice.profileId,digest:digestHistory,id:Crypto.randomUUID(),force:true,fetcher,readHistory,onChanged:changed})
+        const result=await prepareCompressedHistory({store,conversationId,history:await readHistory(),prompt:'',connection:{...connection,signal:controller.signal},profileId:fresh.choice.profileId,digest:digestHistory,id:Crypto.randomUUID(),force:true,expectedSettings:compressionState.settings,resolveSummaryProfile,fetcher,readHistory,onChanged:changed})
         if(mounted.current)setCompressionStatus(result.summaryId&&result.summaryId!==previous?'Context summary saved and verified. Original history retained.':'No additional eligible earlier turns to compress. Existing history retained.')
       }
     })().catch(error=>{
@@ -836,7 +852,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     pending.current=run
   }
   const send=()=>{
-    if(!store||!profileStore||!materialStore||!conversationId||active.current||reopening.current||customizingProfile||!prompt.trim()||!connectionReady||!selection)return
+    if(!store||!profileStore||!materialStore||!conversationId||active.current||reopening.current||customizingProfile||!prompt.trim()||!connectionReady||!selection||(includeHistory&&!compressionState))return
     const controller=new AbortController()
     active.current=controller
     setBusy(true);setError('')
@@ -857,7 +873,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         store,conversationId,id:Crypto.randomUUID(),prompt:text,
         connection:{...connection,signal:controller.signal},
         materials:{store:materialStore,ids:selectedMaterialIds},includeHistory,modelSelection:{source:fresh.choice.source,profileId:fresh.choice.profileId},
-        compression:{digest:digestHistory,id:Crypto.randomUUID(),onChanged:()=>{if(mounted.current)setCompressionRevision(v=>v+1)}},
+        compression:{digest:digestHistory,id:Crypto.randomUUID(),expectedSettings:compressionState?.settings,resolveSummaryProfile,onChanged:()=>{if(mounted.current)setCompressionRevision(v=>v+1)}},
         fetcher,onCommitted:rows=>{if(mounted.current)setTurns(rows)}
       })
       const list=await store.conversations()
@@ -1152,14 +1168,24 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           {page==='context'&&<>
             <Text style={styles.heading}>Conversation context compression</Text>
             <Text style={styles.note}>{destination}</Text>
-            <Text style={styles.note}>Earlier history is sent to the current model in a separate text-only summary request. This can consume additional tokens. Original messages remain on this device. Latest raw turns stay in the conversation. History off excludes both raw history and summaries.</Text>
+            <Text style={styles.note}>Earlier history is sent to the saved summary connection in a separate text-only summary request. This can consume additional tokens. Original messages remain on this device. Latest raw turns stay in the conversation. History off excludes both raw history and summaries.</Text>
             {compressionState?<>
               <Pressable accessibilityRole="checkbox" accessibilityLabel="Automatic context compression" accessibilityState={{checked:compressionEnabled}} disabled={busy} style={[styles.secondary,compressionEnabled&&styles.selected]} onPress={()=>setCompressionEnabled(v=>!v)}><Text>{compressionEnabled?'Automatic compression enabled (save settings)':'Automatic compression disabled'}</Text></Pressable>
               <Text style={styles.note}>Trigger tokens (minimum 8000)</Text>
               <TextInput accessibilityLabel="Compression trigger tokens" style={styles.input} keyboardType="number-pad" value={compressionTrigger} onChangeText={setCompressionTrigger} editable={!busy}/>
               <Text style={styles.note}>Recent raw tokens (minimum 4000, below trigger)</Text>
               <TextInput accessibilityLabel="Recent raw tokens" style={styles.input} keyboardType="number-pad" value={compressionRecent} onChangeText={setCompressionRecent} editable={!busy}/>
+              <Text style={styles.heading}>Summary model</Text>
+              <Text style={styles.note}>Choose the service allowed to receive earlier conversation history. Its credentials and request settings are used only for summary calls. Save to apply.</Text>
+              <Pressable accessibilityRole="button" accessibilityLabel="Use current model for summary" accessibilityState={{selected:summarySource.kind==='current'}} disabled={busy} style={[styles.secondary,summarySource.kind==='current'&&styles.selected]} onPress={()=>setSummarySource({kind:'current'})}><Text>Current chat connection</Text></Pressable>
+              {profiles.map(p=><Pressable key={p.id} accessibilityRole="button" accessibilityLabel={'Summary model '+p.name} accessibilityState={{selected:summarySource.kind==='profile'&&summarySource.profileId===p.id}} disabled={busy} style={[styles.secondary,summarySource.kind==='profile'&&summarySource.profileId===p.id&&styles.selected]} onPress={()=>setSummarySource({kind:'profile',profileId:p.id})}><Text>{p.name}</Text></Pressable>)}
+              {summarySource.kind==='profile'&&!profiles.some(p=>p.id===summarySource.profileId)&&<Text style={styles.error}>Saved summary connection missing. Select a replacement or current connection.</Text>}
+              <Text style={styles.heading}>Summary instructions</Text>
+              <TextInput accessibilityLabel="Summary instructions" style={[styles.input,{height:140,textAlignVertical:'top'}]} multiline scrollEnabled maxLength={20000} editable={!busy} value={summaryPromptDraft} onChangeText={setSummaryPromptDraft}/>
+              <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>setSummaryPromptDraft(defaultSummaryPrompt)}><Text>Reset summary instructions</Text></Pressable>
               <Pressable accessibilityRole="button" style={styles.secondary} disabled={busy} onPress={()=>changeCompression('save')}><Text>Save compression settings</Text></Pressable>
+              <Text style={styles.note}>{summaryDestination}</Text>
+              <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>setCompressionRevision(v=>v+1)}><Text>Refresh summary connection</Text></Pressable>
               <Text style={styles.note}>Saved automatic mode: {compressionState.settings.enabled?'enabled':'disabled'} · trigger {compressionState.settings.triggerTokens} · recent {compressionState.settings.recentRawTokens}</Text>
               <Pressable accessibilityRole="button" disabled={busy||!connectionReady||!includeHistory||turns.length<2} style={styles.secondary} onPress={()=>changeCompression('compact')}><Text>Compress earlier history now</Text></Pressable>
               {!includeHistory&&<Text style={styles.note}>Enable conversation history before compressing.</Text>}
@@ -1241,11 +1267,12 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           </ScrollView>}
           {!scopeExpanded&&<Text style={styles.note}>{selectedMaterialIds.length} selected file(s) · {selectedBytes} bytes. {includeHistory?'Prior messages may contain material excerpts.':'No prior messages sent.'}</Text>}
           {!scopeExpanded&&selectedImageCount>0&&<Text style={styles.note}>{selectedImageCount} image(s): original bytes and metadata sent to the chosen model. Vision support required.</Text>}
+          {includeHistory&&compressionState?.settings.enabled&&<Text style={styles.note}>{summaryDestination} · automatic compression may send earlier history and incur usage.</Text>}
           {includeHistory&&compressionState?.active&&<Text style={styles.note}>Saved context summary · {compressionState.active.plan.coveredMessageCount} covered messages</Text>}
           {roughInput!==undefined&&<Text style={styles.note}>{includeHistory&&compressionState?.active?'Uncompressed estimate:':'Estimated text input:'} {roughInput} tokens{configuredWindow!==undefined?' / configured '+configuredWindow:''}{configuredWindow!==undefined&&roughInput>=configuredWindow?' · may exceed configured window; turn off history or shorten the request.':''}</Text>}
           <View style={styles.composeRow}>
     <TextInput accessibilityLabel="Direct chat prompt" onFocus={()=>setScopeExpanded(false)} style={[styles.input,styles.composeInput]} multiline value={prompt} onChangeText={setPrompt} placeholder="Write a message" editable={!busy}/>
-    <Pressable accessibilityRole="button" disabled={busy||!!customizingProfile||!store||!profileStore||!materialStore||!prompt.trim()||!connectionReady} style={styles.button} onPress={send}><Text style={styles.buttonText}>Send to model</Text></Pressable>
+    <Pressable accessibilityRole="button" disabled={busy||!!customizingProfile||!store||!profileStore||!materialStore||!prompt.trim()||!connectionReady||(includeHistory&&!compressionState)} style={styles.button} onPress={send}><Text style={styles.buttonText}>Send to model</Text></Pressable>
 
           </View>
         </View>}
