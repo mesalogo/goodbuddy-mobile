@@ -8,6 +8,7 @@ import { SseDataParser, SseFramingError } from './sse-data.ts'
 import {mergeModelRequestBody} from './model-request-customization.ts'
 import {assertTextModelRequestPolicy} from './model-request-policy.ts'
 import {checkedCustomization,mergedRequestHeaderRecord,type RequestCustomization} from './request-customization.ts'
+import {workspaceReadTextTool,toolCallSchema,toolExchangeSchema,maxToolCalls,type ToolCall,type ToolExchange} from './direct-tool-contract.ts'
 
 export type ChatMessage =
   | {role:'system'|'assistant'|'user';content:string}
@@ -58,12 +59,13 @@ function protocol(message: string): never {
 }
 
 /** Reject credentials in URLs and prevent an accidental cleartext API key. */
-function prepare(request: DirectChatRequest): { url: URL; headers: Record<string, string>; body: string; anthropic:boolean; responses:boolean } {
+function prepare(request: DirectChatRequest,exchanges?:readonly ToolExchange[]): { url: URL; headers: Record<string, string>; body: string; anthropic:boolean; responses:boolean } {
   let url: URL
   let config:ReturnType<typeof checkedProtocolSettings>
   try {config=checkedProtocolSettings(request)}catch{return invalid('Unsupported model protocol or settings')}
   const anthropic=config.protocol==='anthropic-messages'
   const responses=config.protocol==='openai-responses'
+  if(exchanges&&(anthropic||responses||exchanges.length>maxToolCalls||request.messages.some(m=>typeof m.content!=='string')))invalid('Read-only tools require Chat Completions text input')
   try { url = anthropic?createAnthropicMessagesUrl(request.baseUrl):responses?createOpenAIResponsesUrl(request.baseUrl):createOpenAIChatCompletionsUrl(request.baseUrl) }
   catch { return invalid('Invalid model API base URL') }
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) {
@@ -84,6 +86,7 @@ function prepare(request: DirectChatRequest): { url: URL; headers: Record<string
       invalid('Image input requires HTTPS except loopback test endpoints')
     return {role:m.role,content:parts}
   })
+  if(exchanges&&url.protocol!=='https:'&&(request.authentication!=='none'||url.search||!['127.0.0.1','localhost','[::1]'].includes(url.hostname)))invalid('Read-only workspace tools require HTTPS or unauthenticated loopback')
   const headers: Record<string, string> = { 'content-type': 'application/json', accept: 'text/event-stream' }
   if(anthropic)headers['anthropic-version']='2023-06-01'
   if (request.authentication === 'api-key') {
@@ -106,6 +109,14 @@ function prepare(request: DirectChatRequest): { url: URL; headers: Record<string
     const responsesInput=()=>messages.filter(m=>m.role!=='system').map(m=>({role:m.role,content:typeof m.content==='string'?m.content:m.content.map((part:UserContentPart)=>part.type==='text'?{type:'input_text',text:part.text}:{type:'input_image',image_url:part.image_url.url})}))
     const runtimeBody=responses?{model:request.model.trim(),input:responsesInput(),...(system?{instructions:system}:{}),stream:true}:anthropic?{model:request.model.trim(),messages:anthropicMessages(),...(system?{system}:{}),stream:true,max_tokens:config.maximumOutputTokens}:{model:request.model.trim(),messages,stream:true,n:1,...(config.requestUsage?{stream_options:{include_usage:true}}:{})}
     if((anthropic||responses)&&!messages.some(m=>m.role!=='system'))return invalid('A user or assistant message is required')
+    if(exchanges){
+      const prior=exchanges.map(e=>toolExchangeSchema.parse(e))
+      if(new Set(prior.map(e=>e.call.id)).size!==prior.length)return invalid('Duplicate tool call ID')
+      Object.assign(runtimeBody,{tools:[workspaceReadTextTool],tool_choice:'auto',parallel_tool_calls:false,messages:[...messages,...prior.flatMap(e=>[
+        {role:'assistant',content:e.text||null,...(e.reasoning?{reasoning_content:e.reasoning}:{}),tool_calls:[{id:e.call.id,type:'function',function:{name:e.call.name,arguments:e.call.arguments}}]},
+        {role:'tool',tool_call_id:e.call.id,content:e.result}
+      ])]})
+    }
     const body=mergeModelRequestBody(custom.customBody,runtimeBody)
     assertTextModelRequestPolicy({protocol:config.protocol,model:request.model.trim(),supportsImageInput:config.supportsImageInput&&messages.some(m=>Array.isArray(m.content))},body)
     // Responses defaults may retain provider state; Mobile owns and explicitly replays history.
@@ -115,8 +126,27 @@ function prepare(request: DirectChatRequest): { url: URL; headers: Record<string
 }
 
 type Finish = Extract<DirectChatEvent, { type: 'finish' }>['reason']
+type RoundFinish=Finish|'tool_calls'
+export type DirectToolRoundEvent=DirectChatEvent|{type:'tool-call';call:ToolCall}
+class ToolDeltaAccumulator {
+  private call={id:'',name:'',arguments:''}
+  private seen=false
+  read(value:unknown){
+    if(!Array.isArray(value)||value.length!==1||!isRecord(value[0]))return protocol('Expected one tool call delta')
+    const d=value[0],f=d.function
+    if(d.index!==0||(d.type!==undefined&&d.type!=='function')||(f!==undefined&&!isRecord(f)))return protocol('Invalid tool call delta')
+    this.seen=true
+    const field=(key:'id'|'name',v:unknown)=>{if(v===undefined||v==='')return;if(typeof v!=='string'||(this.call[key]&&this.call[key]!==v)||v.length>128)return protocol('Conflicting tool call identity');this.call[key]=v}
+    field('id',d.id);field('name',isRecord(f)?f.name:undefined)
+    if(isRecord(f)&&f.arguments!==undefined){if(typeof f.arguments!=='string'||this.call.arguments.length+f.arguments.length>4096)return protocol('Tool arguments exceed bound');this.call.arguments+=f.arguments}
+  }
+  finish(reason:RoundFinish):ToolCall|undefined{
+    if(reason!=='tool_calls'){if(this.seen)return protocol('Tool call without tool_calls terminal');return undefined}
+    const call=toolCallSchema.safeParse(this.call);if(!this.seen||!call.success)return protocol('Incomplete tool call');return call.data
+  }
+}
 
-function readChunk(data: string, priorFinish?: Finish): { events: DirectChatEvent[]; finish?: Finish } {
+function readChunk(data: string, priorFinish?: RoundFinish,tool?:ToolDeltaAccumulator): { events: DirectChatEvent[]; finish?: RoundFinish } {
   let chunk: unknown
   try { chunk = JSON.parse(data) } catch { return protocol('Invalid JSON in model stream') }
   if (!isRecord(chunk)) return protocol('Invalid model stream payload')
@@ -128,7 +158,7 @@ function readChunk(data: string, priorFinish?: Finish): { events: DirectChatEven
   if (choice.index !== 0) return protocol('Unexpected model choice index')
   if (!isRecord(choice.delta)) return protocol('Missing model stream delta')
   const delta = choice.delta
-  if (delta.tool_calls != null || delta.function_call != null || delta.audio != null ||
+  if ((!tool&&delta.tool_calls != null) || delta.function_call != null || delta.audio != null ||
       (delta.refusal != null && delta.refusal !== '')) {
     throw new DirectChatError('unsupported-output', 'This text adapter does not handle structured model output')
   }
@@ -136,13 +166,14 @@ function readChunk(data: string, priorFinish?: Finish): { events: DirectChatEven
   const reasoning = delta.reasoning_content ?? delta.reasoning ?? delta.thinking
   if (reasoning != null && typeof reasoning !== 'string') return protocol('Invalid reasoning delta')
   if (delta.content != null && typeof delta.content !== 'string') return protocol('Invalid text delta')
-  if (priorFinish && (reasoning || delta.content || choice.finish_reason != null)) return protocol('Model emitted a choice after finishing')
+  if (priorFinish && (reasoning || delta.content || delta.tool_calls != null || choice.finish_reason != null)) return protocol('Model emitted a choice after finishing')
+  if(delta.tool_calls!=null)tool!.read(delta.tool_calls)
   if (typeof reasoning === 'string' && reasoning.length) events.push({ type: 'reasoning', delta: reasoning })
   if (typeof delta.content === 'string' && delta.content.length) events.push({ type: 'text', delta: delta.content })
   let finish = priorFinish
   if (choice.finish_reason != null) {
     const value = choice.finish_reason
-    if (value !== 'stop' && value !== 'length' && value !== 'content_filter') {
+    if (value !== 'stop' && value !== 'length' && value !== 'content_filter' && !(tool&&value==='tool_calls')) {
       throw new DirectChatError('unsupported-output', 'Unsupported model finish reason')
     }
     finish = value
@@ -268,11 +299,11 @@ class ResponsesTextStream {
  * Explicit finish reason and the protocol-specific terminal event are required.
  * No retry, durable run ownership, tool execution or persistence is implied.
  */
-export async function* streamDirectChat(
-  request: DirectChatRequest,
-  fetcher: typeof fetch = globalThis.fetch
-): AsyncGenerator<DirectChatEvent, void, void> {
-  const {url, headers, body, anthropic,responses} = prepare(request)
+async function* streamModelRound(
+  request: DirectChatRequest,fetcher:typeof fetch,exchanges?:readonly ToolExchange[]
+): AsyncGenerator<DirectToolRoundEvent,void,void>{
+  const {url,headers,body,anthropic,responses}=prepare(request,exchanges)
+  const tool=exchanges?new ToolDeltaAccumulator():undefined
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
   let response: Response | undefined
   try {
@@ -285,7 +316,7 @@ export async function* streamDirectChat(
     reader = response.body.getReader()
     const decoder = new TextDecoder('utf-8', {fatal: true})
     const parser = new SseDataParser()
-    let finish: Finish | undefined
+    let finish: RoundFinish | undefined
     let usage:ModelUsage={}
     const reportedUsage=(data:string):DirectChatEvent|undefined=>{
       const update=usageUpdate(JSON.parse(data),effectiveProtocol(request.protocol))
@@ -313,10 +344,13 @@ export async function* streamDirectChat(
         }
         if (data === '[DONE]') {
           if (!finish) protocol('Model stream ended without a finish reason')
-          yield { type: 'finish', reason: finish }
+          const call=tool?.finish(finish)
+          if(call)yield {type:'tool-call',call}
+          else if(finish!=='tool_calls')yield { type: 'finish', reason: finish }
+          else protocol('Unexpected tool terminal')
           return
         }
-        const result = readChunk(data, finish)
+        const result = readChunk(data, finish,tool)
         finish = result.finish
         const usageEvent=reportedUsage(data)
         if(usageEvent)yield usageEvent
@@ -341,4 +375,15 @@ export async function* streamDirectChat(
       try { await response.body.cancel() } catch { /* original result is authoritative */ }
     }
   }
+}
+
+// The existing text-only API remains closed to tools (including summary calls).
+export async function* streamDirectChat(request:DirectChatRequest,fetcher:typeof fetch=globalThis.fetch):AsyncGenerator<DirectChatEvent,void,void>{
+  for await(const event of streamModelRound(request,fetcher)){
+    if(event.type==='tool-call')return protocol('Unexpected tool call')
+    yield event
+  }
+}
+export function streamDirectToolRound(request:DirectChatRequest,exchanges:readonly ToolExchange[],fetcher:typeof fetch=globalThis.fetch){
+  return streamModelRound(request,fetcher,exchanges)
 }

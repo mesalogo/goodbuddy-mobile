@@ -17,7 +17,7 @@ import { parseCustomizationDraft } from '../model/request-customization'
 import {usageLabel} from '../model/model-usage'
 import {defaultCompressionSettings,compressionSettingsSchema,prepareCompressedHistory,defaultSummaryPrompt,readSummaryProfile,verifySummaryProfile,type SummaryModelSource,type SummaryProfilePreview} from '../model/context-compression'
 import {estimateContextInputTokens} from '../shared/portable/context-window'
-import { protocolLabel, defaultAnthropicMaximumOutputTokens, type SupportedTextProtocol } from '../model/model-protocol'
+import { protocolLabel, effectiveProtocol, defaultAnthropicMaximumOutputTokens, type SupportedTextProtocol } from '../model/model-protocol'
 import { MarkdownAnswer } from './MarkdownAnswer'
 import { openLocalMaterials, type LocalMaterials, type MaterialRow } from './local-materials'
 import { openLocalMatters,MATTER_ENTRY_KINDS,MAX_MATTER_CONTEXT_ENTRIES,type LocalMatters,type LocalMatter,type MatterConversation,type MatterEntry,type MatterEntryKind } from './local-matters'
@@ -182,6 +182,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [materials,setMaterials]=useState<MaterialRow[]>([])
   const [selectedMaterialIds,setSelectedMaterialIds]=useState<string[]>([])
   const [includeHistory,setIncludeHistory]=useState(true)
+  const [readOnlyTools,setReadOnlyTools]=useState(false)
   const [compressionRevision,setCompressionRevision]=useState(0)
   const [compressionRead,setCompressionRead]=useState<{conversationId:string;value:Awaited<ReturnType<ChatStore['compressionState']>>}|null>(null)
   const compressionState=compressionRead?.conversationId===conversationId?compressionRead.value:null
@@ -411,7 +412,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       if(!isAlive()){await db.closeAsync();return}
       database.current=db
       setMatterStore(localMatters);setMatters(matterRows);setMatterId(null);setMatterChats([]);setMatterEntries([]);setMatterCheck(null);setMatterStatus('')
-      setProfileStore(models);setMaterialStore(localFiles);setMaterials(files);setSelectedMaterialIds([]);setIncludeHistory(true);setPreview(null);setMaterialText('');setMaterialStatus('')
+      setProfileStore(models);setMaterialStore(localFiles);setMaterials(files);setSelectedMaterialIds([]);setIncludeHistory(true);setReadOnlyTools(false);setPreview(null);setMaterialText('');setMaterialStatus('')
       setProjects(projectRows);setConversations(list);setConversationId(selected)
       setTitle(list.find(c=>c.id===selected)!.title)
       setPrompt(drafts.current.get(selected) ?? '')
@@ -482,7 +483,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       if(mounted.current){
         setProjects(projectRows);setConversations(list);setConversationId(selected)
         setTitle(list.find(c=>c.id===selected)!.title)
-        setTurns(rows);setMaterials(files);setSelectedMaterialIds([]);setIncludeHistory(true);setPreview(null);setMaterialText('');setMaterialStatus('');setPrompt(drafts.current.get(selected) ?? '')
+        setTurns(rows);setMaterials(files);setSelectedMaterialIds([]);setIncludeHistory(true);setReadOnlyTools(false);setPreview(null);setMaterialText('');setMaterialStatus('');setPrompt(drafts.current.get(selected) ?? '')
         if(action!=='rename'){followLatest.current=true;setPage('chat')}
       }
     })().catch(()=>{if(mounted.current)setError('Unable to change conversation; reopen storage to read the saved state')})
@@ -500,7 +501,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       const files=await materialStore.list(conversationId)
       if(mounted.current){
         setMaterials(files);setPreview({id:row.id,text:new TextDecoder('utf-8',{fatal:true}).decode(verified.bytes)})
-        setSelectedMaterialIds([]);setIncludeHistory(false);setMatterContextIds([]);setMatterContextSources([])
+        setSelectedMaterialIds([]);setIncludeHistory(false);setReadOnlyTools(false);setMatterContextIds([]);setMatterContextSources([])
         setMaterialStatus('Matter context saved locally. Review it, then explicitly select it for a request. No audio, images or other chat history copied. Nothing sent.')
         setPage('materials')
         scroll.current?.scrollTo({y:0,animated:false})
@@ -852,11 +853,12 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     pending.current=run
   }
   const send=()=>{
-    if(!store||!profileStore||!materialStore||!conversationId||active.current||reopening.current||customizingProfile||!prompt.trim()||!connectionReady||!selection||(includeHistory&&!compressionState))return
+    if(!store||!profileStore||!materialStore||!conversationId||active.current||reopening.current||customizingProfile||!prompt.trim()||!connectionReady||!selection||(includeHistory&&!compressionState)||(readOnlyTools&&!toolModeAvailable))return
     const controller=new AbortController()
     active.current=controller
     setBusy(true);setError('')
     const text=prompt
+    const toolMode=readOnlyTools
     followLatest.current=true;Keyboard.dismiss();setScopeExpanded(false)
     const run=(async()=>{
       // Fresh SQLite membership, global choice and secure envelope must match the displayed selection.
@@ -867,18 +869,18 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       }
       const connection=fresh.connection??unsavedConnection()
       if(controller.signal.aborted)return
-      if(mounted.current){setPrompt('');setSelectedMaterialIds([])}
+      if(mounted.current){setPrompt('');setSelectedMaterialIds([]);setReadOnlyTools(false)}
       drafts.current.delete(conversationId)
       await runStoredChat({
         store,conversationId,id:Crypto.randomUUID(),prompt:text,
         connection:{...connection,signal:controller.signal},
-        materials:{store:materialStore,ids:selectedMaterialIds},includeHistory,modelSelection:{source:fresh.choice.source,profileId:fresh.choice.profileId},
+        materials:{store:materialStore,ids:selectedMaterialIds},includeHistory,readOnlyTools:toolMode,modelSelection:{source:fresh.choice.source,profileId:fresh.choice.profileId},
         compression:{digest:digestHistory,id:Crypto.randomUUID(),postId:Crypto.randomUUID(),onPostIssue:()=>{if(mounted.current)setError('Answer saved. Post-answer compression receipt not confirmed; reopen storage before retrying compression.')},expectedSettings:compressionState?.settings,resolveSummaryProfile,onChanged:()=>{if(mounted.current)setCompressionRevision(v=>v+1)}},
         fetcher,onCommitted:rows=>{if(mounted.current)setTurns(rows)}
       })
       const list=await store.conversations()
       if(mounted.current)setConversations(list)
-    })().catch(error=>{if(mounted.current){setError(error instanceof Error&&['Model destination changed','Model selection requires repair'].includes(error.message)?'Model destination changed or is unavailable. Review the active connection and send again.':error instanceof Error&&/^(Context compression|Saved context summary|Context summary adoption)/u.test(error.message)?error.message:'Chat preparation failed. Check model configuration, selected file format, size and integrity; reopen storage if needed.');setPrompt(text);setSelectedMaterialIds(selectedMaterialIds)}})
+    })().catch(error=>{if(mounted.current){setError(error instanceof Error&&['Model destination changed','Model selection requires repair'].includes(error.message)?'Model destination changed or is unavailable. Review the active connection and send again.':error instanceof Error&&/^(Context compression|Saved context summary|Context summary adoption)/u.test(error.message)?error.message:'Chat preparation failed. Check model configuration, selected file format, size and integrity; reopen storage if needed.');setPrompt(text);setSelectedMaterialIds(selectedMaterialIds);setReadOnlyTools(toolMode)}})
       .finally(()=>{active.current=null;pending.current=null;if(mounted.current)setBusy(false)})
     pending.current=run
   }
@@ -893,6 +895,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     destination='Choose a model connection'
     if(connectionReady)try{destination='global · '+new URL(baseUrl).origin+' · '+model.trim()+' · '+protocolLabel(modelProtocol)}catch{destination='Invalid model URL'}
   }
+  const toolModeAvailable=!!selectedMaterialIds.length&&selectedMaterials.length===selectedMaterialIds.length&&selectedMaterials.every(m=>m.mimeType.startsWith('text/'))&&effectiveProtocol(selection?.connection?selection.connection.protocol:modelProtocol)==='openai-chat-completions'
   const configuredWindow=selection?.connection?.contextWindowTokens??(selection?.status==='unsaved'&&contextWindowDraft.trim()?Number(contextWindowDraft):undefined)
   const roughInput=!busy&&prompt.trim()&&selectedMaterialIds.length===0?estimateContextInputTokens({history:includeHistory?turnHistory(turns):[],prompt:prompt.trim()}):undefined
   const previewUrl=preview&&'text' in preview?readablePageUrl(preview.text,__DEV__):null
@@ -1046,6 +1049,8 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       </>:<Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={startVoice}><Text>Record voice note</Text></Pressable>}
       {!recording&&<Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>{void voicePort.stopPlayback().then(()=>setMaterialStatus('Local playback stopped.')).catch(()=>setMaterialStatus('Unable to stop playback.'))}}><Text>Stop playback</Text></Pressable>}
     </View>}
+    <Pressable accessibilityRole="checkbox" accessibilityLabel="Read selected text with tools" accessibilityState={{checked:readOnlyTools}} disabled={busy||(!toolModeAvailable&&!readOnlyTools)} style={[styles.secondary,readOnlyTools&&styles.selected]} onPress={()=>setReadOnlyTools(v=>!v)}><Text>{readOnlyTools?'Read-only workspace tools enabled for next request':'Use read-only workspace tools (selected text, Chat Completions)'}</Text></Pressable>
+    {readOnlyTools&&<Text style={styles.note}>Only the selected text files are available. File names, hashes and model-requested pages go to the current model. Up to four reads, no shell or writes.</Text>}
     <TextInput accessibilityLabel="Material text or link" value={materialText} onChangeText={setMaterialText} style={[styles.input,{minHeight:60}]} multiline maxLength={64000} placeholder="Save text or link without fetching" editable={!busy}/>
     <Pressable accessibilityRole="button" disabled={busy||!materialStore||!materialText.trim()} style={styles.secondary} onPress={()=>materialAction('note')}><Text>Save text or link</Text></Pressable>
     {materials.map(row=><View key={row.id} style={styles.turn}>
@@ -1231,6 +1236,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       {t.requestContext&&<View style={{gap:3}}>
         <Text selectable style={styles.note}>Prepared request: {t.requestContext.origin} · {t.requestContext.model}{t.requestContext.protocol?' · '+t.requestContext.protocol:''}{t.requestContext.modelSelection?' · '+t.requestContext.modelSelection.source:''} · {t.requestContext.includeHistory?'with history':'current message only'}</Text>
         {t.requestContext.compression&&<Text style={styles.note}>Context summary used: {t.requestContext.compression.coveredMessageCount} covered messages</Text>}
+        {t.requestContext.toolScope&&<Text style={styles.note}>Read-only workspace scope: {t.requestContext.toolScope.paths.length} selected text file(s)</Text>}
         <Text style={styles.note}>Prepared materials: {t.requestContext.materials.length} (not delivery proof)</Text>
         {t.requestContext.materials.map(ref=><Text key={ref.id} selectable style={styles.note}>{ref.name} · {ref.mimeType} · {ref.size} bytes · SHA-256 {ref.sha256}</Text>)}
       </View>}
@@ -1239,7 +1245,17 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       {!!t.reasoning&&<Text selectable style={styles.note}>Reasoning: {t.reasoning}</Text>}
       {t.requestContext?.estimatedInputTokens!==undefined&&<Text style={styles.note}>Estimated text input: {t.requestContext.estimatedInputTokens} tokens (Desktop heuristic incl. request overhead; not provider usage)</Text>}
       {t.requestContext?.configuredContextWindowTokens!==undefined&&<Text style={styles.note}>Configured context window: {t.requestContext.configuredContextWindowTokens} tokens (not verified capacity)</Text>}
-      {t.usage?<Text selectable style={styles.note}>Provider usage{t.status==='streaming'||t.status==='cancelled'||t.status==='interrupted'||t.status==='failed'?' (partial / final not confirmed)':''}: {usageLabel(t.usage)}</Text>:t.status!=='streaming'&&<Text style={styles.note}>Provider usage not reported</Text>}
+      {t.toolTrace&&<View style={{gap:3}}>
+        <Text style={styles.heading}>Tool activity</Text>
+        {t.toolTrace.activities.map(a=><View key={a.callId} style={{gap:2}}>
+          <Text selectable style={styles.note}>{a.name} · {a.state}</Text>
+          {a.input&&<Text selectable style={styles.note}>{a.input}</Text>}
+          {a.output&&<Text selectable style={styles.note}>{a.output}</Text>}
+          {a.error&&<Text style={styles.note}>{a.error}</Text>}
+        </View>)}
+        {t.toolTrace.modelCalls.map(c=><Text key={c.round} style={styles.note}>Model call {c.round}: {c.terminal??'running'} · {c.usage?usageLabel(c.usage):'usage not reported'}</Text>)}
+      </View>}
+      {t.usage?<Text selectable style={styles.note}>{t.toolTrace?'Final model call usage':'Provider usage'}{t.status==='streaming'||t.status==='cancelled'||t.status==='interrupted'||t.status==='failed'?' (partial / final not confirmed)':''}: {usageLabel(t.usage)}</Text>:t.status!=='streaming'&&<Text style={styles.note}>Provider usage not reported</Text>}
       {t.postCompression&&<Text style={styles.note}>Post-answer compression: {t.postCompression.state} · {t.postCompression.metric.tokens} tokens ({t.postCompression.metric.source}) · threshold {t.postCompression.effectiveTriggerTokens}{t.postCompression.state==='failed'||t.postCompression.state==='cancelled'||t.postCompression.state==='interrupted'?' · Answer retained. Review Context before retrying.':''}</Text>}
       <Text style={styles.note}>Saved state: {t.status}{t.error?' · '+t.error:''}</Text>
       {t.diagnostic&&<Text style={styles.note}>Failure code: {t.diagnostic.code}{t.diagnostic.httpStatus?' · HTTP '+t.diagnostic.httpStatus:''}</Text>}
@@ -1260,13 +1276,16 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           </View>
           {scopeExpanded&&<ScrollView style={{maxHeight:180}} nestedScrollEnabled keyboardShouldPersistTaps="handled" contentContainerStyle={{gap:6}}>
 
-    <Text style={styles.note}>Selected materials: {selectedMaterialIds.length} · {selectedBytes} bytes. Selected text and original image bytes are included once; they are not automatically attached to later turns. Images require a vision-capable model and may contain location or other metadata.</Text>
+    <Text style={styles.note}>Selected materials: {selectedMaterialIds.length} · {selectedBytes} bytes. {readOnlyTools?'Only the selected file manifest and requested pages are sent.':'Selected text and original image bytes are included once; they are not automatically attached to later turns. Images require a vision-capable model and may contain location or other metadata.'}</Text>
     {selectedMaterials.map(row=><Text key={row.id} style={styles.note}>{row.name} · {row.size} bytes</Text>)}
+    <Pressable accessibilityRole="checkbox" accessibilityLabel="Read selected text with tools" accessibilityState={{checked:readOnlyTools}} disabled={busy||(!toolModeAvailable&&!readOnlyTools)} style={[styles.secondary,readOnlyTools&&styles.selected]} onPress={()=>setReadOnlyTools(v=>!v)}><Text>{readOnlyTools?'Read-only workspace tools enabled for next request':'Use read-only workspace tools (selected text, Chat Completions)'}</Text></Pressable>
+    {readOnlyTools&&<Text style={styles.note}>Only the selected text files are available by relative path. File names, hashes and model-requested pages go to the current model; each read and subsequent model call is recorded. Up to four reads, no shell or writes.</Text>}
     {!!selectedMaterialIds.length&&<Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>setSelectedMaterialIds([])}><Text>Clear selected materials</Text></Pressable>}
     <Pressable accessibilityRole="checkbox" accessibilityLabel="Include conversation history" accessibilityState={{checked:includeHistory}} disabled={busy} style={[styles.secondary,includeHistory&&styles.selected]} onPress={()=>setIncludeHistory(value=>!value)}><Text>{includeHistory?'Include conversation history':'Current message only (no history)'}</Text></Pressable>
 
     <Text style={styles.note}>Earlier messages and answers may quote material content. Turn off history to omit those messages. Sending gives the chosen model service the selected data; its retention policy applies.</Text>
           </ScrollView>}
+          {readOnlyTools&&<Text style={styles.note}>Read-only tools on · {toolModeAvailable?'selected text files only':'choose text files and Chat Completions'}</Text>}
           {!scopeExpanded&&<Text style={styles.note}>{selectedMaterialIds.length} selected file(s) · {selectedBytes} bytes. {includeHistory?'Prior messages may contain material excerpts.':'No prior messages sent.'}</Text>}
           {!scopeExpanded&&selectedImageCount>0&&<Text style={styles.note}>{selectedImageCount} image(s): original bytes and metadata sent to the chosen model. Vision support required.</Text>}
           {includeHistory&&compressionState?.settings.enabled&&<Text style={styles.note}>{summaryDestination} · automatic compression may send earlier history and incur usage.</Text>}
@@ -1274,7 +1293,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           {roughInput!==undefined&&<Text style={styles.note}>{includeHistory&&compressionState?.active?'Uncompressed estimate:':'Estimated text input:'} {roughInput} tokens{configuredWindow!==undefined?' / configured '+configuredWindow:''}{configuredWindow!==undefined&&roughInput>=configuredWindow?' · may exceed configured window; turn off history or shorten the request.':''}</Text>}
           <View style={styles.composeRow}>
     <TextInput accessibilityLabel="Direct chat prompt" onFocus={()=>setScopeExpanded(false)} style={[styles.input,styles.composeInput]} multiline value={prompt} onChangeText={setPrompt} placeholder="Write a message" editable={!busy}/>
-    <Pressable accessibilityRole="button" disabled={busy||!!customizingProfile||!store||!profileStore||!materialStore||!prompt.trim()||!connectionReady||(includeHistory&&!compressionState)} style={styles.button} onPress={send}><Text style={styles.buttonText}>Send to model</Text></Pressable>
+    <Pressable accessibilityRole="button" disabled={busy||!!customizingProfile||!store||!profileStore||!materialStore||!prompt.trim()||!connectionReady||(includeHistory&&!compressionState)||(readOnlyTools&&!toolModeAvailable)} style={styles.button} onPress={send}><Text style={styles.buttonText}>Send to model</Text></Pressable>
 
           </View>
         </View>}
