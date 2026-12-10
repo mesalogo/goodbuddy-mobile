@@ -87,6 +87,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [matters,setMatters]=useState<LocalMatter[]>([])
   const [matterId,setMatterId]=useState<string|null>(null)
   const [matterChats,setMatterChats]=useState<MatterConversation[]>([])
+  const [linkedMatters,setLinkedMatters]=useState<LocalMatter[]>([])
   const [matterEntries,setMatterEntries]=useState<MatterEntry[]>([])
   const [matterTitle,setMatterTitle]=useState('')
   const [matterIntent,setMatterIntent]=useState('')
@@ -320,10 +321,11 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       const rows=await next.list(selected)
       const files=await localFiles.list(selected)
       const projectRows=await next.projects()
+      const linked=await localMatters.forConversation(selected)
       await refreshProfiles(models,isAlive)
       if(!isAlive()){await db.closeAsync();return}
       database.current=db
-      setMatterStore(localMatters);setMatters(matterRows);setMatterId(null);setMatterChats([]);setMatterEntries([]);setMatterCheck(null);setMatterStatus('')
+      setMatterStore(localMatters);setMatters(matterRows);setLinkedMatters(linked);setMatterId(null);setMatterChats([]);setMatterEntries([]);setMatterCheck(null);setMatterStatus('')
       setProfileStore(models);setMaterialStore(localFiles);setMaterials(files);setSelectedMaterialIds([]);setIncludeHistory(true);setPreview(null);setMaterialText('');setMaterialStatus('')
       setProjects(projectRows);setConversations(list);setConversationId(selected)
       setTitle(list.find(c=>c.id===selected)!.title)
@@ -371,8 +373,9 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     pending.current=run
   }
 
-  const changeConversation=(action:'new'|'select'|'rename',id?:string)=>{
+  const changeConversation=(action:'new'|'select'|'rename'|'new-in-matter',id?:string)=>{
     if(!store||!materialStore||busy||active.current||reopening.current)return
+    if(action==='new-in-matter'&&(!matterStore||!id))return
     if(action==='select'&&id===conversationId){navigate('chat');return}
     reopening.current=true
     setBusy(true);setError('')
@@ -382,20 +385,27 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       if(action==='new'){
         selected=Crypto.randomUUID()
         await store.createConversation(selected,'New conversation',projectFilter.kind==='project'?projectFilter.id:null)
+      } else if(action==='new-in-matter'){
+        selected=Crypto.randomUUID()
+        await matterStore!.createLinkedConversation(id!,selected,'New conversation')
       } else if(action==='select'){
         selected=id!
       } else {
         await store.renameConversation(selected,title)
       }
-      await store.selectConversation(selected)
+      if(action!=='new-in-matter')await store.selectConversation(selected)
       const list=await store.conversations()
       const rows=await store.list(selected)
       const files=await materialStore.list(selected)
       const projectRows=await store.projects()
+      const linked=await matterStore?.forConversation(selected)??[]
+      const refreshedMatterChats=matterId&&matterStore?await matterStore.conversations(matterId):null
       if(mounted.current){
+        setLinkedMatters(linked);if(refreshedMatterChats)setMatterChats(refreshedMatterChats)
+        if(action==='new-in-matter')setProjectFilter({kind:'all'})
         setProjects(projectRows);setConversations(list);setConversationId(selected)
         setTitle(list.find(c=>c.id===selected)!.title)
-        setTurns(rows);setMaterials(files);setSelectedMaterialIds([]);setIncludeHistory(true);setPreview(null);setMaterialText('');setMaterialStatus('');setPrompt(drafts.current.get(selected) ?? '')
+        setTurns(rows);setMaterials(files);setSelectedMaterialIds([]);setIncludeHistory(action!=='new-in-matter');setPreview(null);setMaterialText('');setMaterialStatus('');setPrompt(drafts.current.get(selected) ?? '')
         if(action!=='rename'){followLatest.current=true;setPage('chat')}
       }
     })().catch(()=>{if(mounted.current)setError('Unable to change conversation; reopen storage to read the saved state')})
@@ -446,13 +456,15 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       const rows=await local.list()
       if(!selected||!rows.some(m=>m.id===selected))throw new Error('Matter not available')
       const chats=await local.conversations(selected),entries=await local.entries(selected)
+      const linked=await local.forConversation(conversationId)
       if(mounted.current){
-        setMatters(rows);setMatterId(selected);setMatterChats(chats);setMatterEntries(entries)
+        setMatters(rows);setLinkedMatters(linked);setMatterId(selected);setMatterChats(chats);setMatterEntries(entries)
+        if(action==='open')setPage('matters')
         if(action==='create'){setMatterTitle('');setMatterIntent('');setMatterStatus('Matter created. Link a conversation to record progress.')}
         if(action==='link')setMatterStatus('Conversation linked. Its existing data stays in place.')
         if(action==='append'){setMatterText('');setMatterSource(null);setMatterStatus('Entry saved. Recorded claims are not independently verified.')}
       }
-    })().catch(()=>{if(mounted.current)setMatterStatus('Matter operation failed. Check linked conversation, selected source, text limits or saved state.')})
+    })().catch(()=>{if(mounted.current){setMatterStatus('Matter operation failed. Check linked conversation, selected source, text limits or saved state.');if(page!=='matters')setError('Unable to open linked matter; reopen storage to read the saved state.')}})
       .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
     pending.current=run
   }
@@ -837,6 +849,8 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       <Text selectable style={styles.heading}>{currentMatter.title}</Text>
       <Text selectable style={styles.answer}>{currentMatter.intent}</Text>
       <Text style={styles.note}>Linked conversations · {matterChats.length}</Text>
+      <Pressable accessibilityRole="button" disabled={busy||!store||!matterStore} style={styles.secondary} onPress={()=>changeConversation('new-in-matter',currentMatter.id)}><Text>New conversation for this matter</Text></Pressable>
+      <Text style={styles.note}>Starts a separate conversation linked to this matter. No earlier messages or materials are copied or sent.</Text>
       {matterChats.map(c=><Pressable key={c.id} accessibilityRole="button" accessibilityLabel={'Open linked conversation '+c.title} disabled={busy} style={styles.secondary} onPress={()=>{if(c.id===conversationId)navigate('chat');else changeConversation('select',c.id)}}><Text>{c.title}{c.id===conversationId?' · current':''}</Text></Pressable>)}
       {!matterChats.some(c=>c.id===conversationId)?<Pressable accessibilityRole="button" disabled={busy||!conversationId} style={styles.secondary} onPress={()=>matterAction('link')}><Text>Link current conversation</Text></Pressable>:<>
         <Text style={styles.note}>Record a new entry from this conversation. A result is a recorded observation, not an independently verified outcome.</Text>
@@ -963,6 +977,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
             {diagnostics}
           </>}
           {page==='chat'&&<>
+            {linkedMatters.map(m=><Pressable key={m.id} accessibilityRole="button" accessibilityLabel={'Return to matter '+m.title} disabled={busy} style={styles.secondary} onPress={()=>matterAction('open',m.id)}><Text>Matter · {m.title}</Text></Pressable>)}
             {!turns.length&&<View style={styles.empty}>
               <Text style={styles.emptyTitle}>Start a conversation</Text>
               <Text style={styles.note}>Ask a question, bring in materials, and save useful answers as files.</Text>

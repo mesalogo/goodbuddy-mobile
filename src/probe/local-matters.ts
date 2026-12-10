@@ -51,6 +51,27 @@ export async function openLocalMatters(db:ChatSqlite,materials:LocalMaterials){
       one(await db.runAsync(`INSERT INTO local_matter_conversations(matter_id,conversation_id)
         SELECT m.id,c.id FROM local_matters m CROSS JOIN direct_chat_conversations c WHERE m.id=? AND c.id=?`,matterId,conversationId))
     },
+    forConversation:(conversationId:string)=>db.getAllAsync<LocalMatter>(`SELECT m.id,m.title,m.intent,m.created_at AS createdAt FROM local_matter_conversations l
+      JOIN local_matters m ON m.id=l.matter_id WHERE l.conversation_id=? ORDER BY m.created_at DESC,m.rowid DESC`,conversationId),
+    /** One foreground owner: creation, matter membership and current selection commit together. */
+    async createLinkedConversation(matterId:string,conversationId:string,title:string){
+      const name=title.trim()
+      if(!name||name.length>120)throw new Error('Invalid conversation title')
+      id(conversationId)
+      await db.execAsync('SAVEPOINT matter_linked_conversation')
+      try{
+        // Matter membership does not imply project membership or shared context.
+        one(await db.runAsync(`INSERT INTO direct_chat_conversations(id,title,created_at,project_id)
+          SELECT ?,?,?,NULL FROM local_matters WHERE id=?`,conversationId,name,Date.now(),matterId))
+        one(await db.runAsync('INSERT INTO local_matter_conversations(matter_id,conversation_id) VALUES(?,?)',matterId,conversationId))
+        one(await db.runAsync(`INSERT INTO direct_chat_selection(singleton,conversation_id) VALUES(1,?)
+          ON CONFLICT(singleton) DO UPDATE SET conversation_id=excluded.conversation_id`,conversationId))
+        await db.execAsync('RELEASE matter_linked_conversation')
+      }catch(error){
+        await db.execAsync('ROLLBACK TO matter_linked_conversation; RELEASE matter_linked_conversation')
+        throw error
+      }
+    },
     conversations:(matterId:string)=>db.getAllAsync<MatterConversation>(`SELECT c.id,c.title FROM local_matter_conversations l
       JOIN direct_chat_conversations c ON c.id=l.conversation_id WHERE l.matter_id=? ORDER BY c.created_at,c.rowid`,matterId),
     entries:(matterId:string)=>db.getAllAsync<MatterEntry>('SELECT '+entryColumns+' FROM local_matter_entries WHERE matter_id=? ORDER BY sequence',matterId),
