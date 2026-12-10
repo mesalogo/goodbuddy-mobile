@@ -4,6 +4,8 @@ import { streamDirectChat, DirectChatError, type DirectChatRequest, type DirectC
 import { prepareMaterialContext,type RequestContext } from './material-context.ts'
 import type { LocalMaterials } from './local-materials.ts'
 import { createOpenAIChatCompletionsUrl } from '../model/openai-endpoint.ts'
+import { createAnthropicMessagesUrl } from '../model/anthropic-endpoint.ts'
+import { effectiveProtocol } from '../model/model-protocol.ts'
 
 export type TurnStatus = 'streaming' | 'complete' | 'failed' | 'cancelled' | 'interrupted' | 'truncated' | 'filtered'
 export type ChatTurn = { id: string; prompt: string; answer: string; reasoning: string; status: TurnStatus; error: string | null; requestContext: RequestContext | null }
@@ -183,14 +185,15 @@ export async function runStoredChat(input:{
   const selected=input.materials
     ? await prepareMaterialContext({store:input.materials.store,ids:input.materials.ids,conversationId,prompt})
     : {references:[],prompt}
-  const url=createOpenAIChatCompletionsUrl(connection.baseUrl)
+  const protocol=effectiveProtocol(connection.protocol)
+  const url=protocol==='anthropic-messages'?createAnthropicMessagesUrl(connection.baseUrl):createOpenAIChatCompletionsUrl(connection.baseUrl)
   if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw new Error('Invalid model endpoint')
   if(selected.references.length && url.protocol!=='https:' && (url.search || !['127.0.0.1','localhost','[::1]'].includes(url.hostname)))
     throw new Error('Selected materials require HTTPS except loopback development endpoints')
   if(connection.signal?.aborted)throw new Error('Request cancelled before preparation')
   // Atomically persist the intended input manifest with the turn, not the
   // material content itself. This is preparation evidence, not delivery proof.
-  await store.begin(conversationId,id,prompt,{materials:selected.references,origin:url.origin,model:connection.model.trim(),includeHistory})
+  await store.begin(conversationId,id,prompt,{materials:selected.references,origin:url.origin,model:connection.model.trim(),includeHistory,...(connection.protocol===undefined?{}:{protocol})})
   const refresh=async()=>{const rows=await store.list(conversationId);onCommitted?.(rows);return rows}
   let status:Exclude<TurnStatus,'streaming'>='failed'
   let failure:string|null='Model stream ended without terminal evidence'
