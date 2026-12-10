@@ -50,3 +50,17 @@ test('editor accepts pretty-printed maximum body and full header values, while s
   assert.deepEqual(parseCustomizationDraft(JSON.stringify(headers,null,2),JSON.stringify(body,null,2),url),{customHeaders:headers,customBody:body})
   assert.throws(()=>parseCustomizationDraft('{}',JSON.stringify({...body,c:'x'}),url))
 })
+
+test('Desktop gateway text request policy also guards the merged Mobile generation request',async()=>{
+  let calls=0
+  const fetcher=async()=>{calls++;return new Response(finish,{headers:{'content-type':'text/event-stream'}})}
+  for(const customBody of [
+    {store:true},{background:true},{web_search_options:{}},{mcp_servers:[]},
+    {conversation:'fixture'},{previous_response_id:'fixture'},{service_tier:'priority'},
+    {modalities:['text','audio']},{include:['web_search_call.action.sources']},
+    {metadata:{type:'input_image'}}
+  ])await assert.rejects(collect({...req,customBody},fetcher),e=>e.code==='invalid-request')
+  assert.equal(calls,0)
+  const allowed={store:false,background:false,service_tier:'default',modalities:['text'],temperature:0.2}
+  assert.deepEqual(await collect({...req,customBody:allowed},fetcher),[{type:'finish',reason:'stop'}]);assert.equal(calls,1)
+})
