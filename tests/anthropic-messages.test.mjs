@@ -63,3 +63,23 @@ test('real loopback Anthropic HTTP fixture receives correct native protocol shap
   const seen=[];const server=createServer(async(req,res)=>{const buffers=[];for await(const chunk of req)buffers.push(chunk);seen.push({path:req.url,version:req.headers['anthropic-version'],body:Buffer.concat(buffers).toString()});if(req.url==='/v1/models'){res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({data:[{id:'fixture-model'}],has_more:false}));return}res.writeHead(200,{'content-type':'text/event-stream'});res.end(frame([start,block(0,'text','text','fixture reply'),stop(0),finish('end_turn'),end]))});server.listen(0,'127.0.0.1');await once(server,'listening')
   try{const c={protocol:'anthropic-messages',baseUrl:`http://127.0.0.1:${server.address().port}`,model:'fixture-model',authentication:'none',maximumOutputTokens:128};assert.deepEqual(await listModels(c),['fixture-model']);assert.deepEqual(await collect({...c,messages:[{role:'user',content:'synthetic'}]}),[{type:'text',delta:'fixture reply'},{type:'finish',reason:'stop'}]);assert.deepEqual(seen,[{path:'/v1/models',version:'2023-06-01',body:''},{path:'/v1/messages',version:'2023-06-01',body:JSON.stringify({model:'fixture-model',messages:[{role:'user',content:'synthetic'}],stream:true,max_tokens:128})}])}finally{server.closeAllConnections();await new Promise(r=>server.close(r))}
 })
+
+test('Anthropic paginates the actual catalog with last_id, preserving destination, auth and query',async()=>{
+  let calls=0
+  const ids=await listModels(request,async(url,init)=>{
+    const u=new URL(url);assert.equal(u.origin,'https://fixture.invalid');assert.equal(u.pathname,'/proxy/v1/models');assert.equal(u.searchParams.get('route'),'synthetic');assert.equal(init.headers['x-api-key'],'fixture-key-only');assert.equal(init.redirect,'error')
+    if(++calls===1){assert.equal(u.searchParams.get('after_id'),null);return Response.json({data:[{id:'first'},{id:'cursor&/+'}],last_id:'cursor&/+',has_more:true})}
+    assert.equal(u.searchParams.get('after_id'),'cursor&/+');return Response.json({data:[{id:'last'}],last_id:'last',has_more:false})
+  });assert.deepEqual(ids,['first','cursor&/+','last']);assert.equal(calls,2)
+})
+test('Anthropic rejects duplicate, invalid cursor, malformed has_more, page overflow and partial failure',async()=>{
+  for(const pages of [[{data:[{id:'a'}],last_id:'b',has_more:true}],[{data:[{id:'a'}],has_more:'true'}],[{data:[{id:'a'}],last_id:'a',has_more:true},{data:[{id:'b'}]}],[{data:[{id:'a'}],last_id:'a',has_more:true},{data:[{id:'a'}],has_more:false}],[{data:[{id:'a'}],last_id:'a',has_more:true},{data:Array.from({length:2000},(_,i)=>({id:'m'+i})),has_more:false}]]){
+    let i=0;await assert.rejects(listModels(request,async()=>Response.json(pages[i++])),code('protocol'))
+  }
+  let calls=0;await assert.rejects(listModels(request,async()=>{const id='m'+(++calls);return Response.json({data:[{id}],last_id:id,has_more:true})}),code('protocol'));assert.equal(calls,100)
+  calls=0;await assert.rejects(listModels(request,async()=>++calls===1?Response.json({data:[{id:'a'}],last_id:'a',has_more:true}):new Response('',{status:503})),code('http'))
+})
+test('Anthropic aggregate byte budget and cancellation apply across pages',async()=>{
+  let calls=0;await assert.rejects(listModels(request,async()=>{const id='m'+(++calls);return Response.json({data:[{id,description:'x'.repeat(600000)}],last_id:id,has_more:true})}),code('protocol'));assert.equal(calls,2)
+  const c=new AbortController();calls=0;await assert.rejects(listModels({...request,signal:c.signal},async()=>{calls++;c.abort();return Response.json({data:[{id:'a'}],last_id:'a',has_more:true})}),code('cancelled'));assert.equal(calls,1)
+})
