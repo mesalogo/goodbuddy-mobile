@@ -41,3 +41,15 @@ export function mergeUsage(previous:ModelUsage,update:ModelUsage):ModelUsage{
 export function usageLabel(usage:ModelUsage):string{
   return fields.filter(k=>usage[k]!==undefined).map(k=>({inputTokens:'input',outputTokens:'output',cacheReadTokens:'cache read',cacheWriteTokens:'cache write',reportedTotalTokens:'reported total'}[k])+': '+usage[k]).join(' · ')
 }
+
+// Desktop getReportedContextTokens: Anthropic cache counts are additional
+// input, OpenAI cached input is already included. A partial snapshot without
+// a total is insufficient for a completed-context metric on Mobile.
+export function reportedContextTokens(protocol:SupportedTextProtocol,usage:ModelUsage|undefined):number|undefined{
+  if(!usage)return undefined
+  if(usage.inputTokens!==undefined&&usage.outputTokens!==undefined){
+    const total=usage.inputTokens+usage.outputTokens+(protocol==='anthropic-messages'?(usage.cacheReadTokens??0)+(usage.cacheWriteTokens??0):0)
+    if(Number.isSafeInteger(total)&&total>0)return total
+  }
+  return usage.reportedTotalTokens
+}

@@ -25,13 +25,22 @@ export const compressionSettingsSchema=z.object({
 export type CompressionSettings=z.infer<typeof compressionSettingsSchema>
 export const defaultCompressionSettings:CompressionSettings={enabled:false,triggerTokens:200000,recentRawTokens:32000}
 const positive=z.number().int().positive().max(Number.MAX_SAFE_INTEGER)
+const nonnegative=z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)
+export const completedContextMetricSchema=z.object({tokens:nonnegative,source:z.enum(['provider','estimated'])}).strict()
+export type CompletedContextMetric=z.infer<typeof completedContextMetricSchema>
+export const postCompressionSchema=z.object({
+  id:z.string().min(1),metric:completedContextMetricSchema,effectiveTriggerTokens:positive,
+  state:z.enum(['running','complete','not-needed','failed','cancelled','interrupted']),
+}).strict()
+export type PostCompression=z.infer<typeof postCompressionSchema>
+
 const sha=z.string().regex(/^[a-f0-9]{64}$/u)
 export const compressionPlanSchema=z.object({
   coveredMessageCount:positive,coveredFromMessageId:z.string().min(1),coveredThroughMessageId:z.string().min(1),coveredHistoryDigest:sha,
   estimatedBeforeTokens:positive,effectiveTriggerTokens:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),recentRawTokens:positive,forced:z.boolean(),
   origin:z.string().refine(v=>{try{const u=new URL(v);return ['https:','http:'].includes(u.protocol)&&u.origin===v}catch{return false}}),
   model:z.string().trim().min(1).max(256),protocol:supportedTextProtocolSchema,profileId:z.string().max(80).nullable(),
-  previousSummaryId:z.string().nullable(),modelSource:summaryModelSourceSchema.optional(),summaryPromptDigest:sha.optional()
+  previousSummaryId:z.string().nullable(),modelSource:summaryModelSourceSchema.optional(),summaryPromptDigest:sha.optional(),completedContext:completedContextMetricSchema.optional(),completedTurnId:z.string().min(1).optional()
 }).strict()
 export type CompressionPlan=z.infer<typeof compressionPlanSchema>
 export const compressionResultSchema=z.object({summary:z.string().trim().min(1).max(32768).refine(v=>estimateTextTokens(v)<=contextSummaryTokenBudget),
@@ -72,7 +81,7 @@ export type SummaryProfileResolver=(id:string)=>Promise<SummaryProfileConnection
 export async function prepareCompressedHistory(input:{
   store:ChatStore;conversationId:string;history:readonly RuntimeHistoryMessage[];prompt:string;
   connection:Omit<DirectChatRequest,'messages'>;profileId:string|null;digest?:Digest;id?:string;force?:boolean;
-  expectedSettings?:CompressionSettings;resolveSummaryProfile?:SummaryProfileResolver;fetcher?:typeof fetch;onChanged?:()=>Promise<void>|void;readHistory:()=>Promise<RuntimeHistoryMessage[]>
+  completedContext?:{metric:CompletedContextMetric;turnId:string};expectedSettings?:CompressionSettings;resolveSummaryProfile?:SummaryProfileResolver;fetcher?:typeof fetch;onChanged?:()=>Promise<void>|void;readHistory:()=>Promise<RuntimeHistoryMessage[]>
 }):Promise<CompressionHistory>{
   const {store,conversationId,history,connection,digest}=input
   const snapshot=await store.compressionState(conversationId)
@@ -85,7 +94,7 @@ export async function prepareCompressedHistory(input:{
   const plan=planContextCompression({history:rest,prompt:input.prompt,
     summaryTokens:existing?.result?estimateMessagesTokens(buildConversationSummaryHistory(existing.result.summary)):0,
     settings:snapshot.settings,contextWindowTokens:connection.contextWindowTokens,
-    ...(input.force?{effectiveTriggerTokens:0,triggerContextTokens:Number.MAX_SAFE_INTEGER,allowCompressLatestTurn:false}:{})})
+    ...(input.force?{effectiveTriggerTokens:0,triggerContextTokens:Number.MAX_SAFE_INTEGER,allowCompressLatestTurn:false}:input.completedContext?{triggerContextTokens:input.completedContext.metric.tokens,allowCompressLatestTurn:true}:{})})
   if(!plan)return inherited
   if(input.expectedSettings&&JSON.stringify(snapshot.settings)!==JSON.stringify(input.expectedSettings))
     throw new Error('Context compression settings changed. Review before sending.')
@@ -108,7 +117,7 @@ export async function prepareCompressedHistory(input:{
   const meta=compressionPlanSchema.parse({
     coveredMessageCount:prefix.length,coveredFromMessageId:prefix[0]?.id,coveredThroughMessageId:prefix.at(-1)?.id,
     coveredHistoryDigest:await digest(JSON.stringify(prefix)),estimatedBeforeTokens:plan.estimatedInputTokens,effectiveTriggerTokens:plan.effectiveTriggerTokens,
-    recentRawTokens:snapshot.settings.recentRawTokens,forced:input.force===true,origin,model:summaryConnection.model.trim(),protocol:effectiveProtocol(summaryConnection.protocol),profileId:modelSource.kind==='profile'?modelSource.profileId:input.profileId,previousSummaryId:existing?.id??null,modelSource,summaryPromptDigest:await digest(summaryPrompt)
+    recentRawTokens:snapshot.settings.recentRawTokens,forced:input.force===true,origin,model:summaryConnection.model.trim(),protocol:effectiveProtocol(summaryConnection.protocol),profileId:modelSource.kind==='profile'?modelSource.profileId:input.profileId,previousSummaryId:existing?.id??null,modelSource,summaryPromptDigest:await digest(summaryPrompt),...(input.completedContext?{completedContext:input.completedContext.metric,completedTurnId:input.completedContext.turnId}:{})
   })
   await store.beginCompression(conversationId,input.id,meta)
   let usage:ModelUsage|null=null

@@ -7,13 +7,13 @@ import { createOpenAIChatCompletionsUrl,createOpenAIResponsesUrl } from '../mode
 import { createAnthropicMessagesUrl } from '../model/anthropic-endpoint.ts'
 import { effectiveProtocol,contextWindowTokensSchema } from '../model/model-protocol.ts'
 import {profileReferenceSchema,type ModelSource} from '../model/model-selection.ts'
-import {modelUsageSchema,type ModelUsage} from '../model/model-usage.ts'
+import {modelUsageSchema,reportedContextTokens,type ModelUsage} from '../model/model-usage.ts'
 import {modelDiagnostic,modelDiagnosticSchema,type ModelDiagnostic} from '../model/model-diagnostics.ts'
-import {estimateContextInputTokens} from '../shared/portable/context-window.ts'
-import {compressionSettingsSchema,defaultCompressionSettings,compressionPlanSchema,compressionResultSchema,compressionAttemptSchema,prepareCompressedHistory,type CompressionSettings,type CompressionPlan,type CompressionResult,type CompressionAttempt,type Digest,type SummaryProfileResolver} from '../model/context-compression.ts'
+import {estimateContextInputTokens,estimateTextTokens,getEffectiveContextTriggerTokens} from '../shared/portable/context-window.ts'
+import {compressionSettingsSchema,defaultCompressionSettings,compressionPlanSchema,compressionResultSchema,compressionAttemptSchema,prepareCompressedHistory,postCompressionSchema,type PostCompression,type CompressionSettings,type CompressionPlan,type CompressionResult,type CompressionAttempt,type Digest,type SummaryProfileResolver} from '../model/context-compression.ts'
 
 export type TurnStatus = 'streaming' | 'complete' | 'failed' | 'cancelled' | 'interrupted' | 'truncated' | 'filtered'
-export type ChatTurn = { id: string; prompt: string; answer: string; reasoning: string; status: TurnStatus; error: string | null; requestContext: RequestContext | null; usage?:ModelUsage; diagnostic?:ModelDiagnostic }
+export type ChatTurn = { id: string; prompt: string; answer: string; reasoning: string; status: TurnStatus; error: string | null; requestContext: RequestContext | null; usage?:ModelUsage; diagnostic?:ModelDiagnostic; postCompression?:PostCompression }
 export type Conversation = { id: string; title: string; createdAt: number; turnCount: number; projectId: string | null }
 export type LocalProject = { id:string; name:string; description:string; status:'active'|'archived'; createdAt:number; updatedAt:number; conversationCount:number }
 type SqlValue = string | number | null
@@ -87,6 +87,8 @@ export async function openChatStore(db: ChatSqlite) {
     await db.execAsync('ALTER TABLE direct_chat_turns ADD COLUMN model_usage TEXT')
   if(!columns.some(column=>column.name==='model_diagnostic'))
     await db.execAsync('ALTER TABLE direct_chat_turns ADD COLUMN model_diagnostic TEXT')
+  if(!columns.some(column=>column.name==='post_compression'))
+    await db.execAsync('ALTER TABLE direct_chat_turns ADD COLUMN post_compression TEXT')
   const conversationColumns=await db.getAllAsync<{name:string}>('PRAGMA table_info(direct_chat_conversations)')
   if(!conversationColumns.some(column=>column.name==='project_id'))
     await db.execAsync('ALTER TABLE direct_chat_conversations ADD COLUMN project_id TEXT REFERENCES local_projects(id) ON DELETE RESTRICT')
@@ -123,8 +125,25 @@ export async function openChatStore(db: ChatSqlite) {
     const receipts=(await db.getAllAsync<Row>('SELECT '+fields+' FROM conversation_compressions WHERE conversation_id=? ORDER BY sequence DESC LIMIT 20',conversationId)).map(r=>decode(r)!)
     return {settings:settings?compressionSettingsSchema.parse(JSON.parse(settings.settings)):{...defaultCompressionSettings},latest,active,receipts}
   }
+  const recoverPostCompression=async(conversationId?:string)=>{
+    const rows=await db.getAllAsync<{id:string;conversationId:string;post:string}>(`SELECT id,conversation_id AS conversationId,post_compression AS post FROM direct_chat_turns WHERE post_compression IS NOT NULL${conversationId===undefined?'':' AND conversation_id=?'}`,...(conversationId===undefined?[]:[conversationId]))
+    for(const row of rows){
+      const post=postCompressionSchema.parse(JSON.parse(row.post))
+      if(post.state!=='running')continue
+      const receipt=(await db.getAllAsync<{state:string}>('SELECT state FROM conversation_compressions WHERE id=? AND conversation_id=?',post.id,row.conversationId))[0]
+      const state=receipt?.state==='complete'?'complete':receipt?.state==='failed'?'failed':receipt?.state==='cancelled'?'cancelled':'interrupted'
+      requireChange(await db.runAsync('UPDATE direct_chat_turns SET post_compression=? WHERE id=? AND conversation_id=? AND post_compression=?',JSON.stringify({...post,state}),row.id,row.conversationId,row.post))
+    }
+  }
   return {
     compressionState,
+    async beginPostCompression(conversationId:string,id:string,post:PostCompression){
+      if(post.state!=='running')throw new Error('Invalid post compression start')
+      requireChange(await db.runAsync("UPDATE direct_chat_turns SET post_compression=? WHERE conversation_id=? AND id=? AND status='complete' AND post_compression IS NULL",JSON.stringify(postCompressionSchema.parse(post)),conversationId,id))
+    },
+    async finishPostCompression(conversationId:string,id:string,post:PostCompression,state:Exclude<PostCompression['state'],'running'>){
+      requireChange(await db.runAsync("UPDATE direct_chat_turns SET post_compression=? WHERE conversation_id=? AND id=? AND status='complete' AND post_compression=?",JSON.stringify(postCompressionSchema.parse({...post,state})),conversationId,id,JSON.stringify(postCompressionSchema.parse(post))))
+    },
     async setCompressionSettings(conversationId:string,settings:CompressionSettings){
       requireChange(await db.runAsync(`INSERT INTO conversation_compression_settings(conversation_id,settings)
         SELECT id,? FROM direct_chat_conversations WHERE id=? AND NOT EXISTS(SELECT 1 FROM conversation_compressions WHERE conversation_id=? AND state='streaming')
@@ -202,16 +221,18 @@ export async function openChatStore(db: ChatSqlite) {
     },
     async recoverAll() {
       await db.runAsync("UPDATE conversation_compressions SET state='interrupted',diagnostic=? WHERE state='streaming'",JSON.stringify(modelDiagnostic('interrupted')))
+      await recoverPostCompression()
       // The foreground owner calls this once during initialization/reopen.
       await db.runAsync("UPDATE direct_chat_turns SET status = 'interrupted', error = 'Foreground session ended before completion', model_diagnostic = ? WHERE status = 'streaming'",JSON.stringify(modelDiagnostic('interrupted')))
     },
     async list(conversationId:string):Promise<ChatTurn[]>{
-      const rows=await db.getAllAsync<Omit<ChatTurn,'requestContext'|'usage'|'diagnostic'>&{requestContext:string|null;modelUsage:string|null;modelDiagnostic:string|null}>(
-        'SELECT id,prompt,answer,reasoning,status,error,request_context AS requestContext,model_usage AS modelUsage,model_diagnostic AS modelDiagnostic FROM direct_chat_turns WHERE conversation_id = ? ORDER BY sequence',conversationId)
-      return rows.map(({modelUsage,modelDiagnostic,...row})=>({...row,requestContext:row.requestContext===null?null:JSON.parse(row.requestContext) as RequestContext,...(modelUsage===null?{}:{usage:modelUsageSchema.parse(JSON.parse(modelUsage))}),...(modelDiagnostic===null?{}:{diagnostic:modelDiagnosticSchema.parse(JSON.parse(modelDiagnostic))})}))
+      const rows=await db.getAllAsync<Omit<ChatTurn,'requestContext'|'usage'|'diagnostic'|'postCompression'>&{requestContext:string|null;modelUsage:string|null;modelDiagnostic:string|null;postCompression:string|null}>(
+        'SELECT id,prompt,answer,reasoning,status,error,request_context AS requestContext,model_usage AS modelUsage,model_diagnostic AS modelDiagnostic,post_compression AS postCompression FROM direct_chat_turns WHERE conversation_id = ? ORDER BY sequence',conversationId)
+      return rows.map(({modelUsage,modelDiagnostic,postCompression,...row})=>({...row,requestContext:row.requestContext===null?null:JSON.parse(row.requestContext) as RequestContext,...(modelUsage===null?{}:{usage:modelUsageSchema.parse(JSON.parse(modelUsage))}),...(modelDiagnostic===null?{}:{diagnostic:modelDiagnosticSchema.parse(JSON.parse(modelDiagnostic))}),...(postCompression===null?{}:{postCompression:postCompressionSchema.parse(JSON.parse(postCompression))})}))
     },
     async recover(conversationId:string) {
       await db.runAsync("UPDATE conversation_compressions SET state='interrupted',diagnostic=? WHERE conversation_id=? AND state='streaming'",JSON.stringify(modelDiagnostic('interrupted')),conversationId)
+      await recoverPostCompression(conversationId)
       // Only the owning foreground session calls this on startup, not during a run.
       await db.runAsync("UPDATE direct_chat_turns SET status = 'interrupted', error = 'Foreground session ended before completion', model_diagnostic = ? WHERE conversation_id = ? AND status = 'streaming'",JSON.stringify(modelDiagnostic('interrupted')),conversationId)
     },
@@ -252,7 +273,7 @@ export async function runStoredChat(input:{
   materials?: {store:LocalMaterials;ids:readonly string[]}; includeHistory?:boolean;
   onCommitted?: (turns:ChatTurn[])=>void
   modelSelection?:{source:ModelSource;profileId:string|null}
-  compression?:{digest:Digest;id:string;expectedSettings?:CompressionSettings;resolveSummaryProfile?:SummaryProfileResolver;onChanged?:()=>Promise<void>|void}
+  compression?:{digest:Digest;id:string;postId?:string;onPostIssue?:()=>void;expectedSettings?:CompressionSettings;resolveSummaryProfile?:SummaryProfileResolver;onChanged?:()=>Promise<void>|void}
 }):Promise<ChatTurn[]> {
   const {store,conversationId,id,connection,fetcher,onCommitted}=input
   const prompt=input.prompt.trim()
@@ -304,5 +325,37 @@ export async function runStoredChat(input:{
     diagnostic=error instanceof DirectChatError?modelDiagnostic(error.code,error.httpStatus):modelDiagnostic('local-execution')
   }
   await store.finish(conversationId,id,status,failure,diagnostic)
-  return refresh()
+  const completed=await refresh()
+  const options=input.compression
+  const turn=completed.find(t=>t.id===id)
+  // Answer is already durable. Post-completion maintenance cannot change its
+  // terminal or cause the caller to restore/resend a committed prompt.
+  if(status!=='complete'||!turn?.answer.trim()||!includeHistory||!options?.postId||!options.expectedSettings?.enabled||connection.signal?.aborted)return completed
+  const reported=reportedContextTokens(protocol,turn.usage)
+  const estimate=estimatedInputTokens===undefined?undefined:estimatedInputTokens+estimateTextTokens(turn.answer)
+  const metric=reported!==undefined?{tokens:reported,source:'provider' as const}:estimate!==undefined?{tokens:estimate,source:'estimated' as const}:undefined
+  if(!metric)return completed
+  const threshold=getEffectiveContextTriggerTokens({triggerTokens:options.expectedSettings.triggerTokens,contextWindowTokens:connection.contextWindowTokens})
+  if(metric.tokens<threshold)return completed
+  const post:PostCompression={id:options.postId,metric,effectiveTriggerTokens:threshold,state:'running'}
+  let rows=completed
+  try{
+    await store.beginPostCompression(conversationId,id,post)
+    rows=await refresh()
+    let terminal:Exclude<PostCompression['state'],'running'>
+    try{
+      const readHistory=async()=>turnHistory(await store.list(conversationId))
+      const result=await prepareCompressedHistory({store,conversationId,history:await readHistory(),prompt:'',connection,profileId:input.modelSelection?.profileId??null,digest:options.digest,id:post.id,completedContext:{metric,turnId:id},expectedSettings:options.expectedSettings,resolveSummaryProfile:options.resolveSummaryProfile,fetcher,readHistory,onChanged:options.onChanged})
+      terminal=result.summaryId===post.id?'complete':'not-needed'
+    }catch{
+      terminal=connection.signal?.aborted?'cancelled':'failed'
+    }
+    await store.finishPostCompression(conversationId,id,post,terminal)
+    rows=await refresh()
+  }catch{
+    // An ambiguous local write is not safe to retry. Reopen reconciles the
+    // linked receipt, and the completed answer remains visible.
+    try{options.onPostIssue?.()}catch{/* presentation cannot change answer */}
+  }
+  return rows
 }
