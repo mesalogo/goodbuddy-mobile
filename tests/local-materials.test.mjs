@@ -11,7 +11,7 @@ import { openChatStore, runStoredChat } from '../src/probe/direct-chat-store.ts'
 import { openLocalMaterials, MAX_LOCAL_FILE_BYTES, safeFileName } from '../src/probe/local-materials.ts'
 import { captureCameraMaterial } from '../src/probe/camera-material.ts'
 import { saveVoiceTranscription } from '../src/probe/voice-transcription.ts'
-import { openLocalMatters,reviewMatterContext } from '../src/probe/local-matters.ts'
+import { openLocalMatters,reviewMatterContext,parseMatterContextDocument } from '../src/probe/local-matters.ts'
 
 async function fixture(fn){
   const dir=mkdtempSync(join(tmpdir(),'gb-materials-'))
@@ -87,6 +87,7 @@ test('review exact snapshot before adopting it; reject changed hash and wrong co
   const review=await reviewMatterContext(f.materials,'next',snap.id,snap.sha256)
   assert.equal(review.conversationId,'next');assert.equal(review.materialId,snap.id);assert.equal(review.sha256,snap.sha256)
   assert.equal(JSON.parse(review.text).entries[0].text,'Prior observation')
+  assert.deepEqual(review.document,JSON.parse(review.text))
   await assert.rejects(reviewMatterContext(f.materials,'a',snap.id,snap.sha256))
   await assert.rejects(reviewMatterContext(f.materials,'next',snap.id,'wrong'))
   const prepared=await f.materials.verify('next',snap.id)
@@ -161,12 +162,17 @@ test('selected matter snapshot bridges linked chats with exact authorized text a
   assert.deepEqual(parsed.entries.map(e=>e.id),['first','second'])
   assert.equal(parsed.entries[0].source.content,'Actual readback: USB detected.')
   assert.equal(parsed.entries[0].source.sha256,source.sha256)
+  const review=await reviewMatterContext(f.materials,'b',snapshot.id,snapshot.sha256)
+  assert.deepEqual(review.document,parsed);assert.equal(review.text,content)
+  assert.equal(review.document.entries[1].source,null)
+  for(const bad of [{...parsed,unknown:'unseen'}, {...parsed,entries:[{...parsed.entries[0],kind:'unknown'}]}, {...parsed,entries:[{...parsed.entries[0],source:{...parsed.entries[0].source,inclusion:'reference-only'}}]}, {...parsed,entries:[{...parsed.entries[0],source:{...parsed.entries[0].source,content:undefined}}]}, {...parsed,entries:[parsed.entries[0],parsed.entries[0]]}])assert.throws(()=>parseMatterContextDocument(JSON.stringify(bad)))
   assert.ok(!content.includes('Unselected question'));assert.ok(!content.includes('Not authorized for this snapshot.'))
   assert.equal((await f.materials.list('a')).length,2)
   const referenceOnly=await m.saveContext({...input,id:'reference-only',sourceEntryIds:[]})
   const reference=JSON.parse(new TextDecoder().decode((await f.materials.verify('b',referenceOnly.id)).bytes))
   assert.equal(reference.entries[0].source.inclusion,'reference-only')
   assert.ok(!('content' in reference.entries[0].source))
+  assert.deepEqual((await reviewMatterContext(f.materials,'b',referenceOnly.id,referenceOnly.sha256)).document,reference)
   const requests=[]
   const fetcher=async(_url,init)=>{requests.push(JSON.parse(init.body));return response()}
   await runStoredChat({store:f.chat,conversationId:'b',id:'ordinary',prompt:'Ordinary question',connection,materials:{store:f.materials,ids:[]},includeHistory:false,fetcher})

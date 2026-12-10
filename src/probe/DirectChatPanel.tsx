@@ -13,6 +13,7 @@ import { nativeProfileSecrets } from '../model/native-profile-secrets'
 import { listModels } from '../model/model-catalog'
 import { DirectChatError } from '../model/direct-chat'
 import { MarkdownAnswer } from './MarkdownAnswer'
+import { MatterContextReader } from './MatterContextReader'
 import { openLocalMaterials, type LocalMaterials, type MaterialRow } from './local-materials'
 import { openLocalMatters,MATTER_ENTRY_KINDS,MAX_MATTER_CONTEXT_ENTRIES,type LocalMatters,type LocalMatter,type MatterConversation,type MatterEntry,type MatterEntryKind,reviewMatterContext,type MatterContextReview } from './local-matters'
 import { boundedRead, materialFile, nativeMaterialFiles } from './native-material-files'
@@ -901,11 +902,11 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           {page==='matter-context-review'&&matterReview&&<>
             <Text style={styles.heading}>Review matter context</Text>
             <Text style={styles.note}>For {currentTitle}. This saved snapshot is a historical copy, not live context. Review the selected records and any included source text below. Nothing has been sent.</Text>
-            <Text selectable style={styles.note}>{matterReview.name} · {matterReview.size} bytes · SHA-256 {matterReview.sha256}</Text>
-            <Pressable accessibilityRole="button" disabled={busy} style={styles.button} onPress={adoptMatterContext}><Text style={styles.buttonText}>Use reviewed context in chat</Text></Pressable>
-            <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>navigate('matters')}><Text>Keep locally and return to matter</Text></Pressable>
+            <MatterContextReader key={matterReview.materialId} review={matterReview}/>
             <Text style={styles.note}>Using this context selects only this file and turns conversation history off. You can review or change the request scope in Chat before sending.</Text>
-            <View style={styles.turn}><Text selectable style={styles.answer}>{matterReview.text}</Text></View>
+            <Pressable accessibilityRole="button" disabled={busy} style={styles.button} onPress={adoptMatterContext}><Text style={styles.buttonText}>Use reviewed context in chat</Text></Pressable>
+            <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>navigate('matters')}><Text>Keep locally and choose records again</Text></Pressable>
+            <Text style={styles.note}>The saved snapshot remains in Materials. Choosing again creates a separate snapshot.</Text>
           </>}
           {page==='materials'&&<>
     <Text style={styles.heading}>Local materials and saved answers</Text>

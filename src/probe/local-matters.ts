@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import type { ChatSqlite } from './direct-chat-store.ts'
 import type { LocalMaterials } from './local-materials.ts'
 
@@ -134,13 +135,32 @@ export async function openLocalMatters(db:ChatSqlite,materials:LocalMaterials){
 }
 export type LocalMatters=Awaited<ReturnType<typeof openLocalMatters>>
 
+// Strict parsing prevents an unknown record or source field from being silently hidden
+// by the reading view. The original verified text remains the adopted material.
+const sourceFields={id:z.string().min(1),name:z.string().min(1),sha256:z.string().regex(/^[0-9a-f]{64}$/u)}
+const snapshotSource=z.discriminatedUnion('inclusion',[
+  z.object({...sourceFields,inclusion:z.literal('reference-only')}).strict(),
+  z.object({...sourceFields,inclusion:z.literal('verified-text-at-snapshot'),content:z.string().min(1)}).strict()
+])
+const snapshotDocument=z.object({
+  method:z.literal('selected-matter-context'),matterId:z.string().min(1),title:z.string().min(1),initialIntent:z.string().min(1),
+  capturedAt:z.iso.datetime(),notice:z.string().min(1),
+  entries:z.array(z.object({id:z.string().min(1),conversationId:z.string().min(1),kind:z.enum(MATTER_ENTRY_KINDS),text:z.string().min(1),createdAt:z.number().int().nonnegative().max(8640000000000000),source:snapshotSource.nullable()}).strict()).min(1).max(MAX_MATTER_CONTEXT_ENTRIES)
+}).strict().refine(d=>new Set(d.entries.map(e=>e.id)).size===d.entries.length)
+export type MatterContextDocument=z.infer<typeof snapshotDocument>
+export function parseMatterContextDocument(text:string):MatterContextDocument{
+  let value:unknown
+  try{value=JSON.parse(text)}catch{throw new Error('Invalid matter context')}
+  const parsed=snapshotDocument.safeParse(value)
+  if(!parsed.success)throw new Error('Invalid or unsupported matter context')
+  return parsed.data
+}
 /** A reviewed snapshot is an exact, conversation-scoped material, not a live link. */
-export type MatterContextReview={conversationId:string;materialId:string;sha256:string;name:string;size:number;text:string}
+export type MatterContextReview={conversationId:string;materialId:string;sha256:string;name:string;size:number;text:string;document:MatterContextDocument}
 export async function reviewMatterContext(materials:LocalMaterials,conversationId:string,materialId:string,expectedSha256:string):Promise<MatterContextReview>{
   const {row,bytes}=await materials.verify(conversationId,materialId)
   if(row.sha256!==expectedSha256||row.mimeType!=='text/plain'||!bytes.length||bytes.length>MAX_MATTER_CONTEXT_BYTES)throw new Error('Snapshot changed or is unavailable')
   const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes)
-  const data=JSON.parse(text)
-  if(data?.method!=='selected-matter-context'||!Array.isArray(data.entries)||!data.entries.length)throw new Error('Invalid matter context')
-  return {conversationId,materialId,sha256:row.sha256,name:row.name,size:row.size,text}
+  const document=parseMatterContextDocument(text)
+  return {conversationId,materialId,sha256:row.sha256,name:row.name,size:row.size,text,document}
 }
