@@ -133,3 +133,14 @@ export async function openLocalMatters(db:ChatSqlite,materials:LocalMaterials){
   }
 }
 export type LocalMatters=Awaited<ReturnType<typeof openLocalMatters>>
+
+/** A reviewed snapshot is an exact, conversation-scoped material, not a live link. */
+export type MatterContextReview={conversationId:string;materialId:string;sha256:string;name:string;size:number;text:string}
+export async function reviewMatterContext(materials:LocalMaterials,conversationId:string,materialId:string,expectedSha256:string):Promise<MatterContextReview>{
+  const {row,bytes}=await materials.verify(conversationId,materialId)
+  if(row.sha256!==expectedSha256||row.mimeType!=='text/plain'||!bytes.length||bytes.length>MAX_MATTER_CONTEXT_BYTES)throw new Error('Snapshot changed or is unavailable')
+  const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes)
+  const data=JSON.parse(text)
+  if(data?.method!=='selected-matter-context'||!Array.isArray(data.entries)||!data.entries.length)throw new Error('Invalid matter context')
+  return {conversationId,materialId,sha256:row.sha256,name:row.name,size:row.size,text}
+}

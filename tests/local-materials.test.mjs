@@ -11,7 +11,7 @@ import { openChatStore, runStoredChat } from '../src/probe/direct-chat-store.ts'
 import { openLocalMaterials, MAX_LOCAL_FILE_BYTES, safeFileName } from '../src/probe/local-materials.ts'
 import { captureCameraMaterial } from '../src/probe/camera-material.ts'
 import { saveVoiceTranscription } from '../src/probe/voice-transcription.ts'
-import { openLocalMatters } from '../src/probe/local-matters.ts'
+import { openLocalMatters,reviewMatterContext } from '../src/probe/local-matters.ts'
 
 async function fixture(fn){
   const dir=mkdtempSync(join(tmpdir(),'gb-materials-'))
@@ -76,6 +76,24 @@ test('start a separate linked conversation atomically; restore association and s
   assert.deepEqual((await m.conversations('matter')).map(x=>x.id),['a','new'])
   assert.equal((await f.materials.verify('a','brief')).row.name,'brief.txt')
   assert.deepEqual(await f.materials.list('new'),[])
+}))
+test('review exact snapshot before adopting it; reject changed hash and wrong conversation',()=>fixture(async f=>{
+  const m=await openLocalMatters(f.db,f.materials)
+  await m.create('matter','Research','Review evidence')
+  await m.linkConversation('matter','a')
+  await m.createLinkedConversation('matter','next','Review')
+  await m.append({id:'entry',matterId:'matter',conversationId:'a',kind:'understanding',text:'Prior observation'})
+  const snap=await m.saveContext({id:'snapshot',matterId:'matter',conversationId:'next',entryIds:['entry'],sourceEntryIds:[]})
+  const review=await reviewMatterContext(f.materials,'next',snap.id,snap.sha256)
+  assert.equal(review.conversationId,'next');assert.equal(review.materialId,snap.id);assert.equal(review.sha256,snap.sha256)
+  assert.equal(JSON.parse(review.text).entries[0].text,'Prior observation')
+  await assert.rejects(reviewMatterContext(f.materials,'a',snap.id,snap.sha256))
+  await assert.rejects(reviewMatterContext(f.materials,'next',snap.id,'wrong'))
+  const prepared=await f.materials.verify('next',snap.id)
+  assert.equal(new TextDecoder().decode(prepared.bytes),review.text)
+  assert.deepEqual(await f.chat.list('next'),[])
+  await f.materials.remove('next',snap.id)
+  await assert.rejects(reviewMatterContext(f.materials,'next',snap.id,snap.sha256))
 }))
 test('a matter spans conversations while preserving recorded decisions, actions and source integrity across restart',()=>fixture(async f=>{
   let matters=await openLocalMatters(f.db,f.materials)

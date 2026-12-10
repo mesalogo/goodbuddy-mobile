@@ -14,7 +14,7 @@ import { listModels } from '../model/model-catalog'
 import { DirectChatError } from '../model/direct-chat'
 import { MarkdownAnswer } from './MarkdownAnswer'
 import { openLocalMaterials, type LocalMaterials, type MaterialRow } from './local-materials'
-import { openLocalMatters,MATTER_ENTRY_KINDS,MAX_MATTER_CONTEXT_ENTRIES,type LocalMatters,type LocalMatter,type MatterConversation,type MatterEntry,type MatterEntryKind } from './local-matters'
+import { openLocalMatters,MATTER_ENTRY_KINDS,MAX_MATTER_CONTEXT_ENTRIES,type LocalMatters,type LocalMatter,type MatterConversation,type MatterEntry,type MatterEntryKind,reviewMatterContext,type MatterContextReview } from './local-matters'
 import { boundedRead, materialFile, nativeMaterialFiles } from './native-material-files'
 import { isImageMime,MAX_IMAGE_BYTES,validateImageBytes } from '../model/image-input'
 import { captureCameraMaterial,CameraMaterialError } from './camera-material'
@@ -47,7 +47,7 @@ async function readVoiceCache(uri:string,token:string){
 
 const fetcher: typeof fetch = (url,init) => expoFetch(String(url),init)
 
-type Page='incoming'|'projects'|'matters'|'conversations'|'chat'|'materials'|'models'|'diagnostics'
+type Page='matter-context-review'|'incoming'|'projects'|'matters'|'conversations'|'chat'|'materials'|'models'|'diagnostics'
 const pages: {id:Page;label:string}[]=[
   {id:'conversations',label:'Chats'},{id:'chat',label:'Chat'},{id:'materials',label:'Materials'},{id:'models',label:'Models'}
 ]
@@ -98,6 +98,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [matterCheck,setMatterCheck]=useState<{id:string;status:string}|null>(null)
   const [matterContextIds,setMatterContextIds]=useState<string[]>([])
   const [matterContextSources,setMatterContextSources]=useState<string[]>([])
+  const [matterReview,setMatterReview]=useState<MatterContextReview|null>(null)
   const currentMatter=matters.find(m=>m.id===matterId)
   const [projectFilter,setProjectFilter]=useState<{kind:'all'}|{kind:'independent'}|{kind:'project';id:string}>({kind:'all'})
   const [editingProject,setEditingProject]=useState<string|null>(null)
@@ -108,6 +109,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const visibleConversations=conversations.filter(c=>projectFilter.kind==='all'||(projectFilter.kind==='independent'?c.projectId===null:c.projectId===projectFilter.id))
 
   const [conversationId,setConversationId]=useState('')
+  useEffect(()=>{if(page!=='matter-context-review')setMatterReview(null)},[page,conversationId])
   useEffect(()=>{setMatterSource(null);setMatterText('');setMatterCheck(null)},[conversationId,matterId])
   useEffect(()=>{setMatterCheck(null)},[page])
   useEffect(()=>{setMatterContextIds([]);setMatterContextSources([])},[conversationId,matterId,page,matterStore])
@@ -419,16 +421,31 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     reopening.current=true;setBusy(true);setMatterStatus('');setError('')
     const run=(async()=>{
       const row=await matterStore.saveContext({id:Crypto.randomUUID(),matterId,conversationId,entryIds:matterContextIds,sourceEntryIds:matterContextSources})
-      const verified=await materialStore.verify(conversationId,row.id)
+      const review=await reviewMatterContext(materialStore,conversationId,row.id,row.sha256)
       const files=await materialStore.list(conversationId)
       if(mounted.current){
-        setMaterials(files);setPreview({id:row.id,text:new TextDecoder('utf-8',{fatal:true}).decode(verified.bytes)})
+        setMaterials(files);setPreview(null);setMatterReview(review)
         setSelectedMaterialIds([]);setIncludeHistory(false);setMatterContextIds([]);setMatterContextSources([])
-        setMaterialStatus('Matter context saved locally. Review it, then explicitly select it for a request. No audio, images or other chat history copied. Nothing sent.')
-        setPage('materials')
+        setMaterialStatus('Matter context saved locally. Nothing sent.')
+        setPage('matter-context-review')
         scroll.current?.scrollTo({y:0,animated:false})
       }
     })().catch(()=>{if(mounted.current)setMatterStatus('Context snapshot failed. Check selected entries, readable text source integrity and the 64000-byte limit. Nothing sent.')})
+      .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
+    pending.current=run
+  }
+  const adoptMatterContext=()=>{
+    if(page!=='matter-context-review'||!matterReview||!materialStore||matterReview.conversationId!==conversationId||busy||active.current||reopening.current)return
+    const review=matterReview
+    reopening.current=true;setBusy(true);setError('')
+    const run=(async()=>{
+      await reviewMatterContext(materialStore,conversationId,review.materialId,review.sha256)
+      if(mounted.current){
+        setSelectedMaterialIds([review.materialId]);setIncludeHistory(false);setScopeExpanded(true)
+        setMatterReview(null);setMaterialStatus('Reviewed context selected for the next request. Nothing sent.')
+        followLatest.current=true;setPage('chat')
+      }
+    })().catch(()=>{if(mounted.current)setError('Reviewed snapshot is unavailable or changed. Nothing selected or sent.')})
       .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
     pending.current=run
   }
@@ -880,6 +897,15 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         </>}
       </View>)}
     </View>}
+          </>}
+          {page==='matter-context-review'&&matterReview&&<>
+            <Text style={styles.heading}>Review matter context</Text>
+            <Text style={styles.note}>For {currentTitle}. This saved snapshot is a historical copy, not live context. Review the selected records and any included source text below. Nothing has been sent.</Text>
+            <Text selectable style={styles.note}>{matterReview.name} · {matterReview.size} bytes · SHA-256 {matterReview.sha256}</Text>
+            <Pressable accessibilityRole="button" disabled={busy} style={styles.button} onPress={adoptMatterContext}><Text style={styles.buttonText}>Use reviewed context in chat</Text></Pressable>
+            <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>navigate('matters')}><Text>Keep locally and return to matter</Text></Pressable>
+            <Text style={styles.note}>Using this context selects only this file and turns conversation history off. You can review or change the request scope in Chat before sending.</Text>
+            <View style={styles.turn}><Text selectable style={styles.answer}>{matterReview.text}</Text></View>
           </>}
           {page==='materials'&&<>
     <Text style={styles.heading}>Local materials and saved answers</Text>
