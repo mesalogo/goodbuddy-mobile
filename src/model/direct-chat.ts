@@ -1,6 +1,8 @@
 import { createOpenAIChatCompletionsUrl,createOpenAIResponsesUrl } from './openai-endpoint.ts'
 import {createAnthropicMessagesUrl} from './anthropic-endpoint.ts'
-import {checkedProtocolSettings,type ProtocolSettings} from './model-protocol.ts'
+import {checkedProtocolSettings,effectiveProtocol,type ProtocolSettings} from './model-protocol.ts'
+import {usageUpdate,mergeUsage,type ModelUsage} from './model-usage.ts'
+import type {ModelFailureCode} from './model-diagnostics.ts'
 import { checkedUserParts, type UserContentPart } from './image-input.ts'
 import { SseDataParser, SseFramingError } from './sse-data.ts'
 import {mergeModelRequestBody} from './model-request-customization.ts'
@@ -26,10 +28,10 @@ export type DirectChatRequest = RequestCustomization & ProtocolSettings & {
 export type DirectChatEvent =
   | { type: 'text'; delta: string }
   | { type: 'reasoning'; delta: string }
+  | { type: 'usage'; usage: ModelUsage }
   | { type: 'finish'; reason: 'stop' | 'length' | 'content_filter' }
 
-type FailureCode = 'invalid-request' | 'http' | 'transport' | 'protocol' |
-  'provider-error' | 'unsupported-output' | 'interrupted' | 'cancelled'
+type FailureCode = Exclude<ModelFailureCode,'local-execution'>
 
 export class DirectChatError extends Error {
   readonly code: FailureCode
@@ -102,7 +104,7 @@ function prepare(request: DirectChatRequest): { url: URL; headers: Record<string
       return {type:'image',source:{type:'base64',media_type:match[1],data:match[2]}}
     })}))
     const responsesInput=()=>messages.filter(m=>m.role!=='system').map(m=>({role:m.role,content:typeof m.content==='string'?m.content:m.content.map((part:UserContentPart)=>part.type==='text'?{type:'input_text',text:part.text}:{type:'input_image',image_url:part.image_url.url})}))
-    const runtimeBody=responses?{model:request.model.trim(),input:responsesInput(),...(system?{instructions:system}:{}),stream:true}:anthropic?{model:request.model.trim(),messages:anthropicMessages(),...(system?{system}:{}),stream:true,max_tokens:config.maximumOutputTokens}:{model:request.model.trim(),messages,stream:true,n:1}
+    const runtimeBody=responses?{model:request.model.trim(),input:responsesInput(),...(system?{instructions:system}:{}),stream:true}:anthropic?{model:request.model.trim(),messages:anthropicMessages(),...(system?{system}:{}),stream:true,max_tokens:config.maximumOutputTokens}:{model:request.model.trim(),messages,stream:true,n:1,...(config.requestUsage?{stream_options:{include_usage:true}}:{})}
     if((anthropic||responses)&&!messages.some(m=>m.role!=='system'))return invalid('A user or assistant message is required')
     const body=mergeModelRequestBody(custom.customBody,runtimeBody)
     assertTextModelRequestPolicy({protocol:config.protocol,model:request.model.trim(),supportsImageInput:config.supportsImageInput&&messages.some(m=>Array.isArray(m.content))},body)
@@ -284,6 +286,14 @@ export async function* streamDirectChat(
     const decoder = new TextDecoder('utf-8', {fatal: true})
     const parser = new SseDataParser()
     let finish: Finish | undefined
+    let usage:ModelUsage={}
+    const reportedUsage=(data:string):DirectChatEvent|undefined=>{
+      const update=usageUpdate(JSON.parse(data),effectiveProtocol(request.protocol))
+      const next=mergeUsage(usage,update)
+      if(JSON.stringify(next)===JSON.stringify(usage))return undefined
+      usage=next
+      return {type:'usage',usage}
+    }
     const protocolStream=anthropic?new AnthropicTextStream():responses?new ResponsesTextStream():undefined
     while (true) {
       const {value, done} = await reader.read()
@@ -295,6 +305,8 @@ export async function* streamDirectChat(
         if (request.signal?.aborted) throw new DirectChatError('cancelled', 'Model request cancelled')
         if(protocolStream){
           const result=protocolStream.read(data)
+          const usageEvent=reportedUsage(data)
+          if(usageEvent)yield usageEvent
           for(const event of result.events){if(request.signal?.aborted)throw new DirectChatError('cancelled','Model request cancelled');yield event}
           if(result.terminal)return
           continue
@@ -306,6 +318,8 @@ export async function* streamDirectChat(
         }
         const result = readChunk(data, finish)
         finish = result.finish
+        const usageEvent=reportedUsage(data)
+        if(usageEvent)yield usageEvent
         for (const event of result.events) {
           if (request.signal?.aborted) throw new DirectChatError('cancelled', 'Model request cancelled')
           yield event

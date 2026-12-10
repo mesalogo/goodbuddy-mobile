@@ -5,11 +5,14 @@ import { prepareMaterialContext,type RequestContext } from './material-context.t
 import type { LocalMaterials } from './local-materials.ts'
 import { createOpenAIChatCompletionsUrl,createOpenAIResponsesUrl } from '../model/openai-endpoint.ts'
 import { createAnthropicMessagesUrl } from '../model/anthropic-endpoint.ts'
-import { effectiveProtocol } from '../model/model-protocol.ts'
+import { effectiveProtocol,contextWindowTokensSchema } from '../model/model-protocol.ts'
 import {profileReferenceSchema,type ModelSource} from '../model/model-selection.ts'
+import {modelUsageSchema,type ModelUsage} from '../model/model-usage.ts'
+import {modelDiagnostic,modelDiagnosticSchema,type ModelDiagnostic} from '../model/model-diagnostics.ts'
+import {estimateContextInputTokens} from '../shared/portable/context-window.ts'
 
 export type TurnStatus = 'streaming' | 'complete' | 'failed' | 'cancelled' | 'interrupted' | 'truncated' | 'filtered'
-export type ChatTurn = { id: string; prompt: string; answer: string; reasoning: string; status: TurnStatus; error: string | null; requestContext: RequestContext | null }
+export type ChatTurn = { id: string; prompt: string; answer: string; reasoning: string; status: TurnStatus; error: string | null; requestContext: RequestContext | null; usage?:ModelUsage; diagnostic?:ModelDiagnostic }
 export type Conversation = { id: string; title: string; createdAt: number; turnCount: number; projectId: string | null }
 export type LocalProject = { id:string; name:string; description:string; status:'active'|'archived'; createdAt:number; updatedAt:number; conversationCount:number }
 type SqlValue = string | number | null
@@ -67,6 +70,10 @@ export async function openChatStore(db: ChatSqlite) {
   const columns=await db.getAllAsync<{name:string}>('PRAGMA table_info(direct_chat_turns)')
   if(!columns.some(column=>column.name==='request_context'))
     await db.execAsync('ALTER TABLE direct_chat_turns ADD COLUMN request_context TEXT')
+  if(!columns.some(column=>column.name==='model_usage'))
+    await db.execAsync('ALTER TABLE direct_chat_turns ADD COLUMN model_usage TEXT')
+  if(!columns.some(column=>column.name==='model_diagnostic'))
+    await db.execAsync('ALTER TABLE direct_chat_turns ADD COLUMN model_diagnostic TEXT')
   const conversationColumns=await db.getAllAsync<{name:string}>('PRAGMA table_info(direct_chat_conversations)')
   if(!conversationColumns.some(column=>column.name==='project_id'))
     await db.execAsync('ALTER TABLE direct_chat_conversations ADD COLUMN project_id TEXT REFERENCES local_projects(id) ON DELETE RESTRICT')
@@ -149,16 +156,16 @@ export async function openChatStore(db: ChatSqlite) {
     },
     async recoverAll() {
       // The foreground owner calls this once during initialization/reopen.
-      await db.runAsync("UPDATE direct_chat_turns SET status = 'interrupted', error = 'Foreground session ended before completion' WHERE status = 'streaming'")
+      await db.runAsync("UPDATE direct_chat_turns SET status = 'interrupted', error = 'Foreground session ended before completion', model_diagnostic = ? WHERE status = 'streaming'",JSON.stringify(modelDiagnostic('interrupted')))
     },
     async list(conversationId:string):Promise<ChatTurn[]>{
-      const rows=await db.getAllAsync<Omit<ChatTurn,'requestContext'>&{requestContext:string|null}>(
-        'SELECT id,prompt,answer,reasoning,status,error,request_context AS requestContext FROM direct_chat_turns WHERE conversation_id = ? ORDER BY sequence',conversationId)
-      return rows.map(row=>({...row,requestContext:row.requestContext===null?null:JSON.parse(row.requestContext) as RequestContext}))
+      const rows=await db.getAllAsync<Omit<ChatTurn,'requestContext'|'usage'|'diagnostic'>&{requestContext:string|null;modelUsage:string|null;modelDiagnostic:string|null}>(
+        'SELECT id,prompt,answer,reasoning,status,error,request_context AS requestContext,model_usage AS modelUsage,model_diagnostic AS modelDiagnostic FROM direct_chat_turns WHERE conversation_id = ? ORDER BY sequence',conversationId)
+      return rows.map(({modelUsage,modelDiagnostic,...row})=>({...row,requestContext:row.requestContext===null?null:JSON.parse(row.requestContext) as RequestContext,...(modelUsage===null?{}:{usage:modelUsageSchema.parse(JSON.parse(modelUsage))}),...(modelDiagnostic===null?{}:{diagnostic:modelDiagnosticSchema.parse(JSON.parse(modelDiagnostic))})}))
     },
     async recover(conversationId:string) {
       // Only the owning foreground session calls this on startup, not during a run.
-      await db.runAsync("UPDATE direct_chat_turns SET status = 'interrupted', error = 'Foreground session ended before completion' WHERE conversation_id = ? AND status = 'streaming'",conversationId)
+      await db.runAsync("UPDATE direct_chat_turns SET status = 'interrupted', error = 'Foreground session ended before completion', model_diagnostic = ? WHERE conversation_id = ? AND status = 'streaming'",JSON.stringify(modelDiagnostic('interrupted')),conversationId)
     },
     async begin(conversationId:string,id:string,prompt:string,context:RequestContext|null=null) {
       requireChange(await db.runAsync("INSERT INTO direct_chat_turns(id,conversation_id,prompt,status,request_context) SELECT ?,id,?,'streaming',? FROM direct_chat_conversations WHERE id = ?",id,prompt,context===null?null:JSON.stringify(context),conversationId))
@@ -167,8 +174,11 @@ export async function openChatStore(db: ChatSqlite) {
       const field=event.type==='text'?'answer':'reasoning'
       requireChange(await db.runAsync(`UPDATE direct_chat_turns SET ${field} = ${field} || ? WHERE conversation_id = ? AND id = ? AND status = 'streaming'`,event.delta,conversationId,id))
     },
-    async finish(conversationId:string,id:string,status:Exclude<TurnStatus,'streaming'>,error:string|null=null) {
-      requireChange(await db.runAsync("UPDATE direct_chat_turns SET status = ?, error = ? WHERE conversation_id = ? AND id = ? AND status = 'streaming'",status,error,conversationId,id))
+    async recordUsage(conversationId:string,id:string,usage:ModelUsage){
+      requireChange(await db.runAsync("UPDATE direct_chat_turns SET model_usage=? WHERE conversation_id=? AND id=? AND status='streaming'",JSON.stringify(modelUsageSchema.parse(usage)),conversationId,id))
+    },
+    async finish(conversationId:string,id:string,status:Exclude<TurnStatus,'streaming'>,error:string|null=null,diagnostic:ModelDiagnostic|null=null) {
+      requireChange(await db.runAsync("UPDATE direct_chat_turns SET status = ?, error = ?, model_diagnostic = ? WHERE conversation_id = ? AND id = ? AND status = 'streaming'",status,error,diagnostic===null?null:JSON.stringify(modelDiagnosticSchema.parse(diagnostic)),conversationId,id))
     }
   }
 }
@@ -204,6 +214,7 @@ export async function runStoredChat(input:{
   const selected=input.materials
     ? await prepareMaterialContext({store:input.materials.store,ids:input.materials.ids,conversationId,prompt})
     : {references:[],prompt}
+  if(connection.contextWindowTokens!==undefined)contextWindowTokensSchema.parse(connection.contextWindowTokens)
   const protocol=effectiveProtocol(connection.protocol)
   const url=protocol==='anthropic-messages'?createAnthropicMessagesUrl(connection.baseUrl):protocol==='openai-responses'?createOpenAIResponsesUrl(connection.baseUrl):createOpenAIChatCompletionsUrl(connection.baseUrl)
   if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw new Error('Invalid model endpoint')
@@ -212,17 +223,24 @@ export async function runStoredChat(input:{
   if(connection.signal?.aborted)throw new Error('Request cancelled before preparation')
   // Atomically persist the intended input manifest with the turn, not the
   // material content itself. This is preparation evidence, not delivery proof.
-  await store.begin(conversationId,id,prompt,{materials:selected.references,origin:url.origin,model:connection.model.trim(),includeHistory,...(connection.protocol===undefined?{}:{protocol}),...(input.modelSelection?{modelSelection:input.modelSelection}:{})})
+  const history=includeHistory?turnHistory(prior):[]
+  const estimatedInputTokens=typeof selected.prompt==='string'?estimateContextInputTokens({history,prompt:selected.prompt}):undefined
+  await store.begin(conversationId,id,prompt,{...(estimatedInputTokens===undefined?{}:{estimatedInputTokens}),...(connection.contextWindowTokens===undefined?{}:{configuredContextWindowTokens:connection.contextWindowTokens}),materials:selected.references,origin:url.origin,model:connection.model.trim(),includeHistory,...(connection.protocol===undefined?{}:{protocol}),...(input.modelSelection?{modelSelection:input.modelSelection}:{})})
   const refresh=async()=>{const rows=await store.list(conversationId);onCommitted?.(rows);return rows}
   let status:Exclude<TurnStatus,'streaming'>='failed'
   let failure:string|null='Model stream ended without terminal evidence'
+  let diagnostic:ModelDiagnostic|null=modelDiagnostic('interrupted')
   try {
     await refresh()
     const current:ChatMessage=typeof selected.prompt==='string'?{role:'user',content:selected.prompt}:{role:'user',content:selected.prompt}
-    for await(const event of streamDirectChat({...connection,messages:[...(includeHistory?turnHistory(prior):[]),current]},fetcher)) {
+    for await(const event of streamDirectChat({...connection,messages:[...history,current]},fetcher)) {
       if(event.type==='finish') {
         status=event.reason==='stop'?'complete':event.reason==='length'?'truncated':'filtered'
         failure=null
+        diagnostic=null
+      } else if(event.type==='usage'){
+        await store.recordUsage(conversationId,id,event.usage)
+        await refresh()
       } else {
         await store.append(conversationId,id,event)
         await refresh()
@@ -232,7 +250,8 @@ export async function runStoredChat(input:{
     status=error instanceof DirectChatError && error.code==='cancelled'?'cancelled':
       error instanceof DirectChatError && error.code==='interrupted'?'interrupted':'failed'
     failure=error instanceof DirectChatError?error.message:'Chat execution or local write failed'
+    diagnostic=error instanceof DirectChatError?modelDiagnostic(error.code,error.httpStatus):modelDiagnostic('local-execution')
   }
-  await store.finish(conversationId,id,status,failure)
+  await store.finish(conversationId,id,status,failure,diagnostic)
   return refresh()
 }

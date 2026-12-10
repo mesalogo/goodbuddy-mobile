@@ -327,7 +327,9 @@ test('selected verified material is included once, with atomic prepared manifest
       const prepared=(await f.chat.list('a'))[0]
       assert.equal(prepared.status,'streaming')
       assert.equal(prepared.prompt,'summarize')
-      assert.deepEqual(prepared.requestContext,{materials:[{id:selected.id,name:selected.name,mimeType:selected.mimeType,size:selected.size,sha256:selected.sha256}],origin:'https://fixture.invalid',model:'fixture',includeHistory:true})
+      const {estimatedInputTokens,...manifest}=prepared.requestContext
+      assert.ok(Number.isSafeInteger(estimatedInputTokens)&&estimatedInputTokens>4000)
+      assert.deepEqual(manifest,{materials:[{id:selected.id,name:selected.name,mimeType:selected.mimeType,size:selected.size,sha256:selected.sha256}],origin:'https://fixture.invalid',model:'fixture',includeHistory:true})
       assert.ok(!JSON.stringify(prepared).includes('synthetic-query'))
       assert.ok(!JSON.stringify(prepared).includes('synthetic-key'))
       assert.ok(!JSON.stringify(prepared).includes(text))

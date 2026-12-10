@@ -6,7 +6,7 @@ import * as SQLite from 'expo-sqlite'
 import * as DocumentPicker from 'expo-document-picker'
 import * as Sharing from 'expo-sharing'
 import { File } from 'expo-file-system'
-import { openChatStore, runStoredChat, type ChatStore, type ChatTurn, type Conversation, type LocalProject } from './direct-chat-store'
+import { openChatStore, runStoredChat, turnHistory, type ChatStore, type ChatTurn, type Conversation, type LocalProject } from './direct-chat-store'
 
 import { openModelProfiles, type ModelProfiles } from '../model/model-profiles'
 import {readScopedSelection,verifyScopedSelection,type ScopedSelection} from '../model/model-selection'
@@ -14,6 +14,8 @@ import { nativeProfileSecrets } from '../model/native-profile-secrets'
 import { listModels } from '../model/model-catalog'
 import { DirectChatError } from '../model/direct-chat'
 import { parseCustomizationDraft } from '../model/request-customization'
+import {usageLabel} from '../model/model-usage'
+import {estimateContextInputTokens} from '../shared/portable/context-window'
 import { protocolLabel, defaultAnthropicMaximumOutputTokens, type SupportedTextProtocol } from '../model/model-protocol'
 import { MarkdownAnswer } from './MarkdownAnswer'
 import { openLocalMaterials, type LocalMaterials, type MaterialRow } from './local-materials'
@@ -122,6 +124,10 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [modelProtocol,setModelProtocol]=useState<SupportedTextProtocol>('openai-chat-completions')
   const [anthropicImages,setAnthropicImages]=useState(false)
   const [maximumOutputTokens,setMaximumOutputTokens]=useState('')
+  const [requestUsage,setRequestUsage]=useState(false)
+  const [savedUsageOption,setSavedUsageOption]=useState<boolean|null>(null)
+  const [contextWindowDraft,setContextWindowDraft]=useState('')
+  const [savedContextWindow,setSavedContextWindow]=useState<number|null>(null)
   const [apiKey,setApiKey]=useState('')
   const [profileStore,setProfileStore]=useState<ModelProfiles|null>(null)
   const [profiles,setProfiles]=useState<{id:string;name:string}[]>([])
@@ -164,7 +170,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [customizingProfile,setCustomizingProfile]=useState<string|null>(null)
   const [customizationStatus,setCustomizationStatus]=useState('')
   const resetCustomization=()=>{setCustomizingProfile(null);setCustomHeaders('');setCustomBody('');setCustomizationStatus('')}
-  const unsavedConnection=()=>({baseUrl,model,protocol:modelProtocol,...(modelProtocol!=='openai-chat-completions'?{supportsImageInput:anthropicImages,...(modelProtocol==='anthropic-messages'&&maximumOutputTokens.trim()?{maximumOutputTokens:Number(maximumOutputTokens)}:{})}:{}),authentication:apiKey?'api-key' as const:'none' as const,...(apiKey?{apiKey}:{}),...parseCustomizationDraft(customHeaders,customBody,baseUrl)})
+  const unsavedConnection=()=>({baseUrl,model,protocol:modelProtocol,...(contextWindowDraft.trim()?{contextWindowTokens:Number(contextWindowDraft)}:{}),...(modelProtocol==='openai-chat-completions'&&requestUsage?{requestUsage:true}:{}),...(modelProtocol!=='openai-chat-completions'?{supportsImageInput:anthropicImages,...(modelProtocol==='anthropic-messages'&&maximumOutputTokens.trim()?{maximumOutputTokens:Number(maximumOutputTokens)}:{})}:{}),authentication:apiKey?'api-key' as const:'none' as const,...(apiKey?{apiKey}:{}),...parseCustomizationDraft(customHeaders,customBody,baseUrl)})
   const [catalog,setCatalog]=useState<string[]|null>(null)
   const [catalogStatus,setCatalogStatus]=useState('')
   const [catalogFilter,setCatalogFilter]=useState('')
@@ -330,17 +336,21 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   async function refreshProfiles(next:ModelProfiles,isAlive:()=>boolean,preserveDraft=false) {
     const [items,pending,selected]=await Promise.all([next.list(),next.pending(),next.selected()])
     let info=''
+    let usageOption:boolean|null=null
+    let contextWindow:number|null=null
     if(selected){
       try{
         const c=await next.resolve(selected)
+        contextWindow=c.contextWindowTokens??null
+        if((c.protocol??'openai-chat-completions')==='openai-chat-completions')usageOption=c.requestUsage===true
         info=new URL(c.baseUrl).origin+' · '+c.model+' · '+protocolLabel(c.protocol)+' · '+(c.authentication==='api-key'?'API key':'No authentication')+' · '+Object.keys(c.customHeaders??{}).length+' custom header(s) / '+Object.keys(c.customBody??{}).length+' body field(s)'
       }catch{ /* Never fall back to the ad hoc fields on missing credentials. */ }
     }
     if(!isAlive())return
     clearCatalog();setSelectedMaterialIds([])
-    setProfiles(items);setPendingProfiles(pending);setSelectedProfile(selected);setProfileInfo(info)
+    setProfiles(items);setPendingProfiles(pending);setSelectedProfile(selected);setProfileInfo(info);setSavedUsageOption(usageOption);setSavedContextWindow(contextWindow);setContextWindowDraft(contextWindow===null?'':String(contextWindow))
     if(!preserveDraft||selected!==selectedProfile)resetCustomization()
-    if(selected){setApiKey('');setBaseUrl('');setModel('');setModelProtocol('openai-chat-completions');setAnthropicImages(false);setMaximumOutputTokens('')}
+    if(selected){setApiKey('');setBaseUrl('');setModel('');setModelProtocol('openai-chat-completions');setAnthropicImages(false);setMaximumOutputTokens('');setRequestUsage(false)}
   }
 
   async function loadStorage(isAlive:()=>boolean) {
@@ -526,7 +536,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     pending.current=run
   }
 
-  const changeProfile=(action:'create'|'select'|'remove'|'customized-copy'|'update-customization',id:string|null=null)=>{
+  const changeProfile=(action:'create'|'select'|'remove'|'customized-copy'|'update-customization'|'toggle-usage'|'save-context-window',id:string|null=null)=>{
     if(!profileStore||busy||active.current||reopening.current)return
     reopening.current=true
     setBusy(true);setError('')
@@ -552,6 +562,12 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           updateStarted=true
           await profileStore.updateCustomization(selectedProfile,fields)
           if(mounted.current){setProfileName('');resetCustomization()}
+        }else if(action==='save-context-window'){
+          if(!selectedProfile||customizingProfile)throw new Error('Select a saved connection')
+          await profileStore.updateContextWindow(selectedProfile,contextWindowDraft.trim()?Number(contextWindowDraft):null)
+        }else if(action==='toggle-usage'){
+          if(!selectedProfile||customizingProfile||savedUsageOption===null)throw new Error('No compatible saved profile')
+          await profileStore.updateUsageReporting(selectedProfile,!savedUsageOption)
         }else if(action==='select'){
           await profileStore.select(id)
         }else if(id){
@@ -811,6 +827,8 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     destination='Choose a model connection'
     if(connectionReady)try{destination='global · '+new URL(baseUrl).origin+' · '+model.trim()+' · '+protocolLabel(modelProtocol)}catch{destination='Invalid model URL'}
   }
+  const configuredWindow=selection?.connection?.contextWindowTokens??(selection?.status==='unsaved'&&contextWindowDraft.trim()?Number(contextWindowDraft):undefined)
+  const roughInput=!busy&&prompt.trim()&&selectedMaterialIds.length===0?estimateContextInputTokens({history:includeHistory?turnHistory(turns):[],prompt:prompt.trim()}):undefined
   const previewUrl=preview&&'text' in preview?readablePageUrl(preview.text,__DEV__):null
   const currentTitle=conversations.find(c=>c.id===conversationId)?.title??'Opening local workspace…'
   return <KeyboardAvoidingView style={styles.workspace} behavior={Platform.OS==='ios'?'padding':'height'}>
@@ -1037,10 +1055,12 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     {pendingProfiles.map(p=><Pressable key={p.id} disabled={busy||!profileStore} style={styles.secondary} onPress={()=>confirmRemoval(p.id,p.name)}><Text>Retry secure removal: {p.name}</Text></Pressable>)}
     {selectedProfile!==null ? <>
       <Text style={profileInfo?styles.note:styles.error}>{profileInfo||'Saved model configuration is unavailable. Remove or select another profile.'}</Text>
+      {savedUsageOption!==null&&!customizingProfile&&<Pressable accessibilityRole="checkbox" accessibilityLabel="Request token usage on saved connection" accessibilityState={{checked:savedUsageOption}} disabled={busy||!profileInfo} style={[styles.secondary,savedUsageOption&&styles.selected]} onPress={()=>changeProfile('toggle-usage')}><Text>{savedUsageOption?'Request token usage enabled':'Request token usage (compatible providers only)'}</Text></Pressable>}
       {!customizingProfile&&<Pressable accessibilityRole="button" disabled={busy||!profileInfo} style={styles.secondary} onPress={editCustomization}><Text>Edit request fields</Text></Pressable>}
     </> : <>
       <Text style={styles.note}>Model protocol</Text>
-      {(['openai-chat-completions','anthropic-messages','openai-responses'] as const).map(p=><Pressable key={p} accessibilityRole="button" accessibilityState={{selected:modelProtocol===p}} disabled={busy} style={[styles.secondary,modelProtocol===p&&styles.selected]} onPress={()=>{if(p===modelProtocol)return;setModelProtocol(p);setApiKey('');setSelectedMaterialIds([]);clearCatalog();setAnthropicImages(false);setMaximumOutputTokens('')}}><Text>{protocolLabel(p)}</Text></Pressable>)}
+      {(['openai-chat-completions','anthropic-messages','openai-responses'] as const).map(p=><Pressable key={p} accessibilityRole="button" accessibilityState={{selected:modelProtocol===p}} disabled={busy} style={[styles.secondary,modelProtocol===p&&styles.selected]} onPress={()=>{if(p===modelProtocol)return;setModelProtocol(p);setApiKey('');setSelectedMaterialIds([]);clearCatalog();setAnthropicImages(false);setMaximumOutputTokens('');setRequestUsage(false)}}><Text>{protocolLabel(p)}</Text></Pressable>)}
+      {modelProtocol==='openai-chat-completions'&&<Pressable accessibilityRole="checkbox" accessibilityLabel="Request token usage" accessibilityState={{checked:requestUsage}} disabled={busy} style={[styles.secondary,requestUsage&&styles.selected]} onPress={()=>setRequestUsage(v=>!v)}><Text>{requestUsage?'Request token usage enabled':'Request token usage (compatible providers only)'}</Text></Pressable>}
       {modelProtocol==='openai-responses'&&<Pressable accessibilityRole="checkbox" accessibilityState={{checked:anthropicImages}} disabled={busy} style={[styles.secondary,anthropicImages&&styles.selected]} onPress={()=>{setAnthropicImages(v=>!v);setSelectedMaterialIds([])}}><Text>{anthropicImages?'Image input enabled':'Enable image input (only for compatible models)'}</Text></Pressable>}
       {modelProtocol==='anthropic-messages'&&<>
         <Text style={styles.note}>Maximum output tokens (required by Messages; Desktop default {defaultAnthropicMaximumOutputTokens}). This is an output limit, not a cost budget.</Text>
@@ -1050,6 +1070,11 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       <TextInput accessibilityLabel="Model API base URL" style={styles.input} autoCapitalize="none" autoCorrect={false} value={baseUrl} onChangeText={value=>{setBaseUrl(value);clearCatalog();setSelectedMaterialIds([])}} placeholder="https://example.com/v1" editable={!busy}/>
       <TextInput accessibilityLabel="Model name" style={styles.input} autoCapitalize="none" autoCorrect={false} value={model} onChangeText={value=>{setModel(value);setSelectedMaterialIds([]);if(catalog!==null)setCatalogStatus('Catalog reachable · '+catalog.length+' model(s). Generation not tested.')}} placeholder="Model name" editable={!busy}/>
       <TextInput accessibilityLabel="Ephemeral API key" style={styles.input} secureTextEntry autoCapitalize="none" autoCorrect={false} value={apiKey} onChangeText={value=>{setApiKey(value);clearCatalog();setSelectedMaterialIds([])}} placeholder="API key (optional, HTTPS only)" editable={!busy}/>
+    </>}
+    {!customizingProfile&&<>
+      <Text style={styles.note}>Optional configured context window (32,000–10,000,000 tokens). A declared model setting, not a measured limit; blank means unknown.</Text>
+      <TextInput accessibilityLabel="Configured context window tokens" style={styles.input} keyboardType="number-pad" value={contextWindowDraft} onChangeText={setContextWindowDraft} placeholder="Unknown" editable={!busy&&(selectedProfile===null||!!profileInfo)}/>
+      {selectedProfile!==null&&<Pressable accessibilityRole="button" disabled={busy||!profileInfo||contextWindowDraft.trim()===(savedContextWindow===null?'':String(savedContextWindow))} style={styles.secondary} onPress={()=>changeProfile('save-context-window')}><Text>Save context window</Text></Pressable>}
     </>}
     {(selectedProfile===null||customizingProfile===selectedProfile)&&<>
       <Text style={styles.note}>Optional JSON request headers and body. HTTPS only for non-empty custom fields. Do not put secrets in custom fields. Runtime-owned model, messages, tools and authentication fields cannot be replaced. Body limit: 64 KiB; headers follow Desktop limits. Device secure storage must accept the complete configuration.</Text>
@@ -1096,7 +1121,11 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       <MarkdownAnswer source={t.answer} complete={t.status==='complete'}/>
       {t.status==='complete'&&!!t.answer.trim()&&<Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('answer',t.id)}><Text>Save answer as Markdown</Text></Pressable>}
       {!!t.reasoning&&<Text selectable style={styles.note}>Reasoning: {t.reasoning}</Text>}
+      {t.requestContext?.estimatedInputTokens!==undefined&&<Text style={styles.note}>Estimated text input: {t.requestContext.estimatedInputTokens} tokens (Desktop heuristic incl. request overhead; not provider usage)</Text>}
+      {t.requestContext?.configuredContextWindowTokens!==undefined&&<Text style={styles.note}>Configured context window: {t.requestContext.configuredContextWindowTokens} tokens (not verified capacity)</Text>}
+      {t.usage?<Text selectable style={styles.note}>Provider usage{t.status==='streaming'||t.status==='cancelled'||t.status==='interrupted'||t.status==='failed'?' (partial / final not confirmed)':''}: {usageLabel(t.usage)}</Text>:t.status!=='streaming'&&<Text style={styles.note}>Provider usage not reported</Text>}
       <Text style={styles.note}>Saved state: {t.status}{t.error?' · '+t.error:''}</Text>
+      {t.diagnostic&&<Text style={styles.note}>Failure code: {t.diagnostic.code}{t.diagnostic.httpStatus?' · HTTP '+t.diagnostic.httpStatus:''}</Text>}
     </View>)}
             {!!materialStatus&&<Text style={styles.note}>{materialStatus}</Text>}
           </>}
@@ -1121,6 +1150,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           </ScrollView>}
           {!scopeExpanded&&<Text style={styles.note}>{selectedMaterialIds.length} selected file(s) · {selectedBytes} bytes. {includeHistory?'Prior messages may contain material excerpts.':'No prior messages sent.'}</Text>}
           {!scopeExpanded&&selectedImageCount>0&&<Text style={styles.note}>{selectedImageCount} image(s): original bytes and metadata sent to the chosen model. Vision support required.</Text>}
+          {roughInput!==undefined&&<Text style={styles.note}>Estimated text input: {roughInput} tokens{configuredWindow!==undefined?' / configured '+configuredWindow:''}{configuredWindow!==undefined&&roughInput>=configuredWindow?' · may exceed configured window; turn off history or shorten the request.':''}</Text>}
           <View style={styles.composeRow}>
     <TextInput accessibilityLabel="Direct chat prompt" onFocus={()=>setScopeExpanded(false)} style={[styles.input,styles.composeInput]} multiline value={prompt} onChangeText={setPrompt} placeholder="Write a message" editable={!busy}/>
     <Pressable accessibilityRole="button" disabled={busy||!!customizingProfile||!store||!profileStore||!materialStore||!prompt.trim()||!connectionReady} style={styles.button} onPress={send}><Text style={styles.buttonText}>Send to model</Text></Pressable>

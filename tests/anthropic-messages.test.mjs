@@ -22,7 +22,7 @@ const code=c=>e=>e.code===c
 test('legacy missing protocol defaults to Chat Completions; unknown or unimplemented protocols fail closed',()=>{
   assert.equal(effectiveProtocol(undefined),'openai-chat-completions')
   for(const p of [null,'unknown','openai-images-generations','system-one'])assert.throws(()=>effectiveProtocol(p))
-  assert.deepEqual(checkedProtocolSettings({protocol:'anthropic-messages'}),{protocol:'anthropic-messages',supportsImageInput:false,maximumOutputTokens:32000})
+  assert.deepEqual(checkedProtocolSettings({protocol:'anthropic-messages'}),{protocol:'anthropic-messages',requestUsage:false,supportsImageInput:false,maximumOutputTokens:32000})
   for(const maximumOutputTokens of [0,-1,1.2,Infinity,'1000',Number.MAX_SAFE_INTEGER+1])assert.throws(()=>checkedProtocolSettings({protocol:'anthropic-messages',maximumOutputTokens}))
   assert.equal(defaultAnthropicMaximumOutputTokens,32000)
 })
