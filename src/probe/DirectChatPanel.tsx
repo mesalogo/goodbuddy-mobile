@@ -12,6 +12,7 @@ import { openModelProfiles, type ModelProfiles } from '../model/model-profiles'
 import { nativeProfileSecrets } from '../model/native-profile-secrets'
 import { listModels } from '../model/model-catalog'
 import { DirectChatError } from '../model/direct-chat'
+import { parseCustomizationDraft } from '../model/request-customization'
 import { MarkdownAnswer } from './MarkdownAnswer'
 import { openLocalMaterials, type LocalMaterials, type MaterialRow } from './local-materials'
 import { openLocalMatters,MATTER_ENTRY_KINDS,MAX_MATTER_CONTEXT_ENTRIES,type LocalMatters,type LocalMatter,type MatterConversation,type MatterEntry,type MatterEntryKind } from './local-matters'
@@ -123,6 +124,12 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [selectedProfile,setSelectedProfile]=useState<string|null>(null)
   const [profileInfo,setProfileInfo]=useState('')
   const [profileName,setProfileName]=useState('')
+  const [customHeaders,setCustomHeaders]=useState('')
+  const [customBody,setCustomBody]=useState('')
+  const [customizingProfile,setCustomizingProfile]=useState<string|null>(null)
+  const [customizationStatus,setCustomizationStatus]=useState('')
+  const resetCustomization=()=>{setCustomizingProfile(null);setCustomHeaders('');setCustomBody('');setCustomizationStatus('')}
+  const unsavedConnection=()=>({baseUrl,model,authentication:apiKey?'api-key' as const:'none' as const,...(apiKey?{apiKey}:{}),...parseCustomizationDraft(customHeaders,customBody,baseUrl)})
   const [catalog,setCatalog]=useState<string[]|null>(null)
   const [catalogStatus,setCatalogStatus]=useState('')
   const [catalogFilter,setCatalogFilter]=useState('')
@@ -285,18 +292,19 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     pending.current=run
   }
 
-  async function refreshProfiles(next:ModelProfiles,isAlive:()=>boolean) {
+  async function refreshProfiles(next:ModelProfiles,isAlive:()=>boolean,preserveDraft=false) {
     const [items,pending,selected]=await Promise.all([next.list(),next.pending(),next.selected()])
     let info=''
     if(selected){
       try{
         const c=await next.resolve(selected)
-        info=new URL(c.baseUrl).origin+' · '+c.model+' · '+(c.authentication==='api-key'?'API key':'No authentication')
+        info=new URL(c.baseUrl).origin+' · '+c.model+' · '+(c.authentication==='api-key'?'API key':'No authentication')+' · '+Object.keys(c.customHeaders??{}).length+' custom header(s) / '+Object.keys(c.customBody??{}).length+' body field(s)'
       }catch{ /* Never fall back to the ad hoc fields on missing credentials. */ }
     }
     if(!isAlive())return
     clearCatalog();setSelectedMaterialIds([])
     setProfiles(items);setPendingProfiles(pending);setSelectedProfile(selected);setProfileInfo(info)
+    if(!preserveDraft||selected!==selectedProfile)resetCustomization()
     if(selected){setApiKey('');setBaseUrl('');setModel('')}
   }
 
@@ -483,27 +491,54 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     pending.current=run
   }
 
-  const changeProfile=(action:'create'|'select'|'remove',id:string|null=null)=>{
+  const changeProfile=(action:'create'|'select'|'remove'|'customized-copy'|'update-customization',id:string|null=null)=>{
     if(!profileStore||busy||active.current||reopening.current)return
     reopening.current=true
     setBusy(true);setError('')
     const run=(async()=>{
+      let failed=false
+      let updateStarted=false
       try{
-        if(action==='create'){
+        if(action==='create'||action==='customized-copy'){
           const newId=Crypto.randomUUID()
-          await profileStore.create(newId,profileName,{baseUrl,model,authentication:apiKey?'api-key':'none',...(apiKey?{apiKey}:{})})
+          let connection
+          if(action==='customized-copy'){
+            if(!selectedProfile||customizingProfile!==selectedProfile)throw new Error('Select a source profile first')
+            const source=await profileStore.resolve(selectedProfile)
+            connection={...source,...parseCustomizationDraft(customHeaders,customBody,source.baseUrl)}
+          }else connection=unsavedConnection()
+          await profileStore.create(newId,profileName,connection)
           await profileStore.select(newId)
-          if(mounted.current)setProfileName('')
+          if(mounted.current){setProfileName('');resetCustomization()}
+        }else if(action==='update-customization'){
+          if(!selectedProfile||customizingProfile!==selectedProfile)throw new Error('Select a profile first')
+          const source=await profileStore.resolve(selectedProfile)
+          const fields=parseCustomizationDraft(customHeaders,customBody,source.baseUrl)
+          updateStarted=true
+          await profileStore.updateCustomization(selectedProfile,fields)
+          if(mounted.current){setProfileName('');resetCustomization()}
         }else if(action==='select'){
           await profileStore.select(id)
         }else if(id){
           await profileStore.remove(id)
         }
       }catch{
-        if(mounted.current)setError('Model profile change failed. Check connection fields or secure storage; retry pending removals.')
+        failed=true
+        if(mounted.current)setError('Model profile change was not confirmed. Check HTTPS, JSON limits, reserved fields or secure storage. Reopen and inspect saved values before retrying.')
       }
-      await refreshProfiles(profileStore,()=>mounted.current)
+      await refreshProfiles(profileStore,()=>mounted.current,failed&&(action==='create'||action==='customized-copy'||(action==='update-customization'&&!updateStarted)))
     })().catch(()=>{if(mounted.current){setProfileInfo('');setError('Unable to read saved model profiles; reopen storage before sending.');setProfileStore(null)}})
+      .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
+    pending.current=run
+  }
+
+  const editCustomization=()=>{
+    if(!selectedProfile||!profileStore||busy||active.current||reopening.current)return
+    reopening.current=true;setBusy(true);setCustomizationStatus('')
+    const run=(async()=>{
+      const source=await profileStore.resolve(selectedProfile)
+      if(mounted.current){setCustomHeaders(JSON.stringify(source.customHeaders??{},null,2));setCustomBody(JSON.stringify(source.customBody??{},null,2));setProfileName('');setCustomizingProfile(selectedProfile)}
+    })().catch(()=>{if(mounted.current)setCustomizationStatus('Unable to read selected profile.')})
       .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
     pending.current=run
   }
@@ -514,7 +549,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   ])
 
   const checkCatalog=()=>{
-    if(!profileStore||busy||active.current||reopening.current||(selectedProfile?!profileInfo:!baseUrl.trim()))return
+    if(!profileStore||busy||active.current||reopening.current||customizingProfile||(selectedProfile?!profileInfo:!baseUrl.trim()))return
     const controller=new AbortController()
     active.current=controller
     let timedOut=false
@@ -522,7 +557,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     setBusy(true);setError('');clearCatalog();setCatalogStatus('Checking model catalog…')
     const run=(async()=>{
       const connection=selectedProfile ? await profileStore.resolve(selectedProfile) :
-        {baseUrl,model,authentication:apiKey?'api-key' as const:'none' as const,...(apiKey?{apiKey}:{})}
+        unsavedConnection()
       const ids=await listModels({...connection,signal:controller.signal},fetcher)
       if(mounted.current){
         setCatalog(ids)
@@ -701,7 +736,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     setSelectedMaterialIds(ids=>[...ids,row.id]);setMaterialStatus('')
   }
   const send=()=>{
-    if(!store||!profileStore||!materialStore||!conversationId||active.current||reopening.current||!prompt.trim()||(selectedProfile&&!profileInfo))return
+    if(!store||!profileStore||!materialStore||!conversationId||active.current||reopening.current||customizingProfile||!prompt.trim()||(selectedProfile&&!profileInfo))return
     const controller=new AbortController()
     active.current=controller
     setBusy(true);setError('')
@@ -711,7 +746,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       // Resolve the selected credential immediately before the explicit user send.
       // Never use an ad hoc key or endpoint as a fallback for a saved profile.
       const connection=selectedProfile ? await profileStore.resolve(selectedProfile) :
-        {baseUrl,model,authentication:apiKey?'api-key' as const:'none' as const,...(apiKey?{apiKey}:{})}
+        unsavedConnection()
       if(controller.signal.aborted)return
       if(mounted.current){setPrompt('');setSelectedMaterialIds([])}
       drafts.current.delete(conversationId)
@@ -728,9 +763,10 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     pending.current=run
   }
 
-  const connectionReady=selectedProfile!==null?!!profileInfo:!!baseUrl.trim()&&!!model.trim()
+  const connectionReady=!customizingProfile&&(selectedProfile!==null?!!profileInfo:!!baseUrl.trim()&&!!model.trim())
   let destination='Choose a model connection'
-  if(selectedProfile!==null){destination=profileInfo||'Saved connection unavailable'}
+  if(customizingProfile){destination='Save or cancel request-field edits before sending'}
+  else if(selectedProfile!==null){destination=profileInfo||'Saved connection unavailable'}
   else if(connectionReady){try{destination=new URL(baseUrl).origin+' · '+model.trim()}catch{destination='Invalid model URL'}}
   const previewUrl=preview&&'text' in preview?readablePageUrl(preview.text,__DEV__):null
   const currentTitle=conversations.find(c=>c.id===conversationId)?.title??'Opening local workspace…'
@@ -938,18 +974,30 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       <Pressable accessibilityRole="button" accessibilityLabel={'Remove profile '+p.name} disabled={busy||!profileStore} style={styles.secondary} onPress={()=>confirmRemoval(p.id,p.name)}><Text>Remove</Text></Pressable>
     </View>)}
     {pendingProfiles.map(p=><Pressable key={p.id} disabled={busy||!profileStore} style={styles.secondary} onPress={()=>confirmRemoval(p.id,p.name)}><Text>Retry secure removal: {p.name}</Text></Pressable>)}
-    {selectedProfile!==null ? <Text style={profileInfo?styles.note:styles.error}>{profileInfo||'Saved model configuration is unavailable. Remove or select another profile.'}</Text> : <>
+    {selectedProfile!==null ? <>
+      <Text style={profileInfo?styles.note:styles.error}>{profileInfo||'Saved model configuration is unavailable. Remove or select another profile.'}</Text>
+      {!customizingProfile&&<Pressable accessibilityRole="button" disabled={busy||!profileInfo} style={styles.secondary} onPress={editCustomization}><Text>Edit request fields</Text></Pressable>}
+    </> : <>
       <TextInput accessibilityLabel="Model API base URL" style={styles.input} autoCapitalize="none" autoCorrect={false} value={baseUrl} onChangeText={value=>{setBaseUrl(value);clearCatalog();setSelectedMaterialIds([])}} placeholder="https://example.com/v1" editable={!busy}/>
       <TextInput accessibilityLabel="Model name" style={styles.input} autoCapitalize="none" autoCorrect={false} value={model} onChangeText={value=>{setModel(value);setSelectedMaterialIds([]);if(catalog!==null)setCatalogStatus('Catalog reachable · '+catalog.length+' model(s). Generation not tested.')}} placeholder="Model name" editable={!busy}/>
       <TextInput accessibilityLabel="Ephemeral API key" style={styles.input} secureTextEntry autoCapitalize="none" autoCorrect={false} value={apiKey} onChangeText={value=>{setApiKey(value);clearCatalog();setSelectedMaterialIds([])}} placeholder="API key (optional, HTTPS only)" editable={!busy}/>
-      <TextInput accessibilityLabel="Model profile name" style={styles.input} value={profileName} onChangeText={setProfileName} maxLength={80} placeholder="Name to save this connection" editable={!busy}/>
-      <Pressable accessibilityRole="button" disabled={busy||!profileStore||!profileName.trim()||!baseUrl.trim()||!model.trim()} style={styles.secondary} onPress={()=>changeProfile('create')}><Text>Save model profile</Text></Pressable>
     </>}
-    <Pressable accessibilityRole="button" disabled={busy||!profileStore||(selectedProfile!==null?!profileInfo:!baseUrl.trim())} style={styles.secondary} onPress={checkCatalog}><Text>Check connection / list models</Text></Pressable>
+    {(selectedProfile===null||customizingProfile===selectedProfile)&&<>
+      <Text style={styles.note}>Optional JSON request headers and body. HTTPS only for non-empty custom fields. Do not put secrets in custom fields. Runtime-owned model, messages, tools and authentication fields cannot be replaced. Body limit: 64 KiB; headers follow Desktop limits. Device secure storage must accept the complete configuration.</Text>
+      <Text style={styles.note}>Custom request headers</Text>
+      <TextInput accessibilityLabel="Custom request headers JSON" style={[styles.input,{height:140,textAlignVertical:'top'}]} multiline scrollEnabled autoCapitalize="none" autoCorrect={false} maxLength={1048576} value={customHeaders} onChangeText={v=>{setCustomHeaders(v);clearCatalog();setSelectedMaterialIds([])}} placeholder='{}' editable={!busy}/>
+      <Text style={styles.note}>Custom request body</Text>
+      <TextInput accessibilityLabel="Custom request body JSON" style={[styles.input,{height:140,textAlignVertical:'top'}]} multiline scrollEnabled autoCapitalize="none" autoCorrect={false} maxLength={1048576} value={customBody} onChangeText={v=>{setCustomBody(v);clearCatalog();setSelectedMaterialIds([])}} placeholder='{}' editable={!busy}/>
+      <TextInput accessibilityLabel="Model profile name" style={styles.input} value={profileName} onChangeText={setProfileName} maxLength={80} placeholder={customizingProfile?'Name for the new copy':'Name to save this connection'} editable={!busy}/>
+      <Pressable accessibilityRole="button" disabled={busy||!profileStore||!profileName.trim()||(!customizingProfile&&(!baseUrl.trim()||!model.trim()))} style={styles.secondary} onPress={()=>changeProfile(customizingProfile?'customized-copy':'create')}><Text>{customizingProfile?'Save customized copy':'Save model profile'}</Text></Pressable>
+      {!!customizingProfile&&<><Pressable accessibilityRole="button" disabled={busy||!profileStore} style={styles.secondary} onPress={()=>changeProfile('update-customization')}><Text>Save request fields</Text></Pressable><Text style={styles.note}>Save request fields on this connection, or save a separate copy. The endpoint, model and credential are unchanged. Save or cancel before sending.</Text><Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={resetCustomization}><Text>Cancel customization</Text></Pressable></>}
+    </>}
+    {!!customizationStatus&&<Text style={styles.note}>{customizationStatus}</Text>}
+    <Pressable accessibilityRole="button" disabled={busy||!!customizingProfile||!profileStore||(selectedProfile!==null?!profileInfo:!baseUrl.trim())} style={styles.secondary} onPress={checkCatalog}><Text>Check connection / list models</Text></Pressable>
     {!!catalogStatus&&<Text style={styles.note}>{catalogStatus}</Text>}
     {catalog!==null&&catalog.length>0&&<>
       <TextInput accessibilityLabel="Filter models" style={styles.input} value={catalogFilter} onChangeText={setCatalogFilter} placeholder="Filter returned models" editable={!busy}/>
-      {selectedProfile!==null&&<Text style={styles.note}>Saved profiles are read-only here. Use an unsaved connection to choose another model.</Text>}
+      {selectedProfile!==null&&<Text style={styles.note}>To change the model, save a new connection. Request fields can be edited on the connection or in a separate copy.</Text>}
       {matchingModels.slice(0,40).map(id=>selectedProfile===null
         ? <Pressable accessibilityRole="button" key={id} disabled={busy} accessibilityState={{selected:model===id}} style={[styles.secondary,model===id&&styles.selected]} onPress={()=>{setModel(id);setSelectedMaterialIds([]);setCatalogStatus('Selected model from reachable catalog. Generation not tested.')}}><Text>{id}</Text></Pressable>
         : <Text selectable key={id} style={styles.note}>{id}</Text>)}
@@ -1006,7 +1054,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           {!scopeExpanded&&selectedImageCount>0&&<Text style={styles.note}>{selectedImageCount} image(s): original bytes and metadata sent to the chosen model. Vision support required.</Text>}
           <View style={styles.composeRow}>
     <TextInput accessibilityLabel="Direct chat prompt" onFocus={()=>setScopeExpanded(false)} style={[styles.input,styles.composeInput]} multiline value={prompt} onChangeText={setPrompt} placeholder="Write a message" editable={!busy}/>
-    <Pressable accessibilityRole="button" disabled={busy||!store||!profileStore||!materialStore||!prompt.trim()||(selectedProfile!==null?!profileInfo:!baseUrl.trim()||!model.trim())} style={styles.button} onPress={send}><Text style={styles.buttonText}>Send to model</Text></Pressable>
+    <Pressable accessibilityRole="button" disabled={busy||!!customizingProfile||!store||!profileStore||!materialStore||!prompt.trim()||(selectedProfile!==null?!profileInfo:!baseUrl.trim()||!model.trim())} style={styles.button} onPress={send}><Text style={styles.buttonText}>Send to model</Text></Pressable>
 
           </View>
         </View>}

@@ -1,6 +1,8 @@
 import { z } from 'zod'
 import type { ChatSqlite } from '../probe/direct-chat-store.ts'
 import type { DirectChatRequest } from './direct-chat.ts'
+import {modelRequestHeadersSchema,modelRequestBodySchema} from './model-request-customization.ts'
+import {checkedCustomization} from './request-customization.ts'
 
 type Connection = Omit<DirectChatRequest,'messages'|'signal'|'allowInsecureHttp'>
 type Profile = {id:string; name:string}
@@ -15,7 +17,9 @@ const connectionSchema=z.object({
   baseUrl:z.string().trim().min(1),
   model:z.string().trim().min(1).max(256),
   authentication:z.enum(['none','api-key']),
-  apiKey:z.string().min(1).optional()
+  apiKey:z.string().min(1).optional(),
+  customHeaders:modelRequestHeadersSchema.optional(),
+  customBody:modelRequestBodySchema.optional()
 }).strict()
 
 function connection(value:unknown):Connection {
@@ -33,7 +37,21 @@ function connection(value:unknown):Connection {
   }else if(c.apiKey!==undefined||(url.protocol==='http:'&&url.search)){
     throw new Error('No credentials or query parameters over unauthenticated HTTP')
   }
+  checkedCustomization(c,url.protocol)
   return c
+}
+
+// Keep the original connection bound; customization has its own upstream limits.
+// Worst-case JSON for 64 Latin-1/escaped header values plus a 64 KiB body fits
+// below this envelope limit. SecureStore remains the only payload owner.
+function serializedConnection(value:unknown):string {
+  const c=connection(value)
+  const {customHeaders,customBody,...base}=c
+  const bytes=(s:string)=>new TextEncoder().encode(s).byteLength
+  if(bytes(JSON.stringify(base))>1800)throw new Error('Base model configuration exceeds secure storage size limit')
+  const serialized=JSON.stringify(c)
+  if(bytes(serialized)>1024*1024)throw new Error('Model configuration exceeds secure storage size limit')
+  return serialized
 }
 
 const secretKey=(id:string)=>{
@@ -106,9 +124,7 @@ export async function openModelProfiles(db:ChatSqlite,secrets:ProfileSecrets){
       const key=secretKey(id)
       const title=name.trim()
       if(!title||title.length>80)throw new Error('Profile name must be 1–80 characters')
-      const serialized=JSON.stringify(connection(value))
-      // Keep each envelope bounded; no fallback to unencrypted storage.
-      if(new TextEncoder().encode(serialized).byteLength>1800)throw new Error('Model configuration exceeds secure storage size limit')
+      const serialized=serializedConnection(value)
       one(await db.runAsync("INSERT INTO model_profiles(id,name,state) VALUES(?,?,'staging')",id,title))
       try{
         await secrets.set(key,serialized)
@@ -119,6 +135,20 @@ export async function openModelProfiles(db:ChatSqlite,secrets:ProfileSecrets){
       }
       // If SQLite activation fails, the staging row survives for cleanup.
       one(await db.runAsync("UPDATE model_profiles SET state='active' WHERE id=? AND state='staging'",id))
+    },
+    async updateCustomization(id:string,fields:unknown){
+      await active(id)
+      const previous=await read(id)
+      const parsed=z.object({customHeaders:modelRequestHeadersSchema,customBody:modelRequestBodySchema}).strict().safeParse(fields)
+      if(!parsed.success)throw new Error('Invalid custom request fields')
+      const serialized=serializedConnection({...previous,...parsed.data})
+      const key=secretKey(id)
+      // Native single-item replacement; never erase the old item before writing.
+      // A native write can throw after committing. Only exact readback confirms
+      // success; an unknown outcome must not trigger a second write or rollback.
+      try{await secrets.set(key,serialized)}catch{/* verify the actual stored state */}
+      try{if(await secrets.get(key)===serialized)return}catch{/* unknown outcome */}
+      throw new Error('Model configuration update not confirmed; reopen and inspect before retrying')
     },
     async remove(id:string){
       const row=await find(id)

@@ -1,7 +1,8 @@
 import { createOpenAIModelsUrl } from './openai-endpoint.ts'
 import { DirectChatError, type DirectChatRequest } from './direct-chat.ts'
+import {checkedCustomization,mergedRequestHeaderRecord} from './request-customization.ts'
 
-type CatalogConnection=Pick<DirectChatRequest,'baseUrl'|'authentication'|'apiKey'|'signal'>
+type CatalogConnection=Pick<DirectChatRequest,'baseUrl'|'authentication'|'apiKey'|'signal'|'customHeaders'|'customBody'>
 const maxBytes=1024*1024
 const maxModels=2000
 const record=(value:unknown):value is Record<string,unknown>=>value!==null&&typeof value==='object'&&!Array.isArray(value)
@@ -20,13 +21,15 @@ export async function listModels(input:CatalogConnection,fetcher:typeof fetch=gl
   }else if(input.authentication!=='none'||input.apiKey!==undefined||(url.protocol==='http:'&&url.search)){
     throw new DirectChatError('invalid-request','No credentials or query parameters over unauthenticated HTTP')
   }
+  let requestHeaders:Record<string,string>
+  try{requestHeaders=mergedRequestHeaderRecord(checkedCustomization(input,url.protocol).customHeaders,headers)}catch{throw new DirectChatError('invalid-request','Invalid custom request fields or non-HTTPS destination')}
   let response:Response|undefined
   let reader:ReadableStreamDefaultReader<Uint8Array>|undefined
   const checkCancelled=()=>{if(input.signal?.aborted)throw new DirectChatError('cancelled','Model catalog query cancelled')}
   const invalid=()=>new DirectChatError('protocol','Invalid or unsupported model catalog response')
   try{
     checkCancelled()
-    response=await fetcher(url.toString(),{method:'GET',headers,signal:input.signal,redirect:'error'})
+    response=await fetcher(url.toString(),{method:'GET',headers:requestHeaders,signal:input.signal,redirect:'error'})
     checkCancelled()
     if(response.redirected)throw invalid()
     if(!response.ok)throw new DirectChatError('http','Model catalog endpoint returned HTTP '+response.status,response.status)

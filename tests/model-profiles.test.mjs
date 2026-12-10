@@ -103,3 +103,66 @@ test('failed deletion makes profile non-callable immediately and cleanup complet
   assert.equal(f.values.size,0)
   assert.deepEqual(await f.profiles.pending(),[])
 }))
+
+test('customized connection and explicit copy preserve original credentials and survive reopen',()=>fixture(async f=>{
+  const original={...connection,customHeaders:{'x-tenant':'fixture-original'},customBody:{temperature:0.2}}
+  await f.profiles.create('source','Source',original)
+  await f.profiles.select('source')
+  const copy={...await f.profiles.resolve('source'),customHeaders:{'x-tenant':'fixture-copy'},customBody:{temperature:0.7}}
+  await f.profiles.create('copy','Customized copy',copy)
+  await f.profiles.select('copy');await f.reopen()
+  assert.equal(await f.profiles.selected(),'copy');assert.deepEqual(await f.profiles.resolve('source'),original);assert.deepEqual(await f.profiles.resolve('copy'),copy)
+  const bytes=readFileSync(f.path).toString('utf8');for(const s of ['fixture-original','fixture-copy',connection.apiKey])assert.equal(bytes.includes(s),false)
+  await f.profiles.remove('copy');assert.deepEqual(await f.profiles.resolve('source'),original)
+}))
+
+test('reserved, insecure or oversized customization never writes a profile or replaces the original',()=>fixture(async f=>{
+  await f.profiles.create('source','Source',connection);await f.profiles.select('source')
+  for(const bad of [{...connection,customHeaders:{authorization:'secret'}},{...connection,customBody:{model:'other'}},{...connection,customBody:{metadata:'x'.repeat(32769)}},{...noauth,customBody:{temperature:0.2}},{...connection,customHeaders:null}])await assert.rejects(f.profiles.create('bad','Bad',bad))
+  assert.deepEqual(await f.profiles.list(),[{id:'source',name:'Source'}]);assert.equal(f.values.size,1);assert.equal(await f.profiles.selected(),'source');assert.deepEqual(await f.profiles.resolve('source'),connection)
+}))
+
+test('full upstream body and header bounds round trip in the same secure envelope',()=>fixture(async f=>{
+  const customBody={a:'a'.repeat(32760),b:'b'.repeat(32761)}
+  assert.equal(Buffer.byteLength(JSON.stringify(customBody)),65536)
+  const customHeaders=Object.fromEntries(Array.from({length:64},(_,i)=>['x-'+String(i).padStart(2,'0')+'a'.repeat(124),'é'.repeat(4096)]))
+  // Maximum UTF-8 header values and maximum serialized body; the existing
+  // base-connection limit remains independent.
+  const full={...connection,customBody,customHeaders}
+  await f.profiles.create('one','Full',full);await f.profiles.select('one');await f.reopen()
+  assert.deepEqual(await f.profiles.resolve('one'),full)
+  assert.equal(f.values.size,1)
+  assert.ok(Buffer.byteLength(f.values.get('model-profile.one'))>580000)
+  const bytes=readFileSync(f.path).toString('utf8');assert.equal(bytes.includes('a'.repeat(1024)),false)
+}))
+
+test('update existing customization preserves profile identity, selection, endpoint and credentials',()=>fixture(async f=>{
+  await f.profiles.create('one','Legacy',connection);await f.profiles.select('one')
+  const fields={customHeaders:{'x-tenant':'fixture-new'},customBody:{metadata:'x'.repeat(4096)}}
+  await f.profiles.updateCustomization('one',fields);await f.reopen()
+  assert.deepEqual(await f.profiles.list(),[{id:'one',name:'Legacy'}]);assert.equal(await f.profiles.selected(),'one')
+  assert.deepEqual(await f.profiles.resolve('one'),{...connection,...fields});assert.equal(f.values.size,1)
+  await f.profiles.updateCustomization('one',{customHeaders:{},customBody:{}});await f.reopen()
+  assert.deepEqual(await f.profiles.resolve('one'),{...connection,customHeaders:{},customBody:{}})
+}))
+
+test('invalid update does not write or change the original connection',()=>fixture(async f=>{
+  await f.profiles.create('one','Legacy',connection);const old=f.values.get('model-profile.one');let calls=0
+  const set=f.secrets.set;f.secrets.set=async(...args)=>{calls++;await set(...args)}
+  for(const invalid of [{customHeaders:{authorization:'bad'},customBody:{}},{customHeaders:{},customBody:{MODEL:'bad'}},{customHeaders:{},customBody:{},apiKey:'other'},{customHeaders:{},customBody:{a:'x'.repeat(32768),b:'x'.repeat(32768)}}])await assert.rejects(f.profiles.updateCustomization('one',invalid))
+  assert.equal(calls,0);assert.equal(f.values.get('model-profile.one'),old)
+}))
+
+test('secure update reports actual readback; no blind retry or rollback on ambiguous native write',()=>fixture(async f=>{
+  await f.profiles.create('one','Legacy',connection);const set=f.secrets.set;let writes=0
+  const next={customHeaders:{},customBody:{temperature:0.4}}
+  f.secrets.set=async()=>{writes++;throw new Error('fixture native error')}
+  await assert.rejects(f.profiles.updateCustomization('one',next),/not confirmed/);assert.equal(writes,1);assert.deepEqual(await f.profiles.resolve('one'),connection)
+  f.secrets.set=async(...args)=>{writes++;await set(...args);throw new Error('fixture after commit')}
+  await f.profiles.updateCustomization('one',next);assert.equal(writes,2);assert.deepEqual(await f.profiles.resolve('one'),{...connection,...next})
+  const get=f.secrets.get;let reads=0;f.secrets.get=async(...args)=>{if(++reads===2)throw new Error('fixture read unavailable');return get(...args)}
+  f.secrets.set=async(...args)=>{writes++;await set(...args)}
+  const later={customHeaders:{},customBody:{temperature:0.8}}
+  await assert.rejects(f.profiles.updateCustomization('one',later),/not confirmed/);assert.equal(writes,3)
+  f.secrets.get=get;await f.reopen();assert.deepEqual(await f.profiles.resolve('one'),{...connection,...later})
+}))

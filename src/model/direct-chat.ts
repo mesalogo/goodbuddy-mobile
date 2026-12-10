@@ -1,13 +1,16 @@
 import { createOpenAIChatCompletionsUrl } from './openai-endpoint.ts'
 import { checkedUserParts, type UserContentPart } from './image-input.ts'
 import { SseDataParser, SseFramingError } from './sse-data.ts'
+import {mergeModelRequestBody} from './model-request-customization.ts'
+import {assertTextModelRequestPolicy} from './model-request-policy.ts'
+import {checkedCustomization,mergedRequestHeaderRecord,type RequestCustomization} from './request-customization.ts'
 
 export type ChatMessage =
   | {role:'system'|'assistant'|'user';content:string}
   | {role:'user';content:readonly UserContentPart[]}
 
 /** Text and explicit inline image input; text output only. A caller owns credentials and history. */
-export type DirectChatRequest = {
+export type DirectChatRequest = RequestCustomization & {
   baseUrl: string
   model: string
   authentication: 'api-key' | 'none'
@@ -80,11 +83,14 @@ function prepare(request: DirectChatRequest): { url: URL; headers: Record<string
   } else if (request.authentication !== 'none' || request.apiKey !== undefined) {
     invalid('Invalid authentication configuration')
   }
-  return { url, headers, body: JSON.stringify({
-    model: request.model.trim(),
-    messages,
-    stream: true, n: 1
-  }) }
+  try {
+    const custom=checkedCustomization(request,url.protocol)
+    const body=mergeModelRequestBody(custom.customBody,{model:request.model.trim(),messages,stream:true,n:1})
+    // Reuse the Desktop gateway policy at this direct transport boundary.
+    // Explicit image input has already been checked; no provider capability is inferred.
+    assertTextModelRequestPolicy({protocol:'openai-chat-completions',model:request.model.trim(),supportsImageInput:messages.some(m=>Array.isArray(m.content))},body)
+    return {url,headers:mergedRequestHeaderRecord(custom.customHeaders,headers),body:JSON.stringify(body)}
+  }catch{return invalid('Invalid custom request fields, request policy or non-HTTPS destination')}
 }
 
 type Finish = Extract<DirectChatEvent, { type: 'finish' }>['reason']
