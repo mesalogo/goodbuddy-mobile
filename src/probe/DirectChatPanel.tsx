@@ -133,7 +133,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [customizingProfile,setCustomizingProfile]=useState<string|null>(null)
   const [customizationStatus,setCustomizationStatus]=useState('')
   const resetCustomization=()=>{setCustomizingProfile(null);setCustomHeaders('');setCustomBody('');setCustomizationStatus('')}
-  const unsavedConnection=()=>({baseUrl,model,protocol:modelProtocol,...(modelProtocol==='anthropic-messages'?{supportsImageInput:anthropicImages,...(maximumOutputTokens.trim()?{maximumOutputTokens:Number(maximumOutputTokens)}:{})}:{}),authentication:apiKey?'api-key' as const:'none' as const,...(apiKey?{apiKey}:{}),...parseCustomizationDraft(customHeaders,customBody,baseUrl)})
+  const unsavedConnection=()=>({baseUrl,model,protocol:modelProtocol,...(modelProtocol!=='openai-chat-completions'?{supportsImageInput:anthropicImages,...(modelProtocol==='anthropic-messages'&&maximumOutputTokens.trim()?{maximumOutputTokens:Number(maximumOutputTokens)}:{})}:{}),authentication:apiKey?'api-key' as const:'none' as const,...(apiKey?{apiKey}:{}),...parseCustomizationDraft(customHeaders,customBody,baseUrl)})
   const [catalog,setCatalog]=useState<string[]|null>(null)
   const [catalogStatus,setCatalogStatus]=useState('')
   const [catalogFilter,setCatalogFilter]=useState('')
@@ -983,7 +983,8 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       {!customizingProfile&&<Pressable accessibilityRole="button" disabled={busy||!profileInfo} style={styles.secondary} onPress={editCustomization}><Text>Edit request fields</Text></Pressable>}
     </> : <>
       <Text style={styles.note}>Model protocol</Text>
-      {(['openai-chat-completions','anthropic-messages'] as const).map(p=><Pressable key={p} accessibilityRole="button" accessibilityState={{selected:modelProtocol===p}} disabled={busy} style={[styles.secondary,modelProtocol===p&&styles.selected]} onPress={()=>{if(p===modelProtocol)return;setModelProtocol(p);setApiKey('');setSelectedMaterialIds([]);clearCatalog();setAnthropicImages(false);setMaximumOutputTokens('')}}><Text>{protocolLabel(p)}</Text></Pressable>)}
+      {(['openai-chat-completions','anthropic-messages','openai-responses'] as const).map(p=><Pressable key={p} accessibilityRole="button" accessibilityState={{selected:modelProtocol===p}} disabled={busy} style={[styles.secondary,modelProtocol===p&&styles.selected]} onPress={()=>{if(p===modelProtocol)return;setModelProtocol(p);setApiKey('');setSelectedMaterialIds([]);clearCatalog();setAnthropicImages(false);setMaximumOutputTokens('')}}><Text>{protocolLabel(p)}</Text></Pressable>)}
+      {modelProtocol==='openai-responses'&&<Pressable accessibilityRole="checkbox" accessibilityState={{checked:anthropicImages}} disabled={busy} style={[styles.secondary,anthropicImages&&styles.selected]} onPress={()=>{setAnthropicImages(v=>!v);setSelectedMaterialIds([])}}><Text>{anthropicImages?'Image input enabled':'Enable image input (only for compatible models)'}</Text></Pressable>}
       {modelProtocol==='anthropic-messages'&&<>
         <Text style={styles.note}>Maximum output tokens (required by Messages; Desktop default {defaultAnthropicMaximumOutputTokens}). This is an output limit, not a cost budget.</Text>
         <TextInput accessibilityLabel="Anthropic maximum output tokens" style={styles.input} keyboardType="number-pad" value={maximumOutputTokens} onChangeText={setMaximumOutputTokens} placeholder={String(defaultAnthropicMaximumOutputTokens)} editable={!busy}/>

@@ -21,7 +21,7 @@ const code=c=>e=>e.code===c
 
 test('legacy missing protocol defaults to Chat Completions; unknown or unimplemented protocols fail closed',()=>{
   assert.equal(effectiveProtocol(undefined),'openai-chat-completions')
-  for(const p of [null,'unknown','openai-responses','openai-images-generations','system-one'])assert.throws(()=>effectiveProtocol(p))
+  for(const p of [null,'unknown','openai-images-generations','system-one'])assert.throws(()=>effectiveProtocol(p))
   assert.deepEqual(checkedProtocolSettings({protocol:'anthropic-messages'}),{protocol:'anthropic-messages',supportsImageInput:false,maximumOutputTokens:32000})
   for(const maximumOutputTokens of [0,-1,1.2,Infinity,'1000',Number.MAX_SAFE_INTEGER+1])assert.throws(()=>checkedProtocolSettings({protocol:'anthropic-messages',maximumOutputTokens}))
   assert.equal(defaultAnthropicMaximumOutputTokens,32000)
@@ -52,7 +52,7 @@ test('Anthropic terminal reasons are explicit; interrupted, invalid and structur
 test('Anthropic cancellation and final merged request policy prevent inappropriate sends',async()=>{
   const controller=new AbortController();controller.abort()
   await assert.rejects(collect({...request,signal:controller.signal},async()=>assert.fail('cancelled request')),code('cancelled'))
-  for(const change of [{protocol:'openai-responses'},{customBody:{max_tokens:5}},{customBody:{store:true}},{customBody:{background:true}},{customHeaders:{'anthropic-version':'other'}},{maximumOutputTokens:0}])await assert.rejects(collect({...request,...change},async()=>assert.fail('invalid request')),code('invalid-request'))
+  for(const change of [{protocol:'system-one'},{customBody:{max_tokens:5}},{customBody:{store:true}},{customBody:{background:true}},{customHeaders:{'anthropic-version':'other'}},{maximumOutputTokens:0}])await assert.rejects(collect({...request,...change},async()=>assert.fail('invalid request')),code('invalid-request'))
 })
 test('Anthropic catalog uses protocol-specific auth/version and bounded response; partial catalogs not misrepresented',async()=>{
   assert.deepEqual(await listModels(request,async(url,init)=>{assert.equal(url,'https://fixture.invalid/proxy/v1/models?route=synthetic');assert.equal(init.headers['x-api-key'],'fixture-key-only');assert.equal(init.headers['anthropic-version'],'2023-06-01');assert.equal(init.headers.authorization,undefined);assert.equal(init.headers.accept,'application/json');assert.equal(init.body,undefined);return Response.json({data:[{id:'fixture-model'}],has_more:false})}),['fixture-model'])
