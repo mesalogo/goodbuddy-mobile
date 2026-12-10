@@ -10,7 +10,7 @@ import {profileReferenceSchema,type ModelSource} from '../model/model-selection.
 import {modelUsageSchema,type ModelUsage} from '../model/model-usage.ts'
 import {modelDiagnostic,modelDiagnosticSchema,type ModelDiagnostic} from '../model/model-diagnostics.ts'
 import {estimateContextInputTokens} from '../shared/portable/context-window.ts'
-import {compressionSettingsSchema,defaultCompressionSettings,compressionPlanSchema,compressionResultSchema,compressionAttemptSchema,prepareCompressedHistory,type CompressionSettings,type CompressionPlan,type CompressionResult,type CompressionAttempt,type Digest} from '../model/context-compression.ts'
+import {compressionSettingsSchema,defaultCompressionSettings,compressionPlanSchema,compressionResultSchema,compressionAttemptSchema,prepareCompressedHistory,type CompressionSettings,type CompressionPlan,type CompressionResult,type CompressionAttempt,type Digest,type SummaryProfileResolver} from '../model/context-compression.ts'
 
 export type TurnStatus = 'streaming' | 'complete' | 'failed' | 'cancelled' | 'interrupted' | 'truncated' | 'filtered'
 export type ChatTurn = { id: string; prompt: string; answer: string; reasoning: string; status: TurnStatus; error: string | null; requestContext: RequestContext | null; usage?:ModelUsage; diagnostic?:ModelDiagnostic }
@@ -252,7 +252,7 @@ export async function runStoredChat(input:{
   materials?: {store:LocalMaterials;ids:readonly string[]}; includeHistory?:boolean;
   onCommitted?: (turns:ChatTurn[])=>void
   modelSelection?:{source:ModelSource;profileId:string|null}
-  compression?:{digest:Digest;id:string;onChanged?:()=>Promise<void>|void}
+  compression?:{digest:Digest;id:string;expectedSettings?:CompressionSettings;resolveSummaryProfile?:SummaryProfileResolver;onChanged?:()=>Promise<void>|void}
 }):Promise<ChatTurn[]> {
   const {store,conversationId,id,connection,fetcher,onCommitted}=input
   const prompt=input.prompt.trim()
@@ -272,7 +272,7 @@ export async function runStoredChat(input:{
   if(connection.signal?.aborted)throw new Error('Request cancelled before preparation')
   // Atomically persist the intended input manifest with the turn, not the
   // material content itself. This is preparation evidence, not delivery proof.
-  const compressed=includeHistory?await prepareCompressedHistory({store,conversationId,history:turnHistory(prior),prompt:typeof selected.prompt==='string'?selected.prompt:prompt,connection,profileId:input.modelSelection?.profileId??null,digest:input.compression?.digest,id:input.compression?.id,fetcher,onChanged:input.compression?.onChanged,readHistory:async()=>turnHistory(await store.list(conversationId))}):{history:[]}
+  const compressed=includeHistory?await prepareCompressedHistory({store,conversationId,history:turnHistory(prior),prompt:typeof selected.prompt==='string'?selected.prompt:prompt,connection,profileId:input.modelSelection?.profileId??null,digest:input.compression?.digest,id:input.compression?.id,expectedSettings:input.compression?.expectedSettings,resolveSummaryProfile:input.compression?.resolveSummaryProfile,fetcher,onChanged:input.compression?.onChanged,readHistory:async()=>turnHistory(await store.list(conversationId))}):{history:[]}
   const history=compressed.history
   if(connection.signal?.aborted)throw new Error('Request cancelled before preparation')
   const estimatedInputTokens=typeof selected.prompt==='string'?estimateContextInputTokens({history,prompt:selected.prompt}):undefined
