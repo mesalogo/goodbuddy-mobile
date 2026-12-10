@@ -3,7 +3,7 @@ import { streamDirectChat, DirectChatError, type DirectChatRequest, type DirectC
 
 import { prepareMaterialContext,type RequestContext } from './material-context.ts'
 import type { LocalMaterials } from './local-materials.ts'
-import { createOpenAIChatCompletionsUrl } from '../model/openai-endpoint.ts'
+import { createOpenAIChatCompletionsUrl,createOpenAIResponsesUrl } from '../model/openai-endpoint.ts'
 import { createAnthropicMessagesUrl } from '../model/anthropic-endpoint.ts'
 import { effectiveProtocol } from '../model/model-protocol.ts'
 
@@ -186,7 +186,7 @@ export async function runStoredChat(input:{
     ? await prepareMaterialContext({store:input.materials.store,ids:input.materials.ids,conversationId,prompt})
     : {references:[],prompt}
   const protocol=effectiveProtocol(connection.protocol)
-  const url=protocol==='anthropic-messages'?createAnthropicMessagesUrl(connection.baseUrl):createOpenAIChatCompletionsUrl(connection.baseUrl)
+  const url=protocol==='anthropic-messages'?createAnthropicMessagesUrl(connection.baseUrl):protocol==='openai-responses'?createOpenAIResponsesUrl(connection.baseUrl):createOpenAIChatCompletionsUrl(connection.baseUrl)
   if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw new Error('Invalid model endpoint')
   if(selected.references.length && url.protocol!=='https:' && (url.search || !['127.0.0.1','localhost','[::1]'].includes(url.hostname)))
     throw new Error('Selected materials require HTTPS except loopback development endpoints')

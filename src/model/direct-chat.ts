@@ -1,4 +1,4 @@
-import { createOpenAIChatCompletionsUrl } from './openai-endpoint.ts'
+import { createOpenAIChatCompletionsUrl,createOpenAIResponsesUrl } from './openai-endpoint.ts'
 import {createAnthropicMessagesUrl} from './anthropic-endpoint.ts'
 import {checkedProtocolSettings,type ProtocolSettings} from './model-protocol.ts'
 import { checkedUserParts, type UserContentPart } from './image-input.ts'
@@ -56,12 +56,13 @@ function protocol(message: string): never {
 }
 
 /** Reject credentials in URLs and prevent an accidental cleartext API key. */
-function prepare(request: DirectChatRequest): { url: URL; headers: Record<string, string>; body: string; anthropic:boolean } {
+function prepare(request: DirectChatRequest): { url: URL; headers: Record<string, string>; body: string; anthropic:boolean; responses:boolean } {
   let url: URL
   let config:ReturnType<typeof checkedProtocolSettings>
   try {config=checkedProtocolSettings(request)}catch{return invalid('Unsupported model protocol or settings')}
   const anthropic=config.protocol==='anthropic-messages'
-  try { url = anthropic?createAnthropicMessagesUrl(request.baseUrl):createOpenAIChatCompletionsUrl(request.baseUrl) }
+  const responses=config.protocol==='openai-responses'
+  try { url = anthropic?createAnthropicMessagesUrl(request.baseUrl):responses?createOpenAIResponsesUrl(request.baseUrl):createOpenAIChatCompletionsUrl(request.baseUrl) }
   catch { return invalid('Invalid model API base URL') }
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) {
     invalid('Use an HTTP(S) model API URL without embedded credentials')
@@ -100,11 +101,14 @@ function prepare(request: DirectChatRequest): { url: URL; headers: Record<string
       if(!match)return invalid('Invalid inline image input')
       return {type:'image',source:{type:'base64',media_type:match[1],data:match[2]}}
     })}))
-    const runtimeBody=anthropic?{model:request.model.trim(),messages:anthropicMessages(),...(system?{system}:{}),stream:true,max_tokens:config.maximumOutputTokens}:{model:request.model.trim(),messages,stream:true,n:1}
-    if(anthropic&&!runtimeBody.messages.length)return invalid('Anthropic Messages requires a user or assistant message')
+    const responsesInput=()=>messages.filter(m=>m.role!=='system').map(m=>({role:m.role,content:typeof m.content==='string'?m.content:m.content.map((part:UserContentPart)=>part.type==='text'?{type:'input_text',text:part.text}:{type:'input_image',image_url:part.image_url.url})}))
+    const runtimeBody=responses?{model:request.model.trim(),input:responsesInput(),...(system?{instructions:system}:{}),stream:true}:anthropic?{model:request.model.trim(),messages:anthropicMessages(),...(system?{system}:{}),stream:true,max_tokens:config.maximumOutputTokens}:{model:request.model.trim(),messages,stream:true,n:1}
+    if((anthropic||responses)&&!messages.some(m=>m.role!=='system'))return invalid('A user or assistant message is required')
     const body=mergeModelRequestBody(custom.customBody,runtimeBody)
     assertTextModelRequestPolicy({protocol:config.protocol,model:request.model.trim(),supportsImageInput:config.supportsImageInput&&messages.some(m=>Array.isArray(m.content))},body)
-    return {url,headers:mergedRequestHeaderRecord(custom.customHeaders,headers),body:JSON.stringify(body),anthropic}
+    // Responses defaults may retain provider state; Mobile owns and explicitly replays history.
+    if(responses){body.store=false;body.background=false}
+    return {url,headers:mergedRequestHeaderRecord(custom.customHeaders,headers),body:JSON.stringify(body),anthropic,responses}
   }catch{return invalid('Invalid custom request fields, request policy or non-HTTPS destination')}
 }
 
@@ -195,8 +199,70 @@ class AnthropicTextStream {
   }
 }
 
+/** Desktop Responses text/reasoning event semantics, adapted to explicit Mobile terminal states. */
+class ResponsesTextStream {
+  private answer=''
+  private reasoning=''
+  private refusalSeen=false
+  read(data:string):{events:DirectChatEvent[];terminal:boolean}{
+    let value:unknown
+    try{value=JSON.parse(data)}catch{return protocol('Invalid JSON in Responses stream')}
+    if(!isRecord(value)||typeof value.type!=='string')return protocol('Invalid Responses stream event')
+    const type=value.type, events:DirectChatEvent[]=[]
+    const unsupported=()=>{throw new DirectChatError('unsupported-output','This text adapter does not handle structured Responses output')}
+    const emit=(kind:'text'|'reasoning',delta:unknown)=>{
+      if(typeof delta!=='string')return protocol('Invalid Responses text delta')
+      if(delta){if(kind==='text')this.answer+=delta;else this.reasoning+=delta;events.push({type:kind,delta})}
+    }
+    if(type==='error'||value.error!=null||type==='response.failed')throw new DirectChatError('provider-error','Model provider returned a stream error')
+    if(type==='response.output_text.delta')emit('text',value.delta)
+    else if(type==='response.reasoning_summary_text.delta'||type==='response.reasoning_text.delta')emit('reasoning',value.delta)
+    else if(type==='response.refusal.delta'||type==='response.refusal.done'){
+      const refusal=type==='response.refusal.delta'?value.delta:value.refusal
+      if(typeof refusal!=='string')return protocol('Invalid Responses refusal')
+      this.refusalSeen=true
+    }else if(type==='response.output_item.added'||type==='response.output_item.done'){
+      if(!isRecord(value.item)||!['message','reasoning'].includes(String(value.item.type)))return unsupported()
+    }else if(type==='response.content_part.added'||type==='response.content_part.done'){
+      if(!isRecord(value.part)||!['output_text','refusal'].includes(String(value.part.type)))return unsupported()
+    }else if(type==='response.completed'||type==='response.incomplete'){
+      const r=value.response
+      if(!isRecord(r)||r.status!==(type==='response.completed'?'completed':'incomplete')||!Array.isArray(r.output))return protocol('Invalid Responses terminal payload')
+      let text='',summary='',refused=false,hasSummary=false
+      for(const item of r.output){
+        if(!isRecord(item))return protocol('Invalid Responses output')
+        if(item.type==='message'){
+          if(item.role!=='assistant'||!Array.isArray(item.content))return protocol('Invalid Responses message')
+          for(const part of item.content){
+            if(!isRecord(part))return protocol('Invalid Responses content')
+            if(part.type==='output_text'&&typeof part.text==='string')text+=part.text
+            else if(part.type==='refusal'&&typeof part.refusal==='string')refused=true
+            else return unsupported()
+          }
+        }else if(item.type==='reasoning'){
+          if(item.summary!==undefined){if(!Array.isArray(item.summary))return protocol('Invalid Responses summary');for(const part of item.summary){if(!isRecord(part)||part.type!=='summary_text'||typeof part.text!=='string')return protocol('Invalid Responses summary');hasSummary=true;summary+=part.text}}
+        }else return unsupported()
+      }
+      if(this.refusalSeen&&!refused)return protocol('Responses refusal missing from terminal result')
+      if(!text.startsWith(this.answer))return protocol('Responses streamed text differs from terminal result')
+      emit('text',text.slice(this.answer.length))
+      if(hasSummary){if(!summary.startsWith(this.reasoning))return protocol('Responses streamed reasoning differs from terminal result');emit('reasoning',summary.slice(this.reasoning.length))}
+      let reason:Finish='stop'
+      if(type==='response.incomplete'){
+        const details=r.incomplete_details
+        if(!isRecord(details))return protocol('Missing Responses incomplete reason')
+        if(details.reason==='max_output_tokens')reason='length'
+        else if(details.reason==='content_filter')reason='content_filter'
+        else return unsupported()
+      }else if(refused)reason='content_filter'
+      events.push({type:'finish',reason});return {events,terminal:true}
+    }else if(!['response.created','response.in_progress','response.output_text.done','response.reasoning_summary_part.added','response.reasoning_summary_part.done','response.reasoning_summary_text.done','response.reasoning_text.done'].includes(type))return unsupported()
+    return {events,terminal:false}
+  }
+}
+
 /**
- * Foreground Chat Completions / Anthropic Messages text output stream. Inject the platform fetch adapter.
+ * Foreground Chat Completions / Anthropic Messages / Responses text output stream. Inject the platform fetch adapter.
  * Explicit finish reason and the protocol-specific terminal event are required.
  * No retry, durable run ownership, tool execution or persistence is implied.
  */
@@ -204,7 +270,7 @@ export async function* streamDirectChat(
   request: DirectChatRequest,
   fetcher: typeof fetch = globalThis.fetch
 ): AsyncGenerator<DirectChatEvent, void, void> {
-  const {url, headers, body, anthropic} = prepare(request)
+  const {url, headers, body, anthropic,responses} = prepare(request)
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
   let response: Response | undefined
   try {
@@ -218,7 +284,7 @@ export async function* streamDirectChat(
     const decoder = new TextDecoder('utf-8', {fatal: true})
     const parser = new SseDataParser()
     let finish: Finish | undefined
-    const anthropicStream=anthropic?new AnthropicTextStream():undefined
+    const protocolStream=anthropic?new AnthropicTextStream():responses?new ResponsesTextStream():undefined
     while (true) {
       const {value, done} = await reader.read()
       if (request.signal?.aborted) throw new DirectChatError('cancelled', 'Model request cancelled')
@@ -227,8 +293,8 @@ export async function* streamDirectChat(
       catch { return protocol('Invalid UTF-8 in model stream') }
       for (const data of parser.push(decoded)) {
         if (request.signal?.aborted) throw new DirectChatError('cancelled', 'Model request cancelled')
-        if(anthropicStream){
-          const result=anthropicStream.read(data)
+        if(protocolStream){
+          const result=protocolStream.read(data)
           for(const event of result.events){if(request.signal?.aborted)throw new DirectChatError('cancelled','Model request cancelled');yield event}
           if(result.terminal)return
           continue

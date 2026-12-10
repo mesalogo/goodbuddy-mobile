@@ -172,6 +172,10 @@ test('legacy connection stays byte-identical and new Anthropic profiles persist 
   const anthropic={...connection,protocol:'anthropic-messages',maximumOutputTokens:4096,supportsImageInput:true,customHeaders:{'x-tenant':'fixture'},customBody:{temperature:0.3}}
   await f.profiles.create('anthropic','Messages',anthropic);await f.profiles.select('anthropic');await f.reopen();assert.deepEqual(await f.profiles.resolve('anthropic'),anthropic);assert.equal(await f.profiles.selected(),'anthropic');assert.deepEqual(await f.profiles.resolve('legacy'),connection);assert.equal(f.values.get('model-profile.legacy'),old)
   await f.profiles.updateCustomization('anthropic',{customHeaders:{},customBody:{temperature:0.1}});await f.reopen();assert.deepEqual(await f.profiles.resolve('anthropic'),{...anthropic,customHeaders:{},customBody:{temperature:0.1}})
-  for(const bad of [{protocol:'openai-responses'},{protocol:null},{protocol:'anthropic-messages',maximumOutputTokens:0},{protocol:'openai-chat-completions',maximumOutputTokens:128}])await assert.rejects(f.profiles.create('bad','Bad',{...connection,...bad}))
+  for(const bad of [{protocol:'system-one'},{protocol:null},{protocol:'anthropic-messages',maximumOutputTokens:0},{protocol:'openai-chat-completions',maximumOutputTokens:128}])await assert.rejects(f.profiles.create('bad','Bad',{...connection,...bad}))
   assert.equal((await f.profiles.list()).length,2)
+}))
+
+test('Responses profile persists separately with explicit image capability and legacy unchanged',()=>fixture(async f=>{
+ await f.profiles.create('legacy','Legacy',connection);const old=f.values.get('model-profile.legacy');const r={...connection,protocol:'openai-responses',supportsImageInput:true};await f.profiles.create('responses','Responses',r);await f.profiles.select('responses');await f.reopen();assert.deepEqual(await f.profiles.resolve('responses'),r);assert.equal(await f.profiles.selected(),'responses');assert.equal(f.values.get('model-profile.legacy'),old)
 }))
