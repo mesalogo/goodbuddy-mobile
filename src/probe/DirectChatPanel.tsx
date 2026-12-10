@@ -15,6 +15,7 @@ import { listModels } from '../model/model-catalog'
 import { DirectChatError } from '../model/direct-chat'
 import { parseCustomizationDraft } from '../model/request-customization'
 import {usageLabel} from '../model/model-usage'
+import {defaultCompressionSettings,compressionSettingsSchema,prepareCompressedHistory} from '../model/context-compression'
 import {estimateContextInputTokens} from '../shared/portable/context-window'
 import { protocolLabel, defaultAnthropicMaximumOutputTokens, type SupportedTextProtocol } from '../model/model-protocol'
 import { MarkdownAnswer } from './MarkdownAnswer'
@@ -51,8 +52,9 @@ async function readVoiceCache(uri:string,token:string){
 }
 
 const fetcher: typeof fetch = (url,init) => expoFetch(String(url),init)
+const digestHistory=(value:string)=>Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256,value)
 
-type Page='incoming'|'projects'|'matters'|'conversations'|'chat'|'materials'|'models'|'diagnostics'
+type Page='context'|'incoming'|'projects'|'matters'|'conversations'|'chat'|'materials'|'models'|'diagnostics'
 const pages: {id:Page;label:string}[]=[
   {id:'conversations',label:'Chats'},{id:'chat',label:'Chat'},{id:'materials',label:'Materials'},{id:'models',label:'Models'}
 ]
@@ -180,6 +182,23 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [materials,setMaterials]=useState<MaterialRow[]>([])
   const [selectedMaterialIds,setSelectedMaterialIds]=useState<string[]>([])
   const [includeHistory,setIncludeHistory]=useState(true)
+  const [compressionRevision,setCompressionRevision]=useState(0)
+  const [compressionRead,setCompressionRead]=useState<{conversationId:string;value:Awaited<ReturnType<ChatStore['compressionState']>>}|null>(null)
+  const compressionState=compressionRead?.conversationId===conversationId?compressionRead.value:null
+  const [compressionEnabled,setCompressionEnabled]=useState(false)
+  const [compressionTrigger,setCompressionTrigger]=useState(String(defaultCompressionSettings.triggerTokens))
+  const [compressionRecent,setCompressionRecent]=useState(String(defaultCompressionSettings.recentRawTokens))
+  const [compressionStatus,setCompressionStatus]=useState('')
+  useEffect(()=>{
+    let alive=true
+    if(!store||!conversationId){setCompressionRead(null);return}
+    void store.compressionState(conversationId).then(value=>{
+      if(alive){setCompressionRead({conversationId,value});setCompressionEnabled(value.settings.enabled);setCompressionTrigger(String(value.settings.triggerTokens));setCompressionRecent(String(value.settings.recentRawTokens))}
+    }).catch(()=>{if(alive){setCompressionRead(null);setCompressionStatus('Unable to read saved context state. Reopen storage before sending.')}})
+    return ()=>{alive=false}
+  },[store,conversationId,compressionRevision])
+  useEffect(()=>{setCompressionStatus('')},[conversationId])
+
   const selectedMaterials=materials.filter(row=>selectedMaterialIds.includes(row.id))
   const selectedBytes=selectedMaterials.reduce((sum,row)=>sum+row.size,0)
   const selectedImageCount=selectedMaterials.filter(row=>isImageMime(row.mimeType)).length
@@ -786,6 +805,36 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     }
     setSelectedMaterialIds(ids=>[...ids,row.id]);setMaterialStatus('')
   }
+  const changeCompression=(action:'save'|'clear'|'compact')=>{
+    if(!store||!profileStore||!conversationId||!compressionState||active.current||reopening.current||busy||customizingProfile)return
+    if(action==='compact'&&(!selection||!connectionReady||!includeHistory))return
+    const controller=new AbortController()
+    if(action==='compact')active.current=controller
+    else reopening.current=true
+    setBusy(true);setError('');setCompressionStatus('')
+    const changed=()=>{if(mounted.current)setCompressionRevision(v=>v+1)}
+    const run=(async()=>{
+      if(action==='save'){
+        const settings=compressionSettingsSchema.parse({enabled:compressionEnabled,triggerTokens:Number(compressionTrigger),recentRawTokens:Number(compressionRecent)})
+        await store.setCompressionSettings(conversationId,settings)
+        if(JSON.stringify((await store.compressionState(conversationId)).settings)!==JSON.stringify(settings))throw new Error('Settings not confirmed')
+        if(mounted.current)setCompressionStatus('Compression settings saved.')
+      }else if(action==='clear'){
+        await store.clearCompression(conversationId)
+        if(mounted.current)setCompressionStatus('Summary retired. Next history-enabled send uses full history unless automatic compression is enabled.')
+      }else{
+        const fresh=await verifyScopedSelection(store,profileStore,conversationId,selection!)
+        const connection=fresh.connection??unsavedConnection()
+        const readHistory=async()=>turnHistory(await store.list(conversationId))
+        const previous=(await store.compressionState(conversationId)).active?.id
+        const result=await prepareCompressedHistory({store,conversationId,history:await readHistory(),prompt:'',connection:{...connection,signal:controller.signal},profileId:fresh.choice.profileId,digest:digestHistory,id:Crypto.randomUUID(),force:true,fetcher,readHistory,onChanged:changed})
+        if(mounted.current)setCompressionStatus(result.summaryId&&result.summaryId!==previous?'Context summary saved and verified. Original history retained.':'No additional eligible earlier turns to compress. Existing history retained.')
+      }
+    })().catch(error=>{
+      if(mounted.current)setCompressionStatus(error instanceof Error&&/^(Context compression|Saved context summary|Context summary adoption)/u.test(error.message)?error.message:'Context change was not confirmed. Review saved settings, history and model connection.')
+    }).finally(()=>{active.current=null;reopening.current=false;pending.current=null;changed();if(mounted.current)setBusy(false)})
+    pending.current=run
+  }
   const send=()=>{
     if(!store||!profileStore||!materialStore||!conversationId||active.current||reopening.current||customizingProfile||!prompt.trim()||!connectionReady||!selection)return
     const controller=new AbortController()
@@ -808,11 +857,12 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         store,conversationId,id:Crypto.randomUUID(),prompt:text,
         connection:{...connection,signal:controller.signal},
         materials:{store:materialStore,ids:selectedMaterialIds},includeHistory,modelSelection:{source:fresh.choice.source,profileId:fresh.choice.profileId},
+        compression:{digest:digestHistory,id:Crypto.randomUUID(),onChanged:()=>{if(mounted.current)setCompressionRevision(v=>v+1)}},
         fetcher,onCommitted:rows=>{if(mounted.current)setTurns(rows)}
       })
       const list=await store.conversations()
       if(mounted.current)setConversations(list)
-    })().catch(error=>{if(mounted.current){setError(error instanceof Error&&['Model destination changed','Model selection requires repair'].includes(error.message)?'Model destination changed or is unavailable. Review the active connection and send again.':'Chat preparation failed. Check model configuration, selected file format, size and integrity; reopen storage if needed.');setPrompt(text);setSelectedMaterialIds(selectedMaterialIds)}})
+    })().catch(error=>{if(mounted.current){setError(error instanceof Error&&['Model destination changed','Model selection requires repair'].includes(error.message)?'Model destination changed or is unavailable. Review the active connection and send again.':error instanceof Error&&/^(Context compression|Saved context summary|Context summary adoption)/u.test(error.message)?error.message:'Chat preparation failed. Check model configuration, selected file format, size and integrity; reopen storage if needed.');setPrompt(text);setSelectedMaterialIds(selectedMaterialIds)}})
       .finally(()=>{active.current=null;pending.current=null;if(mounted.current)setBusy(false)})
     pending.current=run
   }
@@ -1099,6 +1149,44 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       {matchingModels.length===0&&<Text style={styles.note}>No matching models.</Text>}
     </>}
           </>}
+          {page==='context'&&<>
+            <Text style={styles.heading}>Conversation context compression</Text>
+            <Text style={styles.note}>{destination}</Text>
+            <Text style={styles.note}>Earlier history is sent to the current model in a separate text-only summary request. This can consume additional tokens. Original messages remain on this device. Latest raw turns stay in the conversation. History off excludes both raw history and summaries.</Text>
+            {compressionState?<>
+              <Pressable accessibilityRole="checkbox" accessibilityLabel="Automatic context compression" accessibilityState={{checked:compressionEnabled}} disabled={busy} style={[styles.secondary,compressionEnabled&&styles.selected]} onPress={()=>setCompressionEnabled(v=>!v)}><Text>{compressionEnabled?'Automatic compression enabled (save settings)':'Automatic compression disabled'}</Text></Pressable>
+              <Text style={styles.note}>Trigger tokens (minimum 8000)</Text>
+              <TextInput accessibilityLabel="Compression trigger tokens" style={styles.input} keyboardType="number-pad" value={compressionTrigger} onChangeText={setCompressionTrigger} editable={!busy}/>
+              <Text style={styles.note}>Recent raw tokens (minimum 4000, below trigger)</Text>
+              <TextInput accessibilityLabel="Recent raw tokens" style={styles.input} keyboardType="number-pad" value={compressionRecent} onChangeText={setCompressionRecent} editable={!busy}/>
+              <Pressable accessibilityRole="button" style={styles.secondary} disabled={busy} onPress={()=>changeCompression('save')}><Text>Save compression settings</Text></Pressable>
+              <Text style={styles.note}>Saved automatic mode: {compressionState.settings.enabled?'enabled':'disabled'} · trigger {compressionState.settings.triggerTokens} · recent {compressionState.settings.recentRawTokens}</Text>
+              <Pressable accessibilityRole="button" disabled={busy||!connectionReady||!includeHistory||turns.length<2} style={styles.secondary} onPress={()=>changeCompression('compact')}><Text>Compress earlier history now</Text></Pressable>
+              {!includeHistory&&<Text style={styles.note}>Enable conversation history before compressing.</Text>}
+              {compressionState.active?.result?<>
+                <Text style={styles.heading}>Active context summary</Text>
+                <Text selectable style={styles.note}>Covered messages: {compressionState.active.plan.coveredMessageCount} · source {compressionState.active.plan.origin} · {compressionState.active.plan.model} · {compressionState.active.plan.protocol}</Text>
+                <Text style={styles.note}>Estimated tokens: {compressionState.active.plan.estimatedBeforeTokens} → {compressionState.active.result.estimatedAfterTokens}</Text>
+                <Text selectable>{compressionState.active.result.summary}</Text>
+                <Text style={styles.note}>Summary is historical data, not a system instruction. Source range and digest are checked again before reuse.</Text>
+                <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>changeCompression('clear')}><Text>Retire saved summary</Text></Pressable>
+              </>:<Text style={styles.note}>No active context summary</Text>}
+              {compressionState.receipts.length>1&&<>
+                <Text style={styles.heading}>Recent summary calls (up to 20)</Text>
+                {compressionState.receipts.map(r=><View key={r.id} style={{gap:3}}>
+                  <Text selectable style={styles.note}>{r.id} · {r.state}{r.retired?' · retired':''} · {r.plan.model} · {r.plan.coveredMessageCount} covered messages</Text>
+                  <Text selectable style={styles.note}>{r.usage?usageLabel(r.usage):'Usage not reported'}{r.state!=='complete'?' (final not confirmed)':''}</Text>
+                </View>)}
+              </>}
+              {compressionState.latest&&<>
+                <Text style={styles.note}>Last compression: {compressionState.latest.state}{compressionState.latest.retired?' · retired':''}</Text>
+                <Text style={styles.note}>Summary call usage: {compressionState.latest.usage?usageLabel(compressionState.latest.usage):'not reported'}{compressionState.latest.state!=='complete'?' (final not confirmed)':''}</Text>
+                {compressionState.latest.diagnostic&&<Text style={styles.note}>Summary failure: {compressionState.latest.diagnostic.code}{compressionState.latest.diagnostic.httpStatus?' · HTTP '+compressionState.latest.diagnostic.httpStatus:''}</Text>}
+              </>}
+            </>:<Text style={styles.note}>Reading context state…</Text>}
+            {!!compressionStatus&&<Text style={styles.note}>{compressionStatus}</Text>}
+            <Pressable accessibilityRole="button" style={styles.secondary} onPress={()=>navigate('chat')}><Text>Back to chat</Text></Pressable>
+          </>}
           {page==='diagnostics'&&<>
             <Text style={styles.heading}>Local workspace storage</Text>
             <Pressable accessibilityRole="button" disabled={busy||!store} style={styles.secondary} onPress={reopen}><Text>Close + reopen chat storage</Text></Pressable>
@@ -1115,6 +1203,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       <Text style={styles.heading}>Assistant</Text>
       {t.requestContext&&<View style={{gap:3}}>
         <Text selectable style={styles.note}>Prepared request: {t.requestContext.origin} · {t.requestContext.model}{t.requestContext.protocol?' · '+t.requestContext.protocol:''}{t.requestContext.modelSelection?' · '+t.requestContext.modelSelection.source:''} · {t.requestContext.includeHistory?'with history':'current message only'}</Text>
+        {t.requestContext.compression&&<Text style={styles.note}>Context summary used: {t.requestContext.compression.coveredMessageCount} covered messages</Text>}
         <Text style={styles.note}>Prepared materials: {t.requestContext.materials.length} (not delivery proof)</Text>
         {t.requestContext.materials.map(ref=><Text key={ref.id} selectable style={styles.note}>{ref.name} · {ref.mimeType} · {ref.size} bytes · SHA-256 {ref.sha256}</Text>)}
       </View>}
@@ -1137,6 +1226,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           </Pressable>
           <View style={styles.scopeRow}>
             <Pressable accessibilityRole="button" accessibilityLabel="Choose materials" style={styles.smallButton} onPress={()=>navigate('materials')}><Text style={styles.navText}>Materials · {selectedMaterialIds.length}</Text></Pressable>
+            <Pressable accessibilityRole="button" accessibilityLabel="Context compression" style={styles.smallButton} onPress={()=>navigate('context')}><Text style={styles.navText}>Context</Text></Pressable>
             <Pressable accessibilityRole="button" accessibilityLabel="Request scope" accessibilityState={{expanded:scopeExpanded}} style={styles.smallButton} onPress={()=>setScopeExpanded(value=>!value)}><Text style={styles.navText}>{includeHistory?'History on':'History off'} · {scopeExpanded?'Less':'Scope'}</Text></Pressable>
             <Pressable accessibilityRole="button" accessibilityLabel="Latest message" style={styles.smallButton} onPress={()=>{followLatest.current=true;scroll.current?.scrollToEnd({animated:true})}}><Text style={styles.navText}>Latest</Text></Pressable>
           </View>
@@ -1146,11 +1236,13 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     {selectedMaterials.map(row=><Text key={row.id} style={styles.note}>{row.name} · {row.size} bytes</Text>)}
     {!!selectedMaterialIds.length&&<Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>setSelectedMaterialIds([])}><Text>Clear selected materials</Text></Pressable>}
     <Pressable accessibilityRole="checkbox" accessibilityLabel="Include conversation history" accessibilityState={{checked:includeHistory}} disabled={busy} style={[styles.secondary,includeHistory&&styles.selected]} onPress={()=>setIncludeHistory(value=>!value)}><Text>{includeHistory?'Include conversation history':'Current message only (no history)'}</Text></Pressable>
+
     <Text style={styles.note}>Earlier messages and answers may quote material content. Turn off history to omit those messages. Sending gives the chosen model service the selected data; its retention policy applies.</Text>
           </ScrollView>}
           {!scopeExpanded&&<Text style={styles.note}>{selectedMaterialIds.length} selected file(s) · {selectedBytes} bytes. {includeHistory?'Prior messages may contain material excerpts.':'No prior messages sent.'}</Text>}
           {!scopeExpanded&&selectedImageCount>0&&<Text style={styles.note}>{selectedImageCount} image(s): original bytes and metadata sent to the chosen model. Vision support required.</Text>}
-          {roughInput!==undefined&&<Text style={styles.note}>Estimated text input: {roughInput} tokens{configuredWindow!==undefined?' / configured '+configuredWindow:''}{configuredWindow!==undefined&&roughInput>=configuredWindow?' · may exceed configured window; turn off history or shorten the request.':''}</Text>}
+          {includeHistory&&compressionState?.active&&<Text style={styles.note}>Saved context summary · {compressionState.active.plan.coveredMessageCount} covered messages</Text>}
+          {roughInput!==undefined&&<Text style={styles.note}>{includeHistory&&compressionState?.active?'Uncompressed estimate:':'Estimated text input:'} {roughInput} tokens{configuredWindow!==undefined?' / configured '+configuredWindow:''}{configuredWindow!==undefined&&roughInput>=configuredWindow?' · may exceed configured window; turn off history or shorten the request.':''}</Text>}
           <View style={styles.composeRow}>
     <TextInput accessibilityLabel="Direct chat prompt" onFocus={()=>setScopeExpanded(false)} style={[styles.input,styles.composeInput]} multiline value={prompt} onChangeText={setPrompt} placeholder="Write a message" editable={!busy}/>
     <Pressable accessibilityRole="button" disabled={busy||!!customizingProfile||!store||!profileStore||!materialStore||!prompt.trim()||!connectionReady} style={styles.button} onPress={send}><Text style={styles.buttonText}>Send to model</Text></Pressable>
