@@ -10,6 +10,7 @@ import {profileReferenceSchema,type ModelSource} from '../model/model-selection.
 import {modelUsageSchema,type ModelUsage} from '../model/model-usage.ts'
 import {modelDiagnostic,modelDiagnosticSchema,type ModelDiagnostic} from '../model/model-diagnostics.ts'
 import {estimateContextInputTokens} from '../shared/portable/context-window.ts'
+import {compressionSettingsSchema,defaultCompressionSettings,compressionPlanSchema,compressionResultSchema,compressionAttemptSchema,prepareCompressedHistory,type CompressionSettings,type CompressionPlan,type CompressionResult,type CompressionAttempt,type Digest} from '../model/context-compression.ts'
 
 export type TurnStatus = 'streaming' | 'complete' | 'failed' | 'cancelled' | 'interrupted' | 'truncated' | 'filtered'
 export type ChatTurn = { id: string; prompt: string; answer: string; reasoning: string; status: TurnStatus; error: string | null; requestContext: RequestContext | null; usage?:ModelUsage; diagnostic?:ModelDiagnostic }
@@ -65,6 +66,18 @@ export async function openChatStore(db: ChatSqlite) {
     CREATE INDEX IF NOT EXISTS direct_chat_turn_order ON direct_chat_turns(conversation_id,sequence);
     CREATE UNIQUE INDEX IF NOT EXISTS direct_chat_one_active
       ON direct_chat_turns(conversation_id) WHERE status = 'streaming';
+    CREATE TABLE IF NOT EXISTS conversation_compression_settings (
+      conversation_id TEXT PRIMARY KEY REFERENCES direct_chat_conversations(id), settings TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS conversation_compressions (
+      sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+      id TEXT NOT NULL UNIQUE, conversation_id TEXT NOT NULL REFERENCES direct_chat_conversations(id),
+      state TEXT NOT NULL CHECK(state IN ('streaming','complete','failed','cancelled','interrupted')),
+      plan TEXT NOT NULL, result TEXT, usage TEXT, diagnostic TEXT, retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1))
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS one_active_compression ON conversation_compressions(conversation_id) WHERE state='streaming';
+    CREATE INDEX IF NOT EXISTS compression_order ON conversation_compressions(conversation_id,sequence);
+
   `)
   // A single foreground owner initializes the store. Existing turns retain NULL.
   const columns=await db.getAllAsync<{name:string}>('PRAGMA table_info(direct_chat_turns)')
@@ -100,7 +113,40 @@ export async function openChatStore(db: ChatSqlite) {
   const projectChange=(result:{changes:number})=>{
     if(result.changes!==1)throw new Error('Project or conversation is unavailable, or target project is archived')
   }
+  const compressionState=async(conversationId:string)=>{
+    const settings=(await db.getAllAsync<{settings:string}>('SELECT settings FROM conversation_compression_settings WHERE conversation_id=?',conversationId))[0]
+    type Row={id:string;state:string;plan:string;result:string|null;usage:string|null;diagnostic:string|null;retired:number}
+    const decode=(r:Row|undefined):CompressionAttempt|null=>r?compressionAttemptSchema.parse({...r,plan:JSON.parse(r.plan),result:r.result===null?null:JSON.parse(r.result),usage:r.usage===null?null:JSON.parse(r.usage),diagnostic:r.diagnostic===null?null:JSON.parse(r.diagnostic),retired:r.retired===1}):null
+    const fields='id,state,plan,result,usage,diagnostic,retired'
+    const latest=decode((await db.getAllAsync<Row>('SELECT '+fields+' FROM conversation_compressions WHERE conversation_id=? ORDER BY sequence DESC LIMIT 1',conversationId))[0])
+    const active=decode((await db.getAllAsync<Row>('SELECT '+fields+" FROM conversation_compressions WHERE conversation_id=? AND state='complete' AND retired=0 ORDER BY sequence DESC LIMIT 1",conversationId))[0])
+    const receipts=(await db.getAllAsync<Row>('SELECT '+fields+' FROM conversation_compressions WHERE conversation_id=? ORDER BY sequence DESC LIMIT 20',conversationId)).map(r=>decode(r)!)
+    return {settings:settings?compressionSettingsSchema.parse(JSON.parse(settings.settings)):{...defaultCompressionSettings},latest,active,receipts}
+  }
   return {
+    compressionState,
+    async setCompressionSettings(conversationId:string,settings:CompressionSettings){
+      requireChange(await db.runAsync(`INSERT INTO conversation_compression_settings(conversation_id,settings)
+        SELECT id,? FROM direct_chat_conversations WHERE id=? AND NOT EXISTS(SELECT 1 FROM conversation_compressions WHERE conversation_id=? AND state='streaming')
+        ON CONFLICT(conversation_id) DO UPDATE SET settings=excluded.settings`,JSON.stringify(compressionSettingsSchema.parse(settings)),conversationId,conversationId))
+    },
+    async clearCompression(conversationId:string){
+      if((await compressionState(conversationId)).latest?.state==='streaming')throw new Error('Compression is active')
+      // Retire prior summaries without deleting either source messages or receipts.
+      await db.runAsync("UPDATE conversation_compressions SET retired=1 WHERE conversation_id=? AND state='complete' AND NOT EXISTS(SELECT 1 FROM conversation_compressions WHERE conversation_id=? AND state='streaming')",conversationId,conversationId)
+      if((await compressionState(conversationId)).active)throw new Error('Summary retirement not confirmed')
+    },
+    async beginCompression(conversationId:string,id:string,plan:CompressionPlan){
+      requireChange(await db.runAsync(`INSERT INTO conversation_compressions(id,conversation_id,state,plan)
+        SELECT ?,id,'streaming',? FROM direct_chat_conversations WHERE id=? AND NOT EXISTS(SELECT 1 FROM direct_chat_turns WHERE conversation_id=? AND status='streaming')`,id,JSON.stringify(compressionPlanSchema.parse(plan)),conversationId,conversationId))
+    },
+    async recordCompressionUsage(conversationId:string,id:string,usage:ModelUsage){
+      requireChange(await db.runAsync("UPDATE conversation_compressions SET usage=? WHERE conversation_id=? AND id=? AND state='streaming'",JSON.stringify(modelUsageSchema.parse(usage)),conversationId,id))
+    },
+    async finishCompression(conversationId:string,id:string,state:'complete'|'failed'|'cancelled'|'interrupted',result:CompressionResult|null,diagnostic:ModelDiagnostic|null){
+      if((state==='complete')!==!!result||(state==='complete')===!!diagnostic)throw new Error('Invalid compression terminal')
+      requireChange(await db.runAsync("UPDATE conversation_compressions SET state=?,result=?,diagnostic=? WHERE conversation_id=? AND id=? AND state='streaming'",state,result?JSON.stringify(compressionResultSchema.parse(result)):null,diagnostic?JSON.stringify(modelDiagnosticSchema.parse(diagnostic)):null,conversationId,id))
+    },
     async modelLayers(conversationId:string){
       const rows=await db.getAllAsync<{projectId:string|null;project:string|null;conversation:string|null}>(`SELECT c.project_id AS projectId,p.model_profile_id AS project,c.model_profile_id AS conversation FROM direct_chat_conversations c LEFT JOIN local_projects p ON p.id=c.project_id WHERE c.id=?`,conversationId)
       if(!rows[0])throw new Error('Conversation unavailable')
@@ -155,6 +201,7 @@ export async function openChatStore(db: ChatSqlite) {
       return rows[0]?.id ?? null
     },
     async recoverAll() {
+      await db.runAsync("UPDATE conversation_compressions SET state='interrupted',diagnostic=? WHERE state='streaming'",JSON.stringify(modelDiagnostic('interrupted')))
       // The foreground owner calls this once during initialization/reopen.
       await db.runAsync("UPDATE direct_chat_turns SET status = 'interrupted', error = 'Foreground session ended before completion', model_diagnostic = ? WHERE status = 'streaming'",JSON.stringify(modelDiagnostic('interrupted')))
     },
@@ -164,11 +211,12 @@ export async function openChatStore(db: ChatSqlite) {
       return rows.map(({modelUsage,modelDiagnostic,...row})=>({...row,requestContext:row.requestContext===null?null:JSON.parse(row.requestContext) as RequestContext,...(modelUsage===null?{}:{usage:modelUsageSchema.parse(JSON.parse(modelUsage))}),...(modelDiagnostic===null?{}:{diagnostic:modelDiagnosticSchema.parse(JSON.parse(modelDiagnostic))})}))
     },
     async recover(conversationId:string) {
+      await db.runAsync("UPDATE conversation_compressions SET state='interrupted',diagnostic=? WHERE conversation_id=? AND state='streaming'",JSON.stringify(modelDiagnostic('interrupted')),conversationId)
       // Only the owning foreground session calls this on startup, not during a run.
       await db.runAsync("UPDATE direct_chat_turns SET status = 'interrupted', error = 'Foreground session ended before completion', model_diagnostic = ? WHERE conversation_id = ? AND status = 'streaming'",JSON.stringify(modelDiagnostic('interrupted')),conversationId)
     },
     async begin(conversationId:string,id:string,prompt:string,context:RequestContext|null=null) {
-      requireChange(await db.runAsync("INSERT INTO direct_chat_turns(id,conversation_id,prompt,status,request_context) SELECT ?,id,?,'streaming',? FROM direct_chat_conversations WHERE id = ?",id,prompt,context===null?null:JSON.stringify(context),conversationId))
+      requireChange(await db.runAsync("INSERT INTO direct_chat_turns(id,conversation_id,prompt,status,request_context) SELECT ?,id,?,'streaming',? FROM direct_chat_conversations WHERE id = ? AND NOT EXISTS(SELECT 1 FROM conversation_compressions WHERE conversation_id=? AND state='streaming')",id,prompt,context===null?null:JSON.stringify(context),conversationId,conversationId))
     },
     async append(conversationId:string,id:string,event:Extract<DirectChatEvent,{type:'text'|'reasoning'}>) {
       const field=event.type==='text'?'answer':'reasoning'
@@ -204,6 +252,7 @@ export async function runStoredChat(input:{
   materials?: {store:LocalMaterials;ids:readonly string[]}; includeHistory?:boolean;
   onCommitted?: (turns:ChatTurn[])=>void
   modelSelection?:{source:ModelSource;profileId:string|null}
+  compression?:{digest:Digest;id:string;onChanged?:()=>Promise<void>|void}
 }):Promise<ChatTurn[]> {
   const {store,conversationId,id,connection,fetcher,onCommitted}=input
   const prompt=input.prompt.trim()
@@ -223,9 +272,11 @@ export async function runStoredChat(input:{
   if(connection.signal?.aborted)throw new Error('Request cancelled before preparation')
   // Atomically persist the intended input manifest with the turn, not the
   // material content itself. This is preparation evidence, not delivery proof.
-  const history=includeHistory?turnHistory(prior):[]
+  const compressed=includeHistory?await prepareCompressedHistory({store,conversationId,history:turnHistory(prior),prompt:typeof selected.prompt==='string'?selected.prompt:prompt,connection,profileId:input.modelSelection?.profileId??null,digest:input.compression?.digest,id:input.compression?.id,fetcher,onChanged:input.compression?.onChanged,readHistory:async()=>turnHistory(await store.list(conversationId))}):{history:[]}
+  const history=compressed.history
+  if(connection.signal?.aborted)throw new Error('Request cancelled before preparation')
   const estimatedInputTokens=typeof selected.prompt==='string'?estimateContextInputTokens({history,prompt:selected.prompt}):undefined
-  await store.begin(conversationId,id,prompt,{...(estimatedInputTokens===undefined?{}:{estimatedInputTokens}),...(connection.contextWindowTokens===undefined?{}:{configuredContextWindowTokens:connection.contextWindowTokens}),materials:selected.references,origin:url.origin,model:connection.model.trim(),includeHistory,...(connection.protocol===undefined?{}:{protocol}),...(input.modelSelection?{modelSelection:input.modelSelection}:{})})
+  await store.begin(conversationId,id,prompt,{...('summaryId' in compressed&&compressed.summaryId?{compression:{summaryId:compressed.summaryId,coveredMessageCount:compressed.coveredMessageCount!}}:{}),...(estimatedInputTokens===undefined?{}:{estimatedInputTokens}),...(connection.contextWindowTokens===undefined?{}:{configuredContextWindowTokens:connection.contextWindowTokens}),materials:selected.references,origin:url.origin,model:connection.model.trim(),includeHistory,...(connection.protocol===undefined?{}:{protocol}),...(input.modelSelection?{modelSelection:input.modelSelection}:{})})
   const refresh=async()=>{const rows=await store.list(conversationId);onCommitted?.(rows);return rows}
   let status:Exclude<TurnStatus,'streaming'>='failed'
   let failure:string|null='Model stream ended without terminal evidence'

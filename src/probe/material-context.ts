@@ -5,7 +5,7 @@ export const MAX_CONTEXT_MATERIAL_BYTES=64000
 export const MAX_CONTEXT_MATERIAL_COUNT=8
 export type MaterialReference=Pick<MaterialRow,'id'|'name'|'mimeType'|'size'|'sha256'>
 export type MaterialContext={references:MaterialReference[];prompt:string|UserContentPart[]}
-export type RequestContext={estimatedInputTokens?:number;configuredContextWindowTokens?:number;materials:MaterialReference[];origin:string;model:string;includeHistory:boolean;protocol?:import('../model/model-protocol.ts').SupportedTextProtocol;modelSelection?:{source:import('../model/model-selection.ts').ModelSource;profileId:string|null}}
+export type RequestContext={compression?:{summaryId:string;coveredMessageCount:number};estimatedInputTokens?:number;configuredContextWindowTokens?:number;materials:MaterialReference[];origin:string;model:string;includeHistory:boolean;protocol?:import('../model/model-protocol.ts').SupportedTextProtocol;modelSelection?:{source:import('../model/model-selection.ts').ModelSource;profileId:string|null}}
 export function canIncludeMaterial(row:MaterialRow){
   return row.state==='ready'&&row.size>0&&(row.mimeType.startsWith('text/')?row.size<=MAX_CONTEXT_MATERIAL_BYTES:isImageMime(row.mimeType)&&row.size<=MAX_IMAGE_BYTES)
 }
