@@ -3,7 +3,7 @@ import type { ChatSqlite } from '../probe/direct-chat-store.ts'
 import type { DirectChatRequest } from './direct-chat.ts'
 import {modelRequestHeadersSchema,modelRequestBodySchema} from './model-request-customization.ts'
 import {checkedCustomization} from './request-customization.ts'
-import {supportedTextProtocolSchema,checkedProtocolSettings} from './model-protocol.ts'
+import {supportedTextProtocolSchema,checkedProtocolSettings,contextWindowTokensSchema} from './model-protocol.ts'
 
 export class ModelProfileProtocolError extends Error {}
 
@@ -24,6 +24,8 @@ const connectionSchema=z.object({
   protocol:supportedTextProtocolSchema.optional(),
   supportsImageInput:z.boolean().optional(),
   maximumOutputTokens:z.number().int().positive().optional(),
+  requestUsage:z.boolean().optional(),
+  contextWindowTokens:contextWindowTokensSchema.optional(),
   customHeaders:modelRequestHeadersSchema.optional(),
   customBody:modelRequestBodySchema.optional()
 }).strict()
@@ -113,6 +115,13 @@ export async function openModelProfiles(db:ChatSqlite,secrets:ProfileSecrets){
   for(const row of await db.getAllAsync<ProfileRow>("SELECT id,name,state FROM model_profiles WHERE state <> 'active'")){
     try{await erase(row.id)}catch{/* Keep non-callable pending row for future retry. */}
   }
+  async function replace(id:string,value:unknown){
+    const serialized=serializedConnection(value),key=secretKey(id)
+    // Same single-item replacement and exact readback contract as request fields.
+    try{await secrets.set(key,serialized)}catch{/* verify actual stored state */}
+    try{if(await secrets.get(key)===serialized)return}catch{/* unknown outcome */}
+    throw new Error('Model configuration update not confirmed; reopen and inspect before retrying')
+  }
   return {
     list:()=>db.getAllAsync<Profile>('SELECT id,name FROM model_profiles WHERE state=\'active\' ORDER BY rowid DESC'),
     pending:()=>db.getAllAsync<Profile>("SELECT id,name FROM model_profiles WHERE state <> 'active' ORDER BY rowid DESC"),
@@ -152,14 +161,19 @@ export async function openModelProfiles(db:ChatSqlite,secrets:ProfileSecrets){
       const previous=await read(id)
       const parsed=z.object({customHeaders:modelRequestHeadersSchema,customBody:modelRequestBodySchema}).strict().safeParse(fields)
       if(!parsed.success)throw new Error('Invalid custom request fields')
-      const serialized=serializedConnection({...previous,...parsed.data})
-      const key=secretKey(id)
-      // Native single-item replacement; never erase the old item before writing.
-      // A native write can throw after committing. Only exact readback confirms
-      // success; an unknown outcome must not trigger a second write or rollback.
-      try{await secrets.set(key,serialized)}catch{/* verify the actual stored state */}
-      try{if(await secrets.get(key)===serialized)return}catch{/* unknown outcome */}
-      throw new Error('Model configuration update not confirmed; reopen and inspect before retrying')
+      await replace(id,{...previous,...parsed.data})
+    },
+    async updateUsageReporting(id:string,enabled:boolean){
+      await active(id)
+      const previous=await read(id)
+      if(typeof enabled!=='boolean'||(previous.protocol??'openai-chat-completions')!=='openai-chat-completions')throw new Error('Usage reporting requires a Chat Completions profile')
+      await replace(id,{...previous,requestUsage:enabled})
+    },
+    async updateContextWindow(id:string,tokens:number|null){
+      await active(id)
+      const previous=await read(id)
+      const {contextWindowTokens:_,...rest}=previous
+      await replace(id,tokens===null?rest:{...rest,contextWindowTokens:contextWindowTokensSchema.parse(tokens)})
     },
     async remove(id:string){
       const row=await find(id)

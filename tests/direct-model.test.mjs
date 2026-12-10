@@ -46,7 +46,7 @@ describe('direct model transport',()=>{
       assert.deepEqual(JSON.parse(init.body),{model:'test-model',messages:request.messages,stream:true,n:1})
       return response(stream)
     })
-    assert.deepEqual(got,[{type:'reasoning',delta:'思考'},{type:'text',delta:'你好🙂'},{type:'finish',reason:'stop'}])
+    assert.deepEqual(got,[{type:'reasoning',delta:'思考'},{type:'text',delta:'你好🙂'},{type:'usage',usage:{reportedTotalTokens:4}},{type:'finish',reason:'stop'}])
   })
   it('keeps partial output but rejects EOF without terminal marker',async()=>{
     const got=[]
