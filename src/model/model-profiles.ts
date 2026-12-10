@@ -1,6 +1,8 @@
 import { z } from 'zod'
 import type { ChatSqlite } from '../probe/direct-chat-store.ts'
 import type { DirectChatRequest } from './direct-chat.ts'
+import {modelRequestHeadersSchema,modelRequestBodySchema} from './model-request-customization.ts'
+import {checkedCustomization} from './request-customization.ts'
 
 type Connection = Omit<DirectChatRequest,'messages'|'signal'|'allowInsecureHttp'>
 type Profile = {id:string; name:string}
@@ -15,7 +17,9 @@ const connectionSchema=z.object({
   baseUrl:z.string().trim().min(1),
   model:z.string().trim().min(1).max(256),
   authentication:z.enum(['none','api-key']),
-  apiKey:z.string().min(1).optional()
+  apiKey:z.string().min(1).optional(),
+  customHeaders:modelRequestHeadersSchema.optional(),
+  customBody:modelRequestBodySchema.optional()
 }).strict()
 
 function connection(value:unknown):Connection {
@@ -33,6 +37,7 @@ function connection(value:unknown):Connection {
   }else if(c.apiKey!==undefined||(url.protocol==='http:'&&url.search)){
     throw new Error('No credentials or query parameters over unauthenticated HTTP')
   }
+  checkedCustomization(c,url.protocol)
   return c
 }
 

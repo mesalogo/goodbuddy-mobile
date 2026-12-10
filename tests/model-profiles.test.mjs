@@ -103,3 +103,21 @@ test('failed deletion makes profile non-callable immediately and cleanup complet
   assert.equal(f.values.size,0)
   assert.deepEqual(await f.profiles.pending(),[])
 }))
+
+test('customized connection and explicit copy preserve original credentials and survive reopen',()=>fixture(async f=>{
+  const original={...connection,customHeaders:{'x-tenant':'fixture-original'},customBody:{temperature:0.2}}
+  await f.profiles.create('source','Source',original)
+  await f.profiles.select('source')
+  const copy={...await f.profiles.resolve('source'),customHeaders:{'x-tenant':'fixture-copy'},customBody:{temperature:0.7}}
+  await f.profiles.create('copy','Customized copy',copy)
+  await f.profiles.select('copy');await f.reopen()
+  assert.equal(await f.profiles.selected(),'copy');assert.deepEqual(await f.profiles.resolve('source'),original);assert.deepEqual(await f.profiles.resolve('copy'),copy)
+  const bytes=readFileSync(f.path).toString('utf8');for(const s of ['fixture-original','fixture-copy',connection.apiKey])assert.equal(bytes.includes(s),false)
+  await f.profiles.remove('copy');assert.deepEqual(await f.profiles.resolve('source'),original)
+}))
+
+test('reserved, insecure or oversized customization never writes a profile or replaces the original',()=>fixture(async f=>{
+  await f.profiles.create('source','Source',connection);await f.profiles.select('source')
+  for(const bad of [{...connection,customHeaders:{authorization:'secret'}},{...connection,customBody:{model:'other'}},{...connection,customBody:{metadata:'x'.repeat(1800)}},{...noauth,customBody:{temperature:0.2}},{...connection,customHeaders:null}])await assert.rejects(f.profiles.create('bad','Bad',bad))
+  assert.deepEqual(await f.profiles.list(),[{id:'source',name:'Source'}]);assert.equal(f.values.size,1);assert.equal(await f.profiles.selected(),'source');assert.deepEqual(await f.profiles.resolve('source'),connection)
+}))
