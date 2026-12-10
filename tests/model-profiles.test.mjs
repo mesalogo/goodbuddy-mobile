@@ -166,3 +166,12 @@ test('secure update reports actual readback; no blind retry or rollback on ambig
   await assert.rejects(f.profiles.updateCustomization('one',later),/not confirmed/);assert.equal(writes,3)
   f.secrets.get=get;await f.reopen();assert.deepEqual(await f.profiles.resolve('one'),{...connection,...later})
 }))
+
+test('legacy connection stays byte-identical and new Anthropic profiles persist independent protocol settings',()=>fixture(async f=>{
+  await f.profiles.create('legacy','Legacy',connection);const old=f.values.get('model-profile.legacy')
+  const anthropic={...connection,protocol:'anthropic-messages',maximumOutputTokens:4096,supportsImageInput:true,customHeaders:{'x-tenant':'fixture'},customBody:{temperature:0.3}}
+  await f.profiles.create('anthropic','Messages',anthropic);await f.profiles.select('anthropic');await f.reopen();assert.deepEqual(await f.profiles.resolve('anthropic'),anthropic);assert.equal(await f.profiles.selected(),'anthropic');assert.deepEqual(await f.profiles.resolve('legacy'),connection);assert.equal(f.values.get('model-profile.legacy'),old)
+  await f.profiles.updateCustomization('anthropic',{customHeaders:{},customBody:{temperature:0.1}});await f.reopen();assert.deepEqual(await f.profiles.resolve('anthropic'),{...anthropic,customHeaders:{},customBody:{temperature:0.1}})
+  for(const bad of [{protocol:'openai-responses'},{protocol:null},{protocol:'anthropic-messages',maximumOutputTokens:0},{protocol:'openai-chat-completions',maximumOutputTokens:128}])await assert.rejects(f.profiles.create('bad','Bad',{...connection,...bad}))
+  assert.equal((await f.profiles.list()).length,2)
+}))

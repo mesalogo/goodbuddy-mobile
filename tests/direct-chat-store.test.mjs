@@ -208,3 +208,13 @@ test('same-project conversations never implicitly share model context or project
   assert.equal((await f.store.list('c'))[0].status,'complete')
   assert.equal((await f.store.list('peer'))[0].answer,'PEER_ANSWER_SENTINEL')
 }))
+
+test('Anthropic stored chat records protocol and preserves terminal status and history across reopen',async()=>fixture(async f=>{
+  const a={...connection,protocol:'anthropic-messages',maximumOutputTokens:128}
+  const s=(reason,answer)=>[{type:'message_start',message:{role:'assistant',content:[],stop_reason:null}},{type:'content_block_start',index:0,content_block:{type:'text',text:answer}},{type:'content_block_stop',index:0},{type:'message_delta',delta:{stop_reason:reason}},{type:'message_stop'}].map(e=>'data: '+JSON.stringify(e)+'\n\n').join('')
+  const first=await runStoredChat({store:f.store,conversationId:'c',id:'a',prompt:'first',connection:a,fetcher:async(url,init)=>{assert.equal(url,'https://model.example/v1/messages');assert.deepEqual(JSON.parse(init.body).messages,[{role:'user',content:'first'}]);return resp(s('end_turn','answer'))}})
+  assert.equal(first[0].status,'complete');assert.equal(first[0].requestContext.protocol,'anthropic-messages')
+  const reopened=await f.reopen();assert.deepEqual(await reopened.list('c'),first)
+  const second=await runStoredChat({store:reopened,conversationId:'c',id:'b',prompt:'next',connection:a,fetcher:async(url,init)=>{assert.deepEqual(JSON.parse(init.body).messages,[{role:'user',content:'first'},{role:'assistant',content:'answer'},{role:'user',content:'next'}]);return resp(s('max_tokens','partial'))}})
+  assert.equal(second[1].status,'truncated');assert.equal(second[1].answer,'partial');assert.equal(second[1].requestContext.protocol,'anthropic-messages')
+}))
