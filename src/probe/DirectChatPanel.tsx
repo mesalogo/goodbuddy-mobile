@@ -873,7 +873,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         store,conversationId,id:Crypto.randomUUID(),prompt:text,
         connection:{...connection,signal:controller.signal},
         materials:{store:materialStore,ids:selectedMaterialIds},includeHistory,modelSelection:{source:fresh.choice.source,profileId:fresh.choice.profileId},
-        compression:{digest:digestHistory,id:Crypto.randomUUID(),expectedSettings:compressionState?.settings,resolveSummaryProfile,onChanged:()=>{if(mounted.current)setCompressionRevision(v=>v+1)}},
+        compression:{digest:digestHistory,id:Crypto.randomUUID(),postId:Crypto.randomUUID(),onPostIssue:()=>{if(mounted.current)setError('Answer saved. Post-answer compression receipt not confirmed; reopen storage before retrying compression.')},expectedSettings:compressionState?.settings,resolveSummaryProfile,onChanged:()=>{if(mounted.current)setCompressionRevision(v=>v+1)}},
         fetcher,onCommitted:rows=>{if(mounted.current)setTurns(rows)}
       })
       const list=await store.conversations()
@@ -1168,7 +1168,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           {page==='context'&&<>
             <Text style={styles.heading}>Conversation context compression</Text>
             <Text style={styles.note}>{destination}</Text>
-            <Text style={styles.note}>Earlier history is sent to the saved summary connection in a separate text-only summary request. This can consume additional tokens. Original messages remain on this device. Latest raw turns stay in the conversation. History off excludes both raw history and summaries.</Text>
+            <Text style={styles.note}>Earlier history is sent to the saved summary connection in a separate text-only summary request. Automatic mode can also compress after a completed answer using provider-reported context or a text estimate. This can consume additional tokens. Original messages remain on this device. Latest raw turns stay in the conversation. History off excludes both raw history and summaries.</Text>
             {compressionState?<>
               <Pressable accessibilityRole="checkbox" accessibilityLabel="Automatic context compression" accessibilityState={{checked:compressionEnabled}} disabled={busy} style={[styles.secondary,compressionEnabled&&styles.selected]} onPress={()=>setCompressionEnabled(v=>!v)}><Text>{compressionEnabled?'Automatic compression enabled (save settings)':'Automatic compression disabled'}</Text></Pressable>
               <Text style={styles.note}>Trigger tokens (minimum 8000)</Text>
@@ -1205,6 +1205,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
                 </View>)}
               </>}
               {compressionState.latest&&<>
+                {compressionState.latest.plan.completedContext&&<Text style={styles.note}>Post-answer trigger: {compressionState.latest.plan.completedContext.tokens} tokens ({compressionState.latest.plan.completedContext.source}) · threshold {compressionState.latest.plan.effectiveTriggerTokens}</Text>}
                 <Text style={styles.note}>Last compression: {compressionState.latest.state}{compressionState.latest.retired?' · retired':''}</Text>
                 <Text style={styles.note}>Summary call usage: {compressionState.latest.usage?usageLabel(compressionState.latest.usage):'not reported'}{compressionState.latest.state!=='complete'?' (final not confirmed)':''}</Text>
                 {compressionState.latest.diagnostic&&<Text style={styles.note}>Summary failure: {compressionState.latest.diagnostic.code}{compressionState.latest.diagnostic.httpStatus?' · HTTP '+compressionState.latest.diagnostic.httpStatus:''}</Text>}
@@ -1239,6 +1240,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       {t.requestContext?.estimatedInputTokens!==undefined&&<Text style={styles.note}>Estimated text input: {t.requestContext.estimatedInputTokens} tokens (Desktop heuristic incl. request overhead; not provider usage)</Text>}
       {t.requestContext?.configuredContextWindowTokens!==undefined&&<Text style={styles.note}>Configured context window: {t.requestContext.configuredContextWindowTokens} tokens (not verified capacity)</Text>}
       {t.usage?<Text selectable style={styles.note}>Provider usage{t.status==='streaming'||t.status==='cancelled'||t.status==='interrupted'||t.status==='failed'?' (partial / final not confirmed)':''}: {usageLabel(t.usage)}</Text>:t.status!=='streaming'&&<Text style={styles.note}>Provider usage not reported</Text>}
+      {t.postCompression&&<Text style={styles.note}>Post-answer compression: {t.postCompression.state} · {t.postCompression.metric.tokens} tokens ({t.postCompression.metric.source}) · threshold {t.postCompression.effectiveTriggerTokens}{t.postCompression.state==='failed'||t.postCompression.state==='cancelled'||t.postCompression.state==='interrupted'?' · Answer retained. Review Context before retrying.':''}</Text>}
       <Text style={styles.note}>Saved state: {t.status}{t.error?' · '+t.error:''}</Text>
       {t.diagnostic&&<Text style={styles.note}>Failure code: {t.diagnostic.code}{t.diagnostic.httpStatus?' · HTTP '+t.diagnostic.httpStatus:''}</Text>}
     </View>)}

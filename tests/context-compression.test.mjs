@@ -11,6 +11,7 @@ import {openModelProfiles} from '../src/model/model-profiles.ts'
 import {openChatStore,runStoredChat,turnHistory} from '../src/probe/direct-chat-store.ts'
 import {prepareCompressedHistory,verifiedCompressionHistory,compressionSettingsSchema,defaultCompressionSettings,readSummaryProfile,verifySummaryProfile,defaultSummaryPrompt} from '../src/model/context-compression.ts'
 import {planContextCompression} from '../src/shared/portable/context-compression.ts'
+import {reportedContextTokens} from '../src/model/model-usage.ts'
 import {buildConversationSummaryHistory} from '../src/shared/portable/context-window.ts'
 const digest=async s=>createHash('sha256').update(s).digest('hex')
 const connection={baseUrl:'https://fixture.invalid/v1?secret=synthetic-query',model:'fixture',authentication:'none',requestUsage:true,contextWindowTokens:32000}
@@ -146,4 +147,81 @@ test('legacy compression settings and old receipts reopen; prompt bounds and HTT
  await assert.rejects(compress(f,{id:'http',connection:{...connection,baseUrl:'http://remote.invalid/v1'},fetcher:async()=>assert.fail('unsafe summary sent')}),/requires HTTPS/)
  await f.store.setCompressionSettings('c',{...settings,summaryPrompt:defaultSummaryPrompt,modelSource:{kind:'current'}})
  const result=await compress(f,{id:'current'});assert.equal(result.summaryId,'current')
+}))
+
+test('completed context metric counts Anthropic cache input but never doubles OpenAI caches or invents missing usage',()=>{
+ const usage={inputTokens:5000,outputTokens:2000,cacheReadTokens:1000,cacheWriteTokens:500,reportedTotalTokens:7000}
+ assert.equal(reportedContextTokens('anthropic-messages',usage),8500)
+ assert.equal(reportedContextTokens('openai-chat-completions',usage),7000)
+ assert.equal(reportedContextTokens('openai-responses',usage),7000)
+ assert.equal(reportedContextTokens('openai-responses',{reportedTotalTokens:8000}),8000)
+ assert.equal(reportedContextTokens('anthropic-messages',{inputTokens:100}),undefined)
+ assert.equal(reportedContextTokens('openai-chat-completions',{inputTokens:Number.MAX_SAFE_INTEGER,outputTokens:1}),undefined)
+ assert.equal(reportedContextTokens('openai-chat-completions',undefined),undefined)
+})
+const postSettings={enabled:true,triggerTokens:20000,recentRawTokens:4000}
+const postOptions=(extra={})=>({digest,id:'pre',postId:'post',expectedSettings:postSettings,...extra})
+const highUsage={prompt_tokens:19800,completion_tokens:200,total_tokens:20000}
+const highStream=(answer='complete answer',reason='stop')=>new Response(reply(answer,reason,highUsage),{headers:{'content-type':'text/event-stream'}})
+test('actual HTTPS-shaped completed-context trigger calls dedicated summarizer after durable answer; exact source and usage survive reopen',()=>fixture(async f=>{
+ await f.store.setCompressionSettings('c',{...postSettings,modelSource:{kind:'profile',profileId:'summary-profile'}})
+ await f.profiles.create('summary-profile','Summary',dedicated)
+ const configured=(await f.store.compressionState('c')).settings
+ const preview=await readSummaryProfile(f.profiles,'summary-profile')
+ const prior=await f.store.list('c'),requests=[]
+ const rows=await send(f,{compression:postOptions({expectedSettings:configured,resolveSummaryProfile:id=>verifySummaryProfile(f.profiles,id,preview)}),fetcher:async(url,init)=>{
+ const b=JSON.parse(init.body);requests.push(String(url))
+ if(requests.length===1){assert.equal(b.messages.at(-1).content,'current user request');assert.ok(b.messages.some(m=>m.content===long));return highStream()}
+ assert.equal(url,'https://summary.invalid/v1/messages?query=synthetic-summary')
+ const durable=(await f.store.list('c')).at(-1);assert.equal(durable.status,'complete');assert.equal(durable.answer,'complete answer');assert.equal(durable.postCompression.state,'running')
+ assert.match(b.messages[0].content,/original goal/);assert.ok(b.messages[0].content.includes(long));assert.ok(!b.messages[0].content.includes('current user request'));assert.ok(!b.messages[0].content.includes('complete answer'))
+ return anthSummary()
+ }})
+ assert.equal(requests.length,2);assert.deepEqual(rows.slice(0,2),prior);assert.equal(rows.at(-1).status,'complete');assert.deepEqual(rows.at(-1).postCompression,{id:'post',metric:{tokens:20000,source:'provider'},effectiveTriggerTokens:20000,state:'complete'})
+ const c=(await f.store.compressionState('c')).active;assert.equal(c.id,'post');assert.deepEqual(c.plan.completedContext,{tokens:20000,source:'provider'});assert.equal(c.plan.completedTurnId,'send1');assert.equal(c.plan.profileId,'summary-profile');assert.deepEqual(c.usage,{inputTokens:51,outputTokens:7})
+ await f.reopen();assert.deepEqual(await f.store.list('c'),rows);assert.deepEqual((await f.store.compressionState('c')).active,c)
+}))
+test('post-answer summary failure is independent of saved answer and does not cause a second answer call',()=>fixture(async f=>{
+ await f.store.setCompressionSettings('c',postSettings)
+ let calls=0
+ const rows=await send(f,{compression:postOptions(),fetcher:async()=>++calls===1?highStream():new Response('synthetic provider error',{status:429})})
+ assert.equal(calls,2);assert.equal(rows.at(-1).status,'complete');assert.equal(rows.at(-1).answer,'complete answer');assert.equal(rows.at(-1).postCompression.state,'failed')
+ assert.equal((await f.store.compressionState('c')).active,null);assert.equal((await f.store.compressionState('c')).latest.diagnostic.httpStatus,429)
+ await f.reopen();assert.deepEqual(await f.store.list('c'),rows)
+}))
+test('history off, automatic disabled, below threshold and noncomplete answers do not start post compression',()=>fixture(async f=>{
+ await f.store.setCompressionSettings('c',postSettings)
+ let calls=0
+ const fetcher=async()=>{calls++;return highStream()}
+ const a=await send(f,{id:'off',includeHistory:false,compression:postOptions(),fetcher})
+ assert.equal(a.at(-1).postCompression,undefined)
+ const b=await send(f,{id:'low',compression:postOptions(),fetcher:async()=>{calls++;return stream('short answer')}})
+ assert.equal(b.at(-1).postCompression,undefined)
+ const c=await send(f,{id:'truncated',compression:postOptions(),fetcher:async()=>{calls++;return highStream('partial','length')}})
+ assert.equal(c.at(-1).status,'truncated');assert.equal(c.at(-1).postCompression,undefined)
+ await f.store.setCompressionSettings('c',{...postSettings,enabled:false})
+ const d=await send(f,{id:'disabled',compression:postOptions({expectedSettings:{...postSettings,enabled:false}}),fetcher})
+ assert.equal(d.at(-1).postCompression,undefined);assert.equal(calls,4);assert.equal((await f.store.compressionState('c')).latest,null)
+}))
+test('missing provider receipt uses actual prepared text estimate plus completed answer; latest oversized turn may be compressed only after answer',()=>fixture(async f=>{
+ await f.store.setCompressionSettings('c',postSettings)
+ const bigAnswer='completed answer evidence '.repeat(3500)
+ let calls=0
+ const rows=await send(f,{compression:postOptions(),fetcher:async(_,init)=>{
+ const b=JSON.parse(init.body);calls++
+ if(calls===1)return new Response([choice(bigAnswer),choice('','stop'),'[DONE]'].map(frame).join(''),{headers:{'content-type':'text/event-stream'}})
+ assert.ok(b.messages[1].content.includes(bigAnswer));return stream(summary)
+ }})
+ assert.equal(calls,2);assert.equal(rows.at(-1).answer,bigAnswer);assert.equal(rows.at(-1).usage,undefined);assert.equal(rows.at(-1).postCompression.metric.source,'estimated');assert.equal(rows.at(-1).postCompression.state,'complete')
+ const state=await f.store.compressionState('c');assert.equal(state.active.plan.coveredMessageCount,6);assert.equal(state.active.plan.completedContext.source,'estimated')
+}))
+test('post compression recovery uses durable linked summary state without replaying committed answer',()=>fixture(async f=>{
+ await f.store.setCompressionSettings('c',postSettings)
+ const rows=await send(f,{compression:postOptions(),fetcher:async(_,init)=>JSON.parse(init.body).messages[0].role==='system'?stream(summary):highStream()})
+ const done=rows.at(-1);assert.equal(done.postCompression.state,'complete')
+ f.raw.prepare("UPDATE direct_chat_turns SET post_compression=? WHERE id='send1'").run(JSON.stringify({...done.postCompression,state:'running'}))
+ await f.reopen();await f.store.recoverAll();assert.deepEqual((await f.store.list('c')).at(-1),done)
+ await f.store.begin('c','later','later prompt');await f.store.append('c','later',{type:'text',delta:'saved'});await f.store.finish('c','later','complete')
+ await f.store.beginPostCompression('c','later',{id:'unfinished',metric:{tokens:20000,source:'provider'},effectiveTriggerTokens:20000,state:'running'})
+ await f.reopen();await f.store.recoverAll();const later=(await f.store.list('c')).at(-1);assert.equal(later.status,'complete');assert.equal(later.postCompression.state,'interrupted');assert.equal(later.answer,'saved')
 }))
