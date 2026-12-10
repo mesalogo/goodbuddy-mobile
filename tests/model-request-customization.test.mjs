@@ -35,10 +35,18 @@ test('Mobile model catalog uses custom headers but never sends generation body',
 test('Mobile validates draft and transport inputs before any network request',async()=>{
   assert.deepEqual(parseCustomizationDraft('', '', url),{customHeaders:{},customBody:{}})
   assert.deepEqual(parseCustomizationDraft(JSON.stringify(custom.customHeaders),JSON.stringify(custom.customBody),url),custom)
-  for(const [h,b] of [['{','{}'],['null','{}'],['{}','[]'],['{"Authorization":"secret"}','{}'],['{}','{"MODEL":"bad"}'],['{}','{"tools":[]}'],['{}','{"stream_options":{}}'],[' '.repeat(65537),'{}']])assert.throws(()=>parseCustomizationDraft(h,b,url))
+  for(const [h,b] of [['{','{}'],['null','{}'],['{}','[]'],['{"Authorization":"secret"}','{}'],['{}','{"MODEL":"bad"}'],['{}','{"tools":[]}'],['{}','{"stream_options":{}}'],[' '.repeat(1048577),'{}']])assert.throws(()=>parseCustomizationDraft(h,b,url))
   const noFetch=async()=>assert.fail('must not contact provider')
   for(const bad of [{...req,customHeaders:{Authorization:'replacement'}},{...req,customBody:{MODEL:'replacement'}},{...req,customHeaders:null},{...req,customBody:null},{...req,baseUrl:'http://127.0.0.1:8788/v1',authentication:'none',apiKey:undefined}]){
     await assert.rejects(collect(bad,noFetch),e=>e.code==='invalid-request'&&!e.message.includes('replacement'))
     await assert.rejects(listModels(bad,noFetch),e=>e.code==='invalid-request')
   }
+})
+
+test('editor accepts pretty-printed maximum body and full header values, while shared serialized limits still apply',()=>{
+  const body={a:'a'.repeat(32760),b:'b'.repeat(32761)}
+  assert.equal(Buffer.byteLength(JSON.stringify(body)),65536)
+  const headers=Object.fromEntries(Array.from({length:64},(_,i)=>['x-'+i,'é'.repeat(4096)]))
+  assert.deepEqual(parseCustomizationDraft(JSON.stringify(headers,null,2),JSON.stringify(body,null,2),url),{customHeaders:headers,customBody:body})
+  assert.throws(()=>parseCustomizationDraft('{}',JSON.stringify({...body,c:'x'}),url))
 })

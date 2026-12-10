@@ -17,7 +17,9 @@ export function parseCustomizationDraft(headers:string,body:string,baseUrl:strin
   try{protocol=new URL(baseUrl).protocol}catch{throw new Error('Invalid model API base URL')}
   // Bound raw text before parsing. Empty input is an empty object.
   const parse=(text:string)=>{
-    if(new TextEncoder().encode(text).byteLength>64*1024)throw new Error('Custom JSON exceeds 64 KiB')
+    // Raw editor whitespace/escaping is not the upstream serialized-body limit.
+    // The shared schema below enforces the actual semantic/header/body bounds.
+    if(new TextEncoder().encode(text).byteLength>1024*1024)throw new Error('Custom JSON input exceeds 1 MiB')
     try{return text.trim()?JSON.parse(text):{}}catch{throw new Error('Custom request fields must be JSON objects')}
   }
   return checkedCustomization({customHeaders:parse(headers),customBody:parse(body)},protocol)

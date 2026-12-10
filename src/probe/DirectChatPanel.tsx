@@ -491,12 +491,13 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     pending.current=run
   }
 
-  const changeProfile=(action:'create'|'select'|'remove'|'customized-copy',id:string|null=null)=>{
+  const changeProfile=(action:'create'|'select'|'remove'|'customized-copy'|'update-customization',id:string|null=null)=>{
     if(!profileStore||busy||active.current||reopening.current)return
     reopening.current=true
     setBusy(true);setError('')
     const run=(async()=>{
       let failed=false
+      let updateStarted=false
       try{
         if(action==='create'||action==='customized-copy'){
           const newId=Crypto.randomUUID()
@@ -509,6 +510,13 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           await profileStore.create(newId,profileName,connection)
           await profileStore.select(newId)
           if(mounted.current){setProfileName('');resetCustomization()}
+        }else if(action==='update-customization'){
+          if(!selectedProfile||customizingProfile!==selectedProfile)throw new Error('Select a profile first')
+          const source=await profileStore.resolve(selectedProfile)
+          const fields=parseCustomizationDraft(customHeaders,customBody,source.baseUrl)
+          updateStarted=true
+          await profileStore.updateCustomization(selectedProfile,fields)
+          if(mounted.current){setProfileName('');resetCustomization()}
         }else if(action==='select'){
           await profileStore.select(id)
         }else if(id){
@@ -516,9 +524,9 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         }
       }catch{
         failed=true
-        if(mounted.current)setError('Model profile change failed. Check HTTPS, bounded JSON, reserved fields or the 1800-byte secure storage limit; retry pending removals.')
+        if(mounted.current)setError('Model profile change was not confirmed. Check HTTPS, JSON limits, reserved fields or secure storage. Reopen and inspect saved values before retrying.')
       }
-      await refreshProfiles(profileStore,()=>mounted.current,failed&&(action==='create'||action==='customized-copy'))
+      await refreshProfiles(profileStore,()=>mounted.current,failed&&(action==='create'||action==='customized-copy'||(action==='update-customization'&&!updateStarted)))
     })().catch(()=>{if(mounted.current){setProfileInfo('');setError('Unable to read saved model profiles; reopen storage before sending.');setProfileStore(null)}})
       .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
     pending.current=run
@@ -968,28 +976,28 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     {pendingProfiles.map(p=><Pressable key={p.id} disabled={busy||!profileStore} style={styles.secondary} onPress={()=>confirmRemoval(p.id,p.name)}><Text>Retry secure removal: {p.name}</Text></Pressable>)}
     {selectedProfile!==null ? <>
       <Text style={profileInfo?styles.note:styles.error}>{profileInfo||'Saved model configuration is unavailable. Remove or select another profile.'}</Text>
-      {!customizingProfile&&<Pressable accessibilityRole="button" disabled={busy||!profileInfo} style={styles.secondary} onPress={editCustomization}><Text>Edit request fields in a copy</Text></Pressable>}
+      {!customizingProfile&&<Pressable accessibilityRole="button" disabled={busy||!profileInfo} style={styles.secondary} onPress={editCustomization}><Text>Edit request fields</Text></Pressable>}
     </> : <>
       <TextInput accessibilityLabel="Model API base URL" style={styles.input} autoCapitalize="none" autoCorrect={false} value={baseUrl} onChangeText={value=>{setBaseUrl(value);clearCatalog();setSelectedMaterialIds([])}} placeholder="https://example.com/v1" editable={!busy}/>
       <TextInput accessibilityLabel="Model name" style={styles.input} autoCapitalize="none" autoCorrect={false} value={model} onChangeText={value=>{setModel(value);setSelectedMaterialIds([]);if(catalog!==null)setCatalogStatus('Catalog reachable · '+catalog.length+' model(s). Generation not tested.')}} placeholder="Model name" editable={!busy}/>
       <TextInput accessibilityLabel="Ephemeral API key" style={styles.input} secureTextEntry autoCapitalize="none" autoCorrect={false} value={apiKey} onChangeText={value=>{setApiKey(value);clearCatalog();setSelectedMaterialIds([])}} placeholder="API key (optional, HTTPS only)" editable={!busy}/>
     </>}
     {(selectedProfile===null||customizingProfile===selectedProfile)&&<>
-      <Text style={styles.note}>Optional JSON request headers and body. HTTPS only for non-empty custom fields. Do not put secrets in custom fields. Runtime-owned model, messages, tools and authentication fields cannot be replaced. Saved connection envelope limit: 1800 UTF-8 bytes.</Text>
+      <Text style={styles.note}>Optional JSON request headers and body. HTTPS only for non-empty custom fields. Do not put secrets in custom fields. Runtime-owned model, messages, tools and authentication fields cannot be replaced. Body limit: 64 KiB; headers follow Desktop limits. Device secure storage must accept the complete configuration.</Text>
       <Text style={styles.note}>Custom request headers</Text>
-      <TextInput accessibilityLabel="Custom request headers JSON" style={[styles.input,{minHeight:70}]} multiline autoCapitalize="none" autoCorrect={false} maxLength={65536} value={customHeaders} onChangeText={v=>{setCustomHeaders(v);clearCatalog();setSelectedMaterialIds([])}} placeholder='{}' editable={!busy}/>
+      <TextInput accessibilityLabel="Custom request headers JSON" style={[styles.input,{minHeight:70}]} multiline autoCapitalize="none" autoCorrect={false} maxLength={1048576} value={customHeaders} onChangeText={v=>{setCustomHeaders(v);clearCatalog();setSelectedMaterialIds([])}} placeholder='{}' editable={!busy}/>
       <Text style={styles.note}>Custom request body</Text>
-      <TextInput accessibilityLabel="Custom request body JSON" style={[styles.input,{minHeight:70}]} multiline autoCapitalize="none" autoCorrect={false} maxLength={65536} value={customBody} onChangeText={v=>{setCustomBody(v);clearCatalog();setSelectedMaterialIds([])}} placeholder='{}' editable={!busy}/>
+      <TextInput accessibilityLabel="Custom request body JSON" style={[styles.input,{minHeight:70}]} multiline autoCapitalize="none" autoCorrect={false} maxLength={1048576} value={customBody} onChangeText={v=>{setCustomBody(v);clearCatalog();setSelectedMaterialIds([])}} placeholder='{}' editable={!busy}/>
       <TextInput accessibilityLabel="Model profile name" style={styles.input} value={profileName} onChangeText={setProfileName} maxLength={80} placeholder={customizingProfile?'Name for the new copy':'Name to save this connection'} editable={!busy}/>
       <Pressable accessibilityRole="button" disabled={busy||!profileStore||!profileName.trim()||(!customizingProfile&&(!baseUrl.trim()||!model.trim()))} style={styles.secondary} onPress={()=>changeProfile(customizingProfile?'customized-copy':'create')}><Text>{customizingProfile?'Save customized copy':'Save model profile'}</Text></Pressable>
-      {!!customizingProfile&&<><Text style={styles.note}>The original profile and credential stay unchanged. Save a new copy or cancel before sending.</Text><Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={resetCustomization}><Text>Cancel customization</Text></Pressable></>}
+      {!!customizingProfile&&<><Pressable accessibilityRole="button" disabled={busy||!profileStore} style={styles.secondary} onPress={()=>changeProfile('update-customization')}><Text>Save request fields</Text></Pressable><Text style={styles.note}>Save request fields on this connection, or save a separate copy. The endpoint, model and credential are unchanged. Save or cancel before sending.</Text><Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={resetCustomization}><Text>Cancel customization</Text></Pressable></>}
     </>}
     {!!customizationStatus&&<Text style={styles.note}>{customizationStatus}</Text>}
     <Pressable accessibilityRole="button" disabled={busy||!!customizingProfile||!profileStore||(selectedProfile!==null?!profileInfo:!baseUrl.trim())} style={styles.secondary} onPress={checkCatalog}><Text>Check connection / list models</Text></Pressable>
     {!!catalogStatus&&<Text style={styles.note}>{catalogStatus}</Text>}
     {catalog!==null&&catalog.length>0&&<>
       <TextInput accessibilityLabel="Filter models" style={styles.input} value={catalogFilter} onChangeText={setCatalogFilter} placeholder="Filter returned models" editable={!busy}/>
-      {selectedProfile!==null&&<Text style={styles.note}>To change the model, save a new connection. Request fields can be edited in a separate copy.</Text>}
+      {selectedProfile!==null&&<Text style={styles.note}>To change the model, save a new connection. Request fields can be edited on the connection or in a separate copy.</Text>}
       {matchingModels.slice(0,40).map(id=>selectedProfile===null
         ? <Pressable accessibilityRole="button" key={id} disabled={busy} accessibilityState={{selected:model===id}} style={[styles.secondary,model===id&&styles.selected]} onPress={()=>{setModel(id);setSelectedMaterialIds([]);setCatalogStatus('Selected model from reachable catalog. Generation not tested.')}}><Text>{id}</Text></Pressable>
         : <Text selectable key={id} style={styles.note}>{id}</Text>)}
