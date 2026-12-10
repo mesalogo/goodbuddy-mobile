@@ -5,6 +5,8 @@ import {modelRequestHeadersSchema,modelRequestBodySchema} from './model-request-
 import {checkedCustomization} from './request-customization.ts'
 import {supportedTextProtocolSchema,checkedProtocolSettings} from './model-protocol.ts'
 
+export class ModelProfileProtocolError extends Error {}
+
 type Connection = Omit<DirectChatRequest,'messages'|'signal'|'allowInsecureHttp'>
 type Profile = {id:string; name:string}
 type ProfileRow = Profile & {state:'staging'|'active'|'deleting'}
@@ -93,7 +95,11 @@ export async function openModelProfiles(db:ChatSqlite,secrets:ProfileSecrets){
     let value:string|null
     try{value=await secrets.get(secretKey(id))}catch{throw new Error('Secure model configuration is unavailable')}
     if(value===null)throw new Error('Secure model configuration is missing; remove and recreate this profile')
-    try{return connection(JSON.parse(value))}catch{throw new Error('Secure model configuration is invalid')}
+    let parsed:unknown
+    try{parsed=JSON.parse(value)}catch{throw new Error('Secure model configuration is invalid')}
+    if(parsed!==null&&typeof parsed==='object'&&'protocol' in parsed&&parsed.protocol!==undefined&&!supportedTextProtocolSchema.safeParse(parsed.protocol).success)
+      throw new ModelProfileProtocolError('Saved model protocol is incompatible')
+    try{return connection(parsed)}catch{throw new Error('Secure model configuration is invalid')}
   }
   const erase=async(id:string)=>{
     try{

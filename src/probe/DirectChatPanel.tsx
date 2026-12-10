@@ -9,6 +9,7 @@ import { File } from 'expo-file-system'
 import { openChatStore, runStoredChat, type ChatStore, type ChatTurn, type Conversation, type LocalProject } from './direct-chat-store'
 
 import { openModelProfiles, type ModelProfiles } from '../model/model-profiles'
+import {readScopedSelection,verifyScopedSelection,type ScopedSelection} from '../model/model-selection'
 import { nativeProfileSecrets } from '../model/native-profile-secrets'
 import { listModels } from '../model/model-catalog'
 import { DirectChatError } from '../model/direct-chat'
@@ -127,6 +128,36 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [pendingProfiles,setPendingProfiles]=useState<{id:string;name:string}[]>([])
   const [selectedProfile,setSelectedProfile]=useState<string|null>(null)
   const [profileInfo,setProfileInfo]=useState('')
+  const [layerRevision,setLayerRevision]=useState(0)
+  // Reference identities invalidate the preview immediately on any owner change.
+  const [scopePreview,setScopePreview]=useState<{selection:ScopedSelection;conversationId:string;projects:typeof projects;conversations:typeof conversations;profiles:typeof profiles;revision:number}|null>(null)
+  const [layerStatus,setLayerStatus]=useState('')
+  const previewCurrent=scopePreview?.conversationId===conversationId&&scopePreview.projects===projects&&scopePreview.conversations===conversations&&scopePreview.profiles===profiles&&scopePreview.revision===layerRevision
+  const selection=previewCurrent?scopePreview.selection:null
+  useEffect(()=>{
+    let alive=true
+    if(!store||!profileStore||!conversationId){setScopePreview(null);return}
+    void readScopedSelection(store,profileStore,conversationId).then(next=>{
+      if(alive)setScopePreview({selection:next,conversationId,projects,conversations,profiles,revision:layerRevision})
+    }).catch(()=>{if(alive){setScopePreview(null);setLayerStatus('Unable to read model selection. Reopen storage or refresh before sending.')}})
+    return ()=>{alive=false}
+  },[store,profileStore,conversationId,projects,conversations,profiles,layerRevision])
+  const changeLayer=(layer:'project'|'conversation',profileId:string|null)=>{
+    if(!store||!profileStore||!selection||busy||active.current||reopening.current||customizingProfile)return
+    const id=layer==='project'?selection.projectId:conversationId
+    if(!id)return
+    reopening.current=true;setBusy(true);setLayerStatus('');setError('')
+    const run=(async()=>{
+      if(profileId!==null)await profileStore.resolve(profileId)
+      await store.setModelLayer(layer,id,profileId)
+      const result=await readScopedSelection(store,profileStore,conversationId)
+      if(result.layers[layer]!==profileId)throw new Error('Layer readback mismatch')
+      if(mounted.current){setSelectedMaterialIds([]);setLayerRevision(v=>v+1);setLayerStatus('Model selection saved. Review the active destination before sending.')}
+    })().catch(()=>{if(mounted.current){setLayerRevision(v=>v+1);setLayerStatus('Model selection change not confirmed. Refresh and inspect before sending.')}})
+      .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
+    pending.current=run
+  }
+
   const [profileName,setProfileName]=useState('')
   const [customHeaders,setCustomHeaders]=useState('')
   const [customBody,setCustomBody]=useState('')
@@ -740,38 +771,46 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     setSelectedMaterialIds(ids=>[...ids,row.id]);setMaterialStatus('')
   }
   const send=()=>{
-    if(!store||!profileStore||!materialStore||!conversationId||active.current||reopening.current||customizingProfile||!prompt.trim()||(selectedProfile&&!profileInfo))return
+    if(!store||!profileStore||!materialStore||!conversationId||active.current||reopening.current||customizingProfile||!prompt.trim()||!connectionReady||!selection)return
     const controller=new AbortController()
     active.current=controller
     setBusy(true);setError('')
     const text=prompt
     followLatest.current=true;Keyboard.dismiss();setScopeExpanded(false)
     const run=(async()=>{
-      // Resolve the selected credential immediately before the explicit user send.
-      // Never use an ad hoc key or endpoint as a fallback for a saved profile.
-      const connection=selectedProfile ? await profileStore.resolve(selectedProfile) :
-        unsavedConnection()
+      // Fresh SQLite membership, global choice and secure envelope must match the displayed selection.
+      let fresh:ScopedSelection
+      try{fresh=await verifyScopedSelection(store,profileStore,conversationId,selection)}catch(error){
+        if(mounted.current){setLayerRevision(v=>v+1);setLayerStatus('Model destination changed or is unavailable. Review the destination and send again.')}
+        throw error
+      }
+      const connection=fresh.connection??unsavedConnection()
       if(controller.signal.aborted)return
       if(mounted.current){setPrompt('');setSelectedMaterialIds([])}
       drafts.current.delete(conversationId)
       await runStoredChat({
         store,conversationId,id:Crypto.randomUUID(),prompt:text,
         connection:{...connection,signal:controller.signal},
-        materials:{store:materialStore,ids:selectedMaterialIds},includeHistory,
+        materials:{store:materialStore,ids:selectedMaterialIds},includeHistory,modelSelection:{source:fresh.choice.source,profileId:fresh.choice.profileId},
         fetcher,onCommitted:rows=>{if(mounted.current)setTurns(rows)}
       })
       const list=await store.conversations()
       if(mounted.current)setConversations(list)
-    })().catch(()=>{if(mounted.current){setError('Chat preparation failed. Check model configuration, selected file format, size and integrity; reopen storage if needed.');setPrompt(text);setSelectedMaterialIds(selectedMaterialIds)}})
+    })().catch(error=>{if(mounted.current){setError(error instanceof Error&&['Model destination changed','Model selection requires repair'].includes(error.message)?'Model destination changed or is unavailable. Review the active connection and send again.':'Chat preparation failed. Check model configuration, selected file format, size and integrity; reopen storage if needed.');setPrompt(text);setSelectedMaterialIds(selectedMaterialIds)}})
       .finally(()=>{active.current=null;pending.current=null;if(mounted.current)setBusy(false)})
     pending.current=run
   }
 
-  const connectionReady=!customizingProfile&&(selectedProfile!==null?!!profileInfo:!!baseUrl.trim()&&!!model.trim())
-  let destination='Choose a model connection'
-  if(customizingProfile){destination='Save or cancel request-field edits before sending'}
-  else if(selectedProfile!==null){destination=profileInfo||'Saved connection unavailable'}
-  else if(connectionReady){try{destination=new URL(baseUrl).origin+' · '+model.trim()+' · '+protocolLabel(modelProtocol)}catch{destination='Invalid model URL'}}
+  const connectionReady=!customizingProfile&&!!selection&&(selection.status==='ready'||(selection.status==='unsaved'&&!!baseUrl.trim()&&!!model.trim()))
+  let destination='Reading model selection…'
+  if(customizingProfile)destination='Save or cancel request-field edits before sending'
+  else if(selection?.status==='repair-required')destination='Model selection requires repair · '+selection.choice.ignored?.layer+' · '+selection.choice.ignored?.reason
+  else if(selection?.status==='unavailable')destination='Saved '+selection.choice.source+' connection unavailable'
+  else if(selection?.connection){const c=selection.connection;destination=selection.choice.source+' · '+(profiles.find(p=>p.id===selection.choice.profileId)?.name??'Saved connection')+' · '+new URL(c.baseUrl).origin+' · '+c.model+' · '+protocolLabel(c.protocol)}
+  else if(selection?.status==='unsaved'){
+    destination='Choose a model connection'
+    if(connectionReady)try{destination='global · '+new URL(baseUrl).origin+' · '+model.trim()+' · '+protocolLabel(modelProtocol)}catch{destination='Invalid model URL'}
+  }
   const previewUrl=preview&&'text' in preview?readablePageUrl(preview.text,__DEV__):null
   const currentTitle=conversations.find(c=>c.id===conversationId)?.title??'Opening local workspace…'
   return <KeyboardAvoidingView style={styles.workspace} behavior={Platform.OS==='ios'?'padding':'height'}>
@@ -971,6 +1010,24 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           </>}
           {page==='models'&&<>
     <Text style={styles.heading}>Model connection</Text>
+    <Text style={styles.heading}>Active conversation model</Text>
+    <Text style={connectionReady?styles.note:styles.error}>{destination}</Text>
+    {selection?.status==='repair-required'&&<Text style={styles.error}>A saved reference is missing or incompatible. Proposed inherited source: {selection.choice.profileId?selection.choice.source+' · '+(profiles.find(p=>p.id===selection.choice.profileId)?.name??'Unavailable'):'Global unsaved connection'}. Explicitly clear or replace the broken reference; nothing is sent automatically.</Text>}
+    <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>setLayerRevision(v=>v+1)}><Text>Refresh model selection</Text></Pressable>
+    {selection&&(['project','conversation'] as const).map(layer=>{
+      if(layer==='project'&&!selection.projectId)return <Text key={layer} style={styles.note}>Independent conversation · no project layer</Text>
+      const current=selection.layers[layer],disabled=busy||!!customizingProfile||(layer==='project'&&currentProject?.status==='archived')
+      return <View key={layer} style={{gap:6}}>
+        <Text style={styles.note}>{layer==='project'?'Project model · '+(currentProject?.name??'Project'):'Conversation model'}</Text>
+        <Pressable accessibilityRole="button" accessibilityLabel={'Inherit '+layer+' model'} accessibilityState={{selected:current===null}} disabled={disabled} style={[styles.secondary,current===null&&styles.selected]} onPress={()=>changeLayer(layer,null)}><Text>Inherit {layer==='project'?'global':'project / global'}</Text></Pressable>
+        {profiles.map(p=><Pressable key={p.id} accessibilityRole="button" accessibilityLabel={layer+' model '+p.name} accessibilityState={{selected:current===p.id}} disabled={disabled} style={[styles.secondary,current===p.id&&styles.selected]} onPress={()=>changeLayer(layer,p.id)}><Text>{p.name}</Text></Pressable>)}
+        {current!==null&&!profiles.some(p=>p.id===current)&&<Text style={styles.error}>Saved connection missing. Choose a replacement or inherit.</Text>}
+        {layer==='project'&&currentProject?.status==='archived'&&<Text style={styles.note}>Restore the project to edit its model selection.</Text>}
+      </View>
+    })}
+    {!!layerStatus&&<Text style={styles.note}>{layerStatus}</Text>}
+    <Text style={styles.heading}>Global default and saved connections</Text>
+    <Text style={styles.note}>Selecting a connection below changes the global default. Explicit project and conversation choices remain unchanged. Catalog checks apply to the selected global connection.</Text>
     <Text style={styles.note}>The selected connection receives your message and the materials/history you choose. Saved profiles are local to this device.</Text>
     <Pressable accessibilityRole="button" disabled={busy||!profileStore} style={[styles.secondary,selectedProfile===null&&styles.selected]} onPress={()=>changeProfile('select')}><Text>Unsaved connection</Text></Pressable>
     {profiles.map(p=><View key={p.id} style={styles.rename}>
@@ -1032,7 +1089,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       <View style={styles.userBubble}><Text style={styles.note}>You</Text><Text selectable style={styles.prompt}>{t.prompt}</Text></View>
       <Text style={styles.heading}>Assistant</Text>
       {t.requestContext&&<View style={{gap:3}}>
-        <Text selectable style={styles.note}>Prepared request: {t.requestContext.origin} · {t.requestContext.model}{t.requestContext.protocol?' · '+t.requestContext.protocol:''} · {t.requestContext.includeHistory?'with history':'current message only'}</Text>
+        <Text selectable style={styles.note}>Prepared request: {t.requestContext.origin} · {t.requestContext.model}{t.requestContext.protocol?' · '+t.requestContext.protocol:''}{t.requestContext.modelSelection?' · '+t.requestContext.modelSelection.source:''} · {t.requestContext.includeHistory?'with history':'current message only'}</Text>
         <Text style={styles.note}>Prepared materials: {t.requestContext.materials.length} (not delivery proof)</Text>
         {t.requestContext.materials.map(ref=><Text key={ref.id} selectable style={styles.note}>{ref.name} · {ref.mimeType} · {ref.size} bytes · SHA-256 {ref.sha256}</Text>)}
       </View>}
@@ -1066,7 +1123,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           {!scopeExpanded&&selectedImageCount>0&&<Text style={styles.note}>{selectedImageCount} image(s): original bytes and metadata sent to the chosen model. Vision support required.</Text>}
           <View style={styles.composeRow}>
     <TextInput accessibilityLabel="Direct chat prompt" onFocus={()=>setScopeExpanded(false)} style={[styles.input,styles.composeInput]} multiline value={prompt} onChangeText={setPrompt} placeholder="Write a message" editable={!busy}/>
-    <Pressable accessibilityRole="button" disabled={busy||!!customizingProfile||!store||!profileStore||!materialStore||!prompt.trim()||(selectedProfile!==null?!profileInfo:!baseUrl.trim()||!model.trim())} style={styles.button} onPress={send}><Text style={styles.buttonText}>Send to model</Text></Pressable>
+    <Pressable accessibilityRole="button" disabled={busy||!!customizingProfile||!store||!profileStore||!materialStore||!prompt.trim()||!connectionReady} style={styles.button} onPress={send}><Text style={styles.buttonText}>Send to model</Text></Pressable>
 
           </View>
         </View>}

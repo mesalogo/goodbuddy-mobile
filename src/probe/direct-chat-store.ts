@@ -6,6 +6,7 @@ import type { LocalMaterials } from './local-materials.ts'
 import { createOpenAIChatCompletionsUrl,createOpenAIResponsesUrl } from '../model/openai-endpoint.ts'
 import { createAnthropicMessagesUrl } from '../model/anthropic-endpoint.ts'
 import { effectiveProtocol } from '../model/model-protocol.ts'
+import {profileReferenceSchema,type ModelSource} from '../model/model-selection.ts'
 
 export type TurnStatus = 'streaming' | 'complete' | 'failed' | 'cancelled' | 'interrupted' | 'truncated' | 'filtered'
 export type ChatTurn = { id: string; prompt: string; answer: string; reasoning: string; status: TurnStatus; error: string | null; requestContext: RequestContext | null }
@@ -70,6 +71,12 @@ export async function openChatStore(db: ChatSqlite) {
   if(!conversationColumns.some(column=>column.name==='project_id'))
     await db.execAsync('ALTER TABLE direct_chat_conversations ADD COLUMN project_id TEXT REFERENCES local_projects(id) ON DELETE RESTRICT')
   await db.execAsync('CREATE INDEX IF NOT EXISTS direct_chat_project ON direct_chat_conversations(project_id)')
+  // NULL means inherit. Keep deleted references visible until explicitly repaired.
+  const projectColumns=await db.getAllAsync<{name:string}>('PRAGMA table_info(local_projects)')
+  if(!projectColumns.some(column=>column.name==='model_profile_id'))
+    await db.execAsync('ALTER TABLE local_projects ADD COLUMN model_profile_id TEXT')
+  if(!conversationColumns.some(column=>column.name==='model_profile_id'))
+    await db.execAsync('ALTER TABLE direct_chat_conversations ADD COLUMN model_profile_id TEXT')
   const requireChange = (result: {changes:number}) => {
     if(result.changes !== 1) throw new Error('Chat turn is absent or no longer active')
   }
@@ -87,6 +94,17 @@ export async function openChatStore(db: ChatSqlite) {
     if(result.changes!==1)throw new Error('Project or conversation is unavailable, or target project is archived')
   }
   return {
+    async modelLayers(conversationId:string){
+      const rows=await db.getAllAsync<{projectId:string|null;project:string|null;conversation:string|null}>(`SELECT c.project_id AS projectId,p.model_profile_id AS project,c.model_profile_id AS conversation FROM direct_chat_conversations c LEFT JOIN local_projects p ON p.id=c.project_id WHERE c.id=?`,conversationId)
+      if(!rows[0])throw new Error('Conversation unavailable')
+      return rows[0]
+    },
+    async setModelLayer(layer:'project'|'conversation',id:string,profileId:string|null){
+      if(profileId!==null)profileReferenceSchema.parse(profileId)
+      if(layer==='project')projectChange(await db.runAsync('UPDATE local_projects SET model_profile_id=? WHERE id=? AND status=\'active\'',profileId,id))
+      else if(layer==='conversation')projectChange(await db.runAsync('UPDATE direct_chat_conversations SET model_profile_id=? WHERE id=?',profileId,id))
+      else throw new Error('Invalid model layer')
+    },
     projects:()=>db.getAllAsync<LocalProject>(`SELECT p.id,p.name,p.description,p.status,p.created_at AS createdAt,p.updated_at AS updatedAt,COUNT(c.id) AS conversationCount
       FROM local_projects p LEFT JOIN direct_chat_conversations c ON c.project_id=p.id
       GROUP BY p.id ORDER BY p.status ASC,p.updated_at DESC,p.rowid DESC`),
@@ -175,6 +193,7 @@ export async function runStoredChat(input:{
   connection:Omit<DirectChatRequest,'messages'>; fetcher?:typeof fetch;
   materials?: {store:LocalMaterials;ids:readonly string[]}; includeHistory?:boolean;
   onCommitted?: (turns:ChatTurn[])=>void
+  modelSelection?:{source:ModelSource;profileId:string|null}
 }):Promise<ChatTurn[]> {
   const {store,conversationId,id,connection,fetcher,onCommitted}=input
   const prompt=input.prompt.trim()
@@ -193,7 +212,7 @@ export async function runStoredChat(input:{
   if(connection.signal?.aborted)throw new Error('Request cancelled before preparation')
   // Atomically persist the intended input manifest with the turn, not the
   // material content itself. This is preparation evidence, not delivery proof.
-  await store.begin(conversationId,id,prompt,{materials:selected.references,origin:url.origin,model:connection.model.trim(),includeHistory,...(connection.protocol===undefined?{}:{protocol})})
+  await store.begin(conversationId,id,prompt,{materials:selected.references,origin:url.origin,model:connection.model.trim(),includeHistory,...(connection.protocol===undefined?{}:{protocol}),...(input.modelSelection?{modelSelection:input.modelSelection}:{})})
   const refresh=async()=>{const rows=await store.list(conversationId);onCommitted?.(rows);return rows}
   let status:Exclude<TurnStatus,'streaming'>='failed'
   let failure:string|null='Model stream ended without terminal evidence'
