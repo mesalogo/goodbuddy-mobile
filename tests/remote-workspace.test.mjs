@@ -20,11 +20,12 @@ function peer(options={}){
  let closed=false,handshake=false,queue=new Uint8Array(),notify,closeCount=0
  const requests=[]
  const enqueue=bytes=>{const b=new Uint8Array(queue.length+bytes.length);b.set(queue);b.set(bytes,queue.length);queue=b;notify?.();notify=undefined}
+ const prefaces=[]
  const stream={
   async read(n){while(!queue.length&&!closed)await new Promise(r=>{notify=r});if(closed)return new Uint8Array();const k=Math.min(queue.length,n,13),v=queue.slice(0,k);queue=queue.slice(k);return v},
   async write(bytes){
    if(closed)throw Error('closed')
-   if(!handshake){const n=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength).getUint32(0);assert.equal(n,bytes.length-4);attachPrefaceSchema.parse(JSON.parse(dec.decode(bytes.slice(4))));handshake=true;enqueue(packet({...welcome,...options.welcome}));return}
+   if(!handshake){const n=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength).getUint32(0);assert.equal(n,bytes.length-4);prefaces.push(attachPrefaceSchema.parse(JSON.parse(dec.decode(bytes.slice(4)))));handshake=true;enqueue(packet({...welcome,...options.welcome}));return}
    const frame=decodeAgentFrame(bytes),m=JSON.parse(dec.decode(frame.payload));requests.push(m)
    const ch=new AgentChannelState({connectionId:welcome.connectionId,generation:welcome.generation,channelId:frame.header.channelId,channelEpoch:frame.header.channelEpoch,inboundDirection:'main-to-agent'})
    ch.acceptInbound(frame.header)
@@ -52,7 +53,7 @@ function peer(options={}){
   },
   async close(){if(!closed)closeCount++;closed=true;notify?.();notify=undefined}
  }
- return {stream,requests,get closeCount(){return closeCount}}
+ return {stream,requests,prefaces,get closeCount(){return closeCount}}
 }
 const open=(p,extra={})=>prepareRemoteReadWorkspace({stream:p.stream,config,requestId:randomUUID(),nonce:randomUUID(),prompt:'read evidence',signal:new AbortController().signal,newCallId:randomUUID,...extra})
 const call=(ws,name,args,signal=new AbortController().signal)=>ws.call({id:randomUUID(),name,arguments:JSON.stringify(args)},signal)
@@ -376,4 +377,88 @@ test('unauthorized delegation never starts child; cancellation propagates and re
   const recovered=(await store.list('c')).at(-1)
   assert.equal(recovered.status,'interrupted');assert.equal(recovered.toolTrace.activities[0].subagent.state,'interrupted');assert.equal(recovered.toolTrace.activities[0].subagent.modelCalls[0].terminal,'interrupted')
  }finally{await ws2.close().catch(()=>undefined);raw.close()}
+})
+
+test('managed Host identity and workspace references are reusable, revisioned, secret-free and survive SQLite reopen',async()=>{
+ const {DatabaseSync}=await import('node:sqlite')
+ const {mkdtempSync,rmSync}=await import('node:fs'),{join}=await import('node:path'),{tmpdir}=await import('node:os')
+ const {openChatStore}=await import('../src/probe/direct-chat-store.ts')
+ const {snapshot}=await import('../src/probe/managed-host.ts')
+ const dir=mkdtempSync(join(tmpdir(),'gb-managed-host-')),file=join(dir,'chat.db')
+ let raw=new DatabaseSync(file)
+ const openStore=()=>openChatStore({async execAsync(s){raw.exec(s)},async runAsync(s,...p){return raw.prepare(s).run(...p)},async getAllAsync(s,...p){return raw.prepare(s).all(...p).map(r=>({...r}))}})
+ const {paths,root,...identity}=config
+ const draft={...identity,name:'Reusable fixture'}
+ const id=randomUUID(),legacy={...identity,root}
+ try{
+   let store=await openStore()
+   await store.createConversation('a','A');await store.createConversation('b','B')
+   await store.setRemoteHost('a',legacy)
+   const h=await store.managedHosts.create(id,draft)
+   assert.equal(h.revision,1);assert.equal(h.hostKeyGeneration,1)
+   await assert.rejects(store.managedHosts.create(randomUUID(),{...draft,password:'not allowed'}))
+   await assert.rejects(store.managedHosts.update(snapshot(h),{...draft,programmingTools:['process_execute']}))
+   await store.managedHosts.bind('a',snapshot(h),root)
+   await store.managedHosts.bind('b',snapshot(h),'/another')
+   raw.close();raw=new DatabaseSync(file);store=await openStore()
+   assert.deepEqual(await store.managedHosts.list(),[h])
+   assert.equal((await store.managedHosts.binding('a')).stale,false)
+   assert.equal((await store.managedHosts.binding('b')).root,'/another')
+   assert.deepEqual(await store.remoteHost('a'),legacy)
+   await assert.rejects(store.managedHosts.assertCurrent(snapshot(h),{...legacy,user:'different'}))
+   const renamed=await store.managedHosts.update(snapshot(h),{...draft,name:'Renamed'})
+   assert.equal(renamed.revision,2);assert.equal(renamed.hostKeyGeneration,1)
+   assert.equal((await store.managedHosts.binding('a')).stale,true)
+   await assert.rejects(store.managedHosts.assertCurrent(snapshot(h)))
+   await assert.rejects(store.managedHosts.bind('b',snapshot(h),'/wrong'))
+   await assert.rejects(store.managedHosts.update(snapshot(h),draft))
+   const rotated=await store.managedHosts.update(snapshot(renamed),{...draft,hostKey:'SHA256:'+'B'.repeat(43)})
+   assert.equal(rotated.revision,3);assert.equal(rotated.hostKeyGeneration,2)
+   const installed=await store.managedHosts.update(snapshot(rotated),{...draft,hostKey:rotated.hostKey,binaryDigest:'sha256:'+'b'.repeat(64)})
+   assert.equal(installed.revision,4);assert.equal(installed.hostKeyGeneration,2)
+   await store.managedHosts.bind('a',snapshot(installed),'/reviewed')
+   assert.equal((await store.managedHosts.binding('a')).stale,false)
+   assert.equal((await store.managedHosts.binding('b')).stale,true)
+   await assert.rejects(store.managedHosts.remove(snapshot(rotated)))
+   await store.managedHosts.remove(snapshot(installed))
+   assert.equal(await store.managedHosts.read(id),null);assert.deepEqual(await store.managedHosts.list(),[])
+   assert.equal((await store.managedHosts.binding('a')).host,null);assert.equal((await store.managedHosts.binding('b')).stale,true)
+   await assert.rejects(store.managedHosts.create(id,draft))
+   await store.managedHosts.unbind('a');assert.equal(await store.managedHosts.binding('a'),null)
+   assert.deepEqual(await store.remoteHost('a'),legacy) // old data preserved; UI does not auto-fallback from retired pointer
+   raw.close();raw=new DatabaseSync(file);store=await openStore()
+   assert.equal((await store.managedHosts.binding('b')).host,null)
+   assert.deepEqual({...raw.prepare('SELECT identity,retired FROM managed_ssh_hosts WHERE id=?').get(id)},{identity:'{}',retired:1})
+ }finally{raw.close();rmSync(dir,{recursive:true,force:true})}
+})
+
+test('managed attach passes actual revision and key generation; stale identity before attach or dispatch fails closed',async()=>{
+ const {DatabaseSync}=await import('node:sqlite'),{snapshot}=await import('../src/probe/managed-host.ts')
+ const raw=new DatabaseSync(':memory:');let store=await sqliteSubagent(raw)
+ const {paths,root,...identity}=config
+ const draft={...identity,name:'Host'}
+ try{
+   await store.createConversation('c','C')
+   const h=await store.managedHosts.create(randomUUID(),draft)
+   const changed=await store.managedHosts.update(snapshot(h),{...draft,hostKey:'SHA256:'+'B'.repeat(43)})
+   const selected={...config,hostKey:changed.hostKey}
+   const expected=snapshot(changed)
+   const p=peer(),assertHostCurrent=()=>store.managedHosts.assertCurrent(expected,selected)
+   const ws=await open(p,{config:selected,managedHost:expected,assertHostCurrent})
+   assert.equal(p.prefaces[0].hostRevision,2);assert.equal(p.prefaces[0].hostKeyGeneration,2)
+   assert.deepEqual(ws.receipt.managedHost,expected)
+   assert.equal(ws.receipt.agentVersion,'0.16.10');assert.equal(ws.receipt.architecture,'arm64');assert.equal(ws.receipt.capabilityGeneration,3)
+   assert.equal((await call(ws,'workspace_read_text',{path:'selected.txt'})).state,'completed')
+   const before=p.requests.length
+   await store.managedHosts.remove(expected)
+   await assert.rejects(call(ws,'workspace_read_text',{path:'selected.txt'}))
+   assert.equal(p.requests.length,before)
+   await ws.close()
+   const stale=peer()
+   await assert.rejects(open(stale,{config:selected,managedHost:expected,assertHostCurrent}))
+   assert.equal(stale.prefaces.length,0);assert.equal(stale.requests.length,0);assert.equal(stale.closeCount,1)
+   const noCheck=peer()
+   await assert.rejects(open(noCheck,{config:selected,managedHost:expected}))
+   assert.equal(noCheck.prefaces.length,0);assert.equal(noCheck.closeCount,1)
+ }finally{raw.close()}
 })

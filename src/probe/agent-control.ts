@@ -39,9 +39,9 @@ export class AgentControl {
   private closed=false
   private writes:Promise<void>=Promise.resolve()
   private constructor(private stream:AgentByteStream,private reader:PacketReader,readonly welcome:AttachWelcome){void this.receive()}
-  static async connect(stream:AgentByteStream,input:{controllerId:string;clientNonce:string;installationId:string;binaryDigest:string}){
+  static async connect(stream:AgentByteStream,input:{controllerId:string;clientNonce:string;installationId:string;binaryDigest:string;hostRevision?:number;hostKeyGeneration?:number}){
     try{
-      const preface=attachPrefaceSchema.parse({type:'goodbuddy-agent-attach',protocol:AGENT_PROTOCOL_VERSION,goodBuddyVersion:'0.1.0-mobile',controllerId:input.controllerId,clientNonce:input.clientNonce,hostRevision:1,hostKeyGeneration:1})
+      const preface=attachPrefaceSchema.parse({type:'goodbuddy-agent-attach',protocol:AGENT_PROTOCOL_VERSION,goodBuddyVersion:'0.1.0-mobile',controllerId:input.controllerId,clientNonce:input.clientNonce,hostRevision:input.hostRevision??1,hostKeyGeneration:input.hostKeyGeneration??1})
       const body=enc.encode(JSON.stringify(preface));const packet=new Uint8Array(4+body.length);new DataView(packet.buffer).setUint32(0,body.length);packet.set(body,4);await stream.write(packet)
       const length=new DataView((await new PacketReader(stream).take(4)).buffer).getUint32(0)
       if(!length||length>4096)throw new Error('Invalid Agent welcome size')
