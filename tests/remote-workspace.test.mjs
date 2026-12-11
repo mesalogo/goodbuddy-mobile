@@ -436,15 +436,17 @@ test('managed attach passes actual revision and key generation; stale identity b
  const {DatabaseSync}=await import('node:sqlite'),{snapshot}=await import('../src/probe/managed-host.ts')
  const raw=new DatabaseSync(':memory:');let store=await sqliteSubagent(raw)
  const {paths,root,...identity}=config
- const draft={...identity,name:'Host'}
+ const installationId='agent-'+'a'.repeat(64)
+ const draft={...identity,installationId,name:'Host'}
  try{
    await store.createConversation('c','C')
    const h=await store.managedHosts.create(randomUUID(),draft)
    const changed=await store.managedHosts.update(snapshot(h),{...draft,hostKey:'SHA256:'+'B'.repeat(43)})
-   const selected={...config,hostKey:changed.hostKey}
+   const selected={...config,installationId,hostKey:changed.hostKey}
    const expected=snapshot(changed)
-   const p=peer(),assertHostCurrent=()=>store.managedHosts.assertCurrent(expected,selected)
-   const ws=await open(p,{config:selected,managedHost:expected,assertHostCurrent})
+   const p=peer({welcome:{installationId},status:{installationId}}),assertHostCurrent=()=>store.managedHosts.assertCurrent(expected,selected)
+   const registryInspection=await registryFixture(selected)
+   const ws=await open(p,{config:selected,managedHost:expected,assertHostCurrent,registryInspection})
    assert.equal(p.prefaces[0].hostRevision,2);assert.equal(p.prefaces[0].hostKeyGeneration,2)
    assert.deepEqual(ws.receipt.managedHost,expected)
    assert.equal(ws.receipt.agentVersion,'0.16.10');assert.equal(ws.receipt.architecture,'arm64');assert.equal(ws.receipt.capabilityGeneration,3)
@@ -455,7 +457,7 @@ test('managed attach passes actual revision and key generation; stale identity b
    assert.equal(p.requests.length,before)
    await ws.close()
    const stale=peer()
-   await assert.rejects(open(stale,{config:selected,managedHost:expected,assertHostCurrent}))
+   await assert.rejects(open(stale,{config:selected,managedHost:expected,assertHostCurrent,registryInspection}))
    assert.equal(stale.prefaces.length,0);assert.equal(stale.requests.length,0);assert.equal(stale.closeCount,1)
    const noCheck=peer()
    await assert.rejects(open(noCheck,{config:selected,managedHost:expected}))
@@ -518,16 +520,73 @@ test('registry expectation matches observed status before any workspace access; 
   const h=await store.managedHosts.create(randomUUID(),{...identity,name:'Imported registry',installationId:current.installationId,installationExpectation:expectation})
   const expected=snapshot(h),assertHostCurrent=()=>store.managedHosts.assertCurrent(expected,selected)
   const p=peer({welcome:{installationId:current.installationId},status:{installationId:current.installationId}})
-  const ws=await open(p,{config:selected,managedHost:expected,assertHostCurrent})
+  const registryInspection=await registryFixture(selected)
+  const ws=await open(p,{config:selected,managedHost:expected,assertHostCurrent,registryInspection})
   assert.deepEqual(ws.receipt.installationExpectation,expectation)
   assert.equal(ws.receipt.observedPlatform,'darwin');assert.equal(ws.receipt.agentVersion,current.agentVersion);assert.equal(ws.receipt.architecture,current.arch)
   assert.deepEqual(p.requests.map(r=>r.method),['agent/status','agent/capabilities','workspace/validate','workspace/modelTools'])
   await ws.close()
   for(const changed of [{agentVersion:'0.16.11'},{architecture:'x64'},{draining:true}]){
     const bad=peer({welcome:{installationId:current.installationId},status:{installationId:current.installationId,...changed}})
-    await assert.rejects(open(bad,{config:selected,managedHost:expected,assertHostCurrent}))
+    await assert.rejects(open(bad,{config:selected,managedHost:expected,assertHostCurrent,registryInspection}))
     assert.deepEqual(bad.requests.map(r=>r.method),['agent/status'])
     assert.equal(bad.closeCount,1)
   }
+ }finally{raw.close()}
+})
+
+async function registryFixture(selected,changes={}){
+ const {observeRemoteRegistry}=await import('../src/probe/installation-expectation.ts'),{createHash}=await import('node:crypto')
+ const current={installationId:selected.installationId,agentVersion:'0.16.10',manifestSha256:selected.binaryDigest.slice(7),arch:'arm64',protocol:AGENT_PROTOCOL_VERSION,...changes}
+ const initial=await observeRemoteRegistry(enc.encode(JSON.stringify({formatVersion:1,current})),async s=>createHash('sha256').update(s).digest('hex'),selected)
+ return {initial,recheck:async()=>initial}
+}
+
+test('managed registry inspection must precede fixed attach and recheck exact authenticated bytes',async()=>{
+ const {inspectAndAttachManaged}=await import('../src/probe/managed-agent-attach.ts')
+ const {createHash}=await import('node:crypto')
+ const current={installationId:'agent-'+'a'.repeat(64),agentVersion:'0.16.10',manifestSha256:'a'.repeat(64),arch:'arm64',protocol:AGENT_PROTOCOL_VERSION}
+ const selected={...config,installationId:current.installationId}
+ const raw=JSON.stringify({formatVersion:1,current})
+ const host={...selected,name:'Fixture',id:randomUUID(),revision:1,hostKeyGeneration:1}
+ const signal=new AbortController().signal
+ let reads=0,attaches=0,checks=0,bytes=enc.encode(raw)
+ const input={config:selected,signal,assertHostCurrent:async()=>{checks++;return host},readRegistry:async()=>{reads++;return bytes},attach:async()=>{attaches++;return true},digest:async s=>createHash('sha256').update(s).digest('hex')}
+ const inspection=await inspectAndAttachManaged(input)
+ assert.equal(reads,1);assert.equal(attaches,1);assert.equal(checks,2)
+ assert.equal(inspection.initial.source,'authenticated-sftp-registry')
+ assert.equal(inspection.initial.registrySha256,await input.digest(raw))
+ assert.deepEqual(await inspection.recheck(),inspection.initial)
+ bytes=enc.encode(raw+' ')
+ await assert.rejects(inspection.recheck(),/changed/)
+ assert.equal(attaches,1)
+ for(const invalid of [enc.encode('{}'),enc.encode(JSON.stringify({formatVersion:1,current:{...current,installationId:'agent-'+'b'.repeat(64)}})),new Uint8Array(1048577),Uint8Array.of(0xff)]){
+  bytes=invalid;await assert.rejects(inspectAndAttachManaged(input))
+ }
+ assert.equal(attaches,1)
+ bytes=enc.encode(raw)
+ const cancelled=new AbortController();cancelled.abort()
+ await assert.rejects(inspectAndAttachManaged({...input,signal:cancelled.signal}))
+ assert.equal(attaches,1)
+})
+
+test('managed connection requires registry evidence and rejects changed registry before workspace validation',async()=>{
+ const {DatabaseSync}=await import('node:sqlite'),{snapshot}=await import('../src/probe/managed-host.ts')
+ const raw=new DatabaseSync(':memory:'),store=await sqliteSubagent(raw)
+ const installationId='agent-'+'a'.repeat(64),selected={...config,installationId}
+ const {paths,root,...identity}=selected
+ try{
+  const host=await store.managedHosts.create(randomUUID(),{...identity,name:'Registry'})
+  const expected=snapshot(host),assertHostCurrent=()=>store.managedHosts.assertCurrent(expected,selected)
+  const options={welcome:{installationId},status:{installationId}}
+  const noEvidence=peer(options)
+  await assert.rejects(open(noEvidence,{config:selected,managedHost:expected,assertHostCurrent}))
+  assert.equal(noEvidence.prefaces.length,0);assert.equal(noEvidence.closeCount,1)
+  const registryInspection=await registryFixture(selected)
+  const p=peer(options),ws=await open(p,{config:selected,managedHost:expected,assertHostCurrent,registryInspection})
+  assert.deepEqual(ws.receipt.remoteRegistry,registryInspection.initial);await ws.close()
+  const changed=peer(options)
+  await assert.rejects(open(changed,{config:selected,managedHost:expected,assertHostCurrent,registryInspection:{...registryInspection,recheck:async()=>({...registryInspection.initial,registrySha256:'b'.repeat(64)})}}))
+  assert.deepEqual(changed.requests.map(r=>r.method),['agent/status']);assert.equal(changed.closeCount,1)
  }finally{raw.close()}
 })

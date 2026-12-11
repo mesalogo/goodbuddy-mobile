@@ -897,8 +897,8 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         const assertHostCurrent=remote.managedHost?()=>store.managedHosts.assertCurrent(remote.managedHost!,remote.config):undefined
         await assertHostCurrent?.()
         if(controller.signal.aborted)return
-        const stream=await openNativeAgentSsh(remote.config,{password:remote.password,privateKey:remote.privateKey},requestId,controller.signal)
-        remoteWorkspace=await prepareRemoteReadWorkspace({stream,config:remote.config,requestId,nonce:Crypto.randomUUID(),prompt:text,signal:controller.signal,newCallId:Crypto.randomUUID,...(remote.managedHost?{managedHost:remote.managedHost,assertHostCurrent}:{})})
+        const stream=await openNativeAgentSsh(remote.config,{password:remote.password,privateKey:remote.privateKey},requestId,controller.signal,assertHostCurrent?{assertHostCurrent,digest:digestHistory}:undefined)
+        remoteWorkspace=await prepareRemoteReadWorkspace({stream,config:remote.config,requestId,nonce:Crypto.randomUUID(),prompt:text,signal:controller.signal,newCallId:Crypto.randomUUID,...(remote.managedHost?{managedHost:remote.managedHost,assertHostCurrent,registryInspection:stream.registryInspection}:{})})
       }
       if(mounted.current){setPrompt('');setSelectedMaterialIds([]);setReadOnlyTools(false)}
       drafts.current.delete(conversationId)
@@ -1288,6 +1288,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         {t.requestContext.remoteWorkspace&&<Text selectable style={styles.note}>Remote workspace: {t.requestContext.remoteWorkspace.host}:{t.requestContext.remoteWorkspace.port} · {t.requestContext.remoteWorkspace.root} · generation {t.requestContext.remoteWorkspace.generation} · {t.requestContext.remoteWorkspace.enabledTools?.join(', ')??t.requestContext.remoteWorkspace.paths.length+' selected file(s)'}{t.requestContext.remoteWorkspace.outputLifetime?' · live handles only during original request; saved copies shown below':''}</Text>}
         {t.requestContext.remoteWorkspace?.managedHost&&<Text selectable style={styles.note}>Managed Host {t.requestContext.remoteWorkspace.managedHost.id} · revision {t.requestContext.remoteWorkspace.managedHost.revision} · key generation {t.requestContext.remoteWorkspace.managedHost.hostKeyGeneration} · Agent {t.requestContext.remoteWorkspace.agentVersion} / {t.requestContext.remoteWorkspace.architecture} · capability generation {t.requestContext.remoteWorkspace.capabilityGeneration}</Text>}
         {t.requestContext.remoteWorkspace?.installationExpectation&&<Text selectable style={styles.note}>Agent matched imported registry expectation · {t.requestContext.remoteWorkspace.observedPlatform} · {t.requestContext.remoteWorkspace.installationExpectation.registrySha256} · not bundle verification</Text>}
+        {t.requestContext.remoteWorkspace?.remoteRegistry&&<Text selectable style={styles.note}>Authenticated registry current entry matched Agent status · {t.requestContext.remoteWorkspace.remoteRegistry.registrySha256} · not signed bundle verification</Text>}
         {t.requestContext.toolScope&&<Text style={styles.note}>Read-only workspace scope: {t.requestContext.toolScope.paths.length} selected text file(s)</Text>}
         <Text style={styles.note}>Prepared materials: {t.requestContext.materials.length} (not delivery proof)</Text>
         {t.requestContext.materials.map(ref=><Text key={ref.id} selectable style={styles.note}>{ref.name} · {ref.mimeType} · {ref.size} bytes · SHA-256 {ref.sha256}</Text>)}
