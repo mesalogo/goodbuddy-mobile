@@ -39,9 +39,10 @@ function peer(options={}){
     case 'workspace/modelTools':{
      const r=remoteModelToolsRequestSchema.parse(m.params)
      assert.equal(r.workspaceId,handle.workspaceId);assert.equal(r.generation,handle.generation)
-     if(r.action.kind==='list')result=catalog
+     if(r.action.kind==='list')result=options.catalog??catalog
      else if(r.action.kind==='release')result={kind:'done'}
-     else if(r.action.kind==='call'){tool=true;if(options.hold)return;assert.equal(r.action.name,'workspace_read_text');assert.equal(r.action.arguments.path,'selected.txt');result=options.result??{kind:'result',result:{parts:[{type:'text',text:content}],contextBytes:enc.encode(content).length}}}
+     else if(r.action.kind==='read'&&options.action)result=options.action(r.action)
+     else if(r.action.kind==='call'){tool=true;if(options.hold)return;if(options.action)result=options.action(r.action);else{assert.equal(r.action.name,'workspace_read_text');assert.equal(r.action.arguments.path,'selected.txt');result=options.result??{kind:'result',result:{parts:[{type:'text',text:content}],contextBytes:enc.encode(content).length}}}}
      else assert.fail('Unexpected remote action');break
     }
     default:assert.fail('Unexpected method '+m.method)
@@ -118,4 +119,78 @@ test('stored chat reuses remote tool scope, reads back actual receipt, and ordin
   await runStoredChat({store,conversationId:'c',id:randomUUID(),prompt:'ordinary',connection,fetcher:async(_,init)=>{const b=JSON.parse(init.body);assert.equal(b.tools,undefined);assert.ok(!JSON.stringify(b).includes('FIXTURE-READ'));return response(choice({content:'Ordinary'}),choice({},'stop'),'[DONE]')}})
   assert.equal(p.requests.filter(r=>r.params?.action?.kind==='call').length,1)
  }finally{await ws.close();raw?.close();rmSync(root,{recursive:true,force:true})}
+})
+
+const nativeResult=(value,outputReferences)=>{const text=JSON.stringify(value);return {kind:'result',result:{parts:[{type:'text',text}],contextBytes:enc.encode(text).length,...(outputReferences?{outputReferences}:{})}}}
+const programmingConfig=(...tools)=>({...config,paths:[],programmingTools:tools})
+const names=ws=>ws.toolScope.definitions.map(t=>t.function.name)
+test('explicit capability selection intersects actual catalog, never falls back from rejected mutation lease',async()=>{
+ const p=peer({action:()=>nativeResult({exitCode:1,stdout:'',stderr:'',stdoutTruncated:false,stderrTruncated:false})})
+ const ws=await open(p,{config:programmingConfig('workspace_rg')})
+ assert.deepEqual(names(ws),['workspace_read_text','workspace_rg','output_read'])
+ assert.equal((await call(ws,'workspace_apply_patch',{patch:'invalid'})).state,'recoverable')
+ assert.equal((await call(ws,'process_execute',{command:'not authorized'})).state,'recoverable')
+ assert.equal(p.requests.length,4)
+ const r=await call(ws,'workspace_rg',{args:['-F','nothing','.']});assert.equal(JSON.parse(r.result).exitCode,1)
+ await ws.close()
+ const rejected=peer();await assert.rejects(open(rejected,{config:programmingConfig('workspace_apply_patch')}))
+ assert.equal(rejected.requests.filter(r=>r.method==='workspace/validate').length,1)
+ assert.equal(rejected.requests.find(r=>r.method==='workspace/validate').params.requestedAccess,'read-write')
+ assert.ok(!rejected.requests.some(r=>r.params?.action?.kind==='call'))
+ const missing=peer({handle:{access:'read-write'},catalog:{kind:'tools',tools:catalog.tools.filter(t=>t.name!=='process_execute')}})
+ await assert.rejects(open(missing,{config:programmingConfig('process_execute')}))
+ assert.ok(!missing.requests.some(r=>r.params?.action?.kind==='call'))
+})
+test('retained host output is read by originating call and exact UTF-8 byte cursor, then released',async()=>{
+ const body='界'.repeat(6000)+'\n',bytes=enc.encode(body),ref={handle:'process:fixture',totalBytes:bytes.length,nextCursor:3000}
+ const p=peer({handle:{access:'read-write'},action:a=>{
+   if(a.kind==='call')return nativeResult({exitCode:3,stdout:'界'.repeat(1000),stderr:'ERR',stdoutTruncated:true,stderrTruncated:false,stdoutReference:ref},[ref])
+   assert.equal(a.handle,ref.handle)
+   return {kind:'page',page:{handle:a.handle,content:dec.decode(bytes.subarray(a.cursor)),cursor:a.cursor,nextCursor:bytes.length,totalBytes:bytes.length,eof:true}}
+ }})
+ const ws=await open(p,{config:programmingConfig('process_execute')})
+ const executed=await call(ws,'process_execute',{command:'synthetic fixture',timeoutMs:10000})
+ const value=JSON.parse(executed.result)
+ assert.equal(value.exitCode,3);assert.equal(value.stderr,'ERR')
+ assert.deepEqual(executed.outputReferences,[{...ref,nextCursor:0}])
+ const nativeCall=p.requests.find(r=>r.params?.action?.kind==='call').params.action
+ let cursor=0,read=''
+ while(cursor<bytes.length){const r=await call(ws,'output_read',{handle:ref.handle,cursor,limitBytes:7777});const page=JSON.parse(r.result);assert.equal(page.cursor,cursor);assert.equal(page.nextCursor,cursor+enc.encode(page.content).length);cursor=page.nextCursor;read+=page.content}
+ assert.equal(read,body)
+ assert.ok(p.requests.filter(r=>r.params?.action?.kind==='read').every(r=>r.params.action.callId===nativeCall.callId))
+ const count=p.requests.length;assert.equal((await call(ws,'output_read',{handle:'process:other'})).state,'recoverable');assert.equal(p.requests.length,count)
+ await ws.close()
+ assert.deepEqual(p.requests.at(-2).params.action,{kind:'release',callId:nativeCall.callId});assert.equal(p.requests.at(-1).method,'workspace/close')
+})
+test('complete host previews can be locally retained without inventing missing bytes',async()=>{
+ const body='a\\b\n界'.repeat(1600)
+ const p=peer({action:()=>nativeResult({exitCode:0,stdout:body,stderr:'',stdoutTruncated:false,stderrTruncated:false})})
+ const ws=await open(p,{config:programmingConfig('workspace_rg')})
+ const r=await call(ws,'workspace_rg',{args:['--files']});const ref=JSON.parse(r.result).stdoutReference
+ let cursor=0,text=''
+ while(cursor<ref.totalBytes){const page=JSON.parse((await call(ws,'output_read',{handle:ref.handle,cursor,limitBytes:1700})).result);text+=page.content;cursor=page.nextCursor}
+ assert.equal(text,body);assert.equal(ref.totalBytes,enc.encode(body).length)
+ assert.equal(p.requests.filter(r=>r.params?.action?.kind==='read').length,0);await ws.close()
+})
+test('host-reported mutation failure is not recoverable replay; corrupted page is rejected',async()=>{
+ const p=peer({handle:{access:'read-write'},action:()=>({kind:'error',message:'Partial patch failed',nextAction:'retry'})})
+ const ws=await open(p,{config:programmingConfig('workspace_apply_patch')})
+ const r=await call(ws,'workspace_apply_patch',{patch:'synthetic'});assert.equal(r.state,'failed');assert.equal(r.stopAfterFailure,true);assert.ok(r.result.includes('inspect actual state'));await ws.close()
+ const ref={handle:'rg:fixture',nextCursor:0,totalBytes:3}
+ const p2=peer({action:a=>a.kind==='call'?nativeResult({exitCode:0,stdout:'',stderr:'',stdoutTruncated:true,stderrTruncated:false,stdoutReference:ref},[ref]):{kind:'page',page:{handle:ref.handle,content:'abc',cursor:0,nextCursor:2,totalBytes:3,eof:false}}})
+ const ws2=await open(p2,{config:programmingConfig('workspace_rg')})
+ await call(ws2,'workspace_rg',{args:['--files']});await assert.rejects(call(ws2,'output_read',{handle:ref.handle}),e=>e.code==='transport');await ws2.close()
+})
+test('nonsecret Host connection details persist without any authorization or credentials',async()=>{
+ const {DatabaseSync}=await import('node:sqlite');const {openChatStore}=await import('../src/probe/direct-chat-store.ts')
+ const raw=new DatabaseSync(':memory:');const db={async execAsync(s){raw.exec(s)},async runAsync(s,...p){return raw.prepare(s).run(...p)},async getAllAsync(s,...p){return raw.prepare(s).all(...p).map(r=>({...r}))}}
+ try{
+  let store=await openChatStore(db);await store.createConversation('a','Host');await store.createConversation('b','Other')
+  const {paths,...host}=config;await store.setRemoteHost('a',host);store=await openChatStore(db)
+  assert.deepEqual(await store.remoteHost('a'),host);assert.equal(await store.remoteHost('b'),null)
+  await assert.rejects(store.setRemoteHost('a',{...host,programmingTools:['process_execute']}))
+  await assert.rejects(store.setRemoteHost('a',{...host,password:'not permitted'}))
+  assert.deepEqual(await store.remoteHost('a'),host)
+  await store.setRemoteHost('a',null);assert.equal(await store.remoteHost('a'),null)
+ }finally{raw.close()}
 })

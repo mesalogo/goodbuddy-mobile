@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import {toolOutputReferenceSchema} from '../model/direct-tool-contract'
 
 // Narrow mobile slice of GoodBuddy's shared AgentRequest contract.
 // Source: mesalogo/goodbuddy/src/shared/contracts.ts (AgentRequest).
@@ -18,7 +19,7 @@ export const mobileAgentEventSchema = z.discriminatedUnion('type', [
   z.object({
     requestId: z.string().uuid(), type: z.literal('tool'), callId: z.string(), name: z.string(),
     state: z.enum(['pending', 'running', 'completed', 'failed', 'recoverable']),
-    summary: z.string(), input: z.string().optional(), output: z.string().optional(), error: z.string().optional()
+    summary: z.string(), input: z.string().optional(), output: z.string().optional(), outputReferences:z.array(toolOutputReferenceSchema).max(2).optional(), error: z.string().optional()
   }).strict(),
   z.object({ requestId: z.string().uuid(), type: z.literal('done'), sessionId: z.string().optional() }).strict(),
   z.object({ requestId: z.string().uuid(), type: z.literal('error'), status: z.enum(['failed', 'cancelled']), message: z.string() }).strict()
