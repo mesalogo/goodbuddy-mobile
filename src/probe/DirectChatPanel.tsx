@@ -17,7 +17,7 @@ import { parseCustomizationDraft } from '../model/request-customization'
 import {usageLabel} from '../model/model-usage'
 import {defaultCompressionSettings,compressionSettingsSchema,prepareCompressedHistory,defaultSummaryPrompt,readSummaryProfile,verifySummaryProfile,type SummaryModelSource,type SummaryProfilePreview} from '../model/context-compression'
 import {estimateContextInputTokens} from '../shared/portable/context-window'
-import { protocolLabel, effectiveProtocol, defaultAnthropicMaximumOutputTokens, type SupportedTextProtocol } from '../model/model-protocol'
+import { protocolLabel, defaultAnthropicMaximumOutputTokens, type SupportedTextProtocol } from '../model/model-protocol'
 import { MarkdownAnswer } from './MarkdownAnswer'
 import { openLocalMaterials, type LocalMaterials, type MaterialRow } from './local-materials'
 import { openLocalMatters,MATTER_ENTRY_KINDS,MAX_MATTER_CONTEXT_ENTRIES,type LocalMatters,type LocalMatter,type MatterConversation,type MatterEntry,type MatterEntryKind } from './local-matters'
@@ -895,7 +895,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     destination='Choose a model connection'
     if(connectionReady)try{destination='global · '+new URL(baseUrl).origin+' · '+model.trim()+' · '+protocolLabel(modelProtocol)}catch{destination='Invalid model URL'}
   }
-  const toolModeAvailable=!!selectedMaterialIds.length&&selectedMaterials.length===selectedMaterialIds.length&&selectedMaterials.every(m=>m.mimeType.startsWith('text/'))&&effectiveProtocol(selection?.connection?selection.connection.protocol:modelProtocol)==='openai-chat-completions'
+  const toolModeAvailable=!!selectedMaterialIds.length&&selectedMaterials.length===selectedMaterialIds.length&&selectedMaterials.every(m=>m.mimeType.startsWith('text/'))
   const configuredWindow=selection?.connection?.contextWindowTokens??(selection?.status==='unsaved'&&contextWindowDraft.trim()?Number(contextWindowDraft):undefined)
   const roughInput=!busy&&prompt.trim()&&selectedMaterialIds.length===0?estimateContextInputTokens({history:includeHistory?turnHistory(turns):[],prompt:prompt.trim()}):undefined
   const previewUrl=preview&&'text' in preview?readablePageUrl(preview.text,__DEV__):null
@@ -1049,7 +1049,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       </>:<Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={startVoice}><Text>Record voice note</Text></Pressable>}
       {!recording&&<Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>{void voicePort.stopPlayback().then(()=>setMaterialStatus('Local playback stopped.')).catch(()=>setMaterialStatus('Unable to stop playback.'))}}><Text>Stop playback</Text></Pressable>}
     </View>}
-    <Pressable accessibilityRole="checkbox" accessibilityLabel="Read selected text with tools" accessibilityState={{checked:readOnlyTools}} disabled={busy||(!toolModeAvailable&&!readOnlyTools)} style={[styles.secondary,readOnlyTools&&styles.selected]} onPress={()=>setReadOnlyTools(v=>!v)}><Text>{readOnlyTools?'Read-only workspace tools enabled for next request':'Use read-only workspace tools (selected text, Chat Completions)'}</Text></Pressable>
+    <Pressable accessibilityRole="checkbox" accessibilityLabel="Read selected text with tools" accessibilityState={{checked:readOnlyTools}} disabled={busy||(!toolModeAvailable&&!readOnlyTools)} style={[styles.secondary,readOnlyTools&&styles.selected]} onPress={()=>setReadOnlyTools(v=>!v)}><Text>{readOnlyTools?'Read-only workspace tools enabled for next request':'Use read-only workspace tools (selected text)'}</Text></Pressable>
     {readOnlyTools&&<Text style={styles.note}>Only the selected text files are available. File names, hashes and model-requested pages go to the current model. Up to four reads, no shell or writes.</Text>}
     <TextInput accessibilityLabel="Material text or link" value={materialText} onChangeText={setMaterialText} style={[styles.input,{minHeight:60}]} multiline maxLength={64000} placeholder="Save text or link without fetching" editable={!busy}/>
     <Pressable accessibilityRole="button" disabled={busy||!materialStore||!materialText.trim()} style={styles.secondary} onPress={()=>materialAction('note')}><Text>Save text or link</Text></Pressable>
@@ -1278,14 +1278,14 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
 
     <Text style={styles.note}>Selected materials: {selectedMaterialIds.length} · {selectedBytes} bytes. {readOnlyTools?'Only the selected file manifest and requested pages are sent.':'Selected text and original image bytes are included once; they are not automatically attached to later turns. Images require a vision-capable model and may contain location or other metadata.'}</Text>
     {selectedMaterials.map(row=><Text key={row.id} style={styles.note}>{row.name} · {row.size} bytes</Text>)}
-    <Pressable accessibilityRole="checkbox" accessibilityLabel="Read selected text with tools" accessibilityState={{checked:readOnlyTools}} disabled={busy||(!toolModeAvailable&&!readOnlyTools)} style={[styles.secondary,readOnlyTools&&styles.selected]} onPress={()=>setReadOnlyTools(v=>!v)}><Text>{readOnlyTools?'Read-only workspace tools enabled for next request':'Use read-only workspace tools (selected text, Chat Completions)'}</Text></Pressable>
+    <Pressable accessibilityRole="checkbox" accessibilityLabel="Read selected text with tools" accessibilityState={{checked:readOnlyTools}} disabled={busy||(!toolModeAvailable&&!readOnlyTools)} style={[styles.secondary,readOnlyTools&&styles.selected]} onPress={()=>setReadOnlyTools(v=>!v)}><Text>{readOnlyTools?'Read-only workspace tools enabled for next request':'Use read-only workspace tools (selected text)'}</Text></Pressable>
     {readOnlyTools&&<Text style={styles.note}>Only the selected text files are available by relative path. File names, hashes and model-requested pages go to the current model; each read and subsequent model call is recorded. Up to four reads, no shell or writes.</Text>}
     {!!selectedMaterialIds.length&&<Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>setSelectedMaterialIds([])}><Text>Clear selected materials</Text></Pressable>}
     <Pressable accessibilityRole="checkbox" accessibilityLabel="Include conversation history" accessibilityState={{checked:includeHistory}} disabled={busy} style={[styles.secondary,includeHistory&&styles.selected]} onPress={()=>setIncludeHistory(value=>!value)}><Text>{includeHistory?'Include conversation history':'Current message only (no history)'}</Text></Pressable>
 
     <Text style={styles.note}>Earlier messages and answers may quote material content. Turn off history to omit those messages. Sending gives the chosen model service the selected data; its retention policy applies.</Text>
           </ScrollView>}
-          {readOnlyTools&&<Text style={styles.note}>Read-only tools on · {toolModeAvailable?'selected text files only':'choose text files and Chat Completions'}</Text>}
+          {readOnlyTools&&<Text style={styles.note}>Read-only tools on · {toolModeAvailable?'selected text files only':'choose text files'}</Text>}
           {!scopeExpanded&&<Text style={styles.note}>{selectedMaterialIds.length} selected file(s) · {selectedBytes} bytes. {includeHistory?'Prior messages may contain material excerpts.':'No prior messages sent.'}</Text>}
           {!scopeExpanded&&selectedImageCount>0&&<Text style={styles.note}>{selectedImageCount} image(s): original bytes and metadata sent to the chosen model. Vision support required.</Text>}
           {includeHistory&&compressionState?.settings.enabled&&<Text style={styles.note}>{summaryDestination} · automatic compression may send earlier history and incur usage.</Text>}

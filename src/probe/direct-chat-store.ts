@@ -298,7 +298,7 @@ export async function runStoredChat(input:{
   const prior=await store.list(conversationId)
   if(prior.some(t=>t.status==='streaming')) throw new Error('Conversation already has an active request')
   const includeHistory=input.includeHistory!==false
-  if(input.readOnlyTools&&(!input.materials||effectiveProtocol(connection.protocol)!=='openai-chat-completions'))throw new Error('Read-only tools require selected text materials and Chat Completions')
+  if(input.readOnlyTools&&!input.materials)throw new Error('Read-only tools require selected text materials')
   const workspace=input.readOnlyTools&&input.materials?await prepareMaterialWorkspace({store:input.materials.store,ids:input.materials.ids,conversationId,prompt}):undefined
   const selected=workspace?{references:workspace.entries.map(({path:_,...reference})=>reference),prompt:workspace.prompt}:input.materials
     ? await prepareMaterialContext({store:input.materials.store,ids:input.materials.ids,conversationId,prompt})
@@ -351,10 +351,11 @@ export async function runStoredChat(input:{
         trace.modelCalls.push(receipt)
         await commit()
         let call:ToolCall|undefined
+        let replay:ToolExchange['replay']
         let text='',reasoning=''
         try{
           for await(const event of streamDirectToolRound(request,exchanges,fetcher)){
-            if(event.type==='tool-call'){call=event.call;receipt.terminal='tool_calls'}
+            if(event.type==='tool-call'){call=event.call;replay=event.replay;receipt.terminal='tool_calls'}
             else if(event.type==='usage'){receipt.usage=event.usage;await commit()}
             else if(event.type==='finish'){
               receipt.terminal=event.reason
@@ -391,7 +392,7 @@ export async function runStoredChat(input:{
         Object.assign(activity,{state:result.state,output:result.result})
         await commit()
         if(signal.aborted)throw new DirectChatError('cancelled','Workspace read cancelled')
-        exchanges.push({call,text,reasoning,result:result.result})
+        exchanges.push({call,text,reasoning,result:result.result,isError:result.state!=='completed',...(replay?{replay}:{})})
       }
     }
   } catch(error) {

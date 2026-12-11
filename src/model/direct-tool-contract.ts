@@ -18,7 +18,7 @@ export const maxToolCalls=4
 export const toolCallSchema=z.object({id:z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/u),name:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u),arguments:z.string().max(4096)}).strict()
 export type ToolCall=z.infer<typeof toolCallSchema>
 const resultSchema=z.string().max(32_768)
-export const toolExchangeSchema=z.object({call:toolCallSchema,text:z.string().max(32768),reasoning:z.string().max(32768),result:resultSchema}).strict()
+export const toolExchangeSchema=z.object({call:toolCallSchema,text:z.string().max(32768),reasoning:z.string().max(32768),result:resultSchema,isError:z.boolean().optional(),replay:z.object({protocol:z.enum(['anthropic-messages','openai-responses']),items:z.array(z.record(z.string(),z.unknown())).max(64)}).strict().optional()}).strict()
 export type ToolExchange=z.infer<typeof toolExchangeSchema>
 // The same pending/running/completed/failed/recoverable projection as Desktop AgentEvent.
 export const toolActivitySchema=z.object({requestId:z.string().uuid(),type:z.literal('tool'),callId:z.string().min(1).max(128),name:z.string().min(1).max(128),
