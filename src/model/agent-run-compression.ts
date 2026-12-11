@@ -129,12 +129,14 @@ export function createAgentRunCompression(input:{
    compact,
    request:()=>withSummary(state.summary,state.coveredCallIds),
    exchanges,
-   append:(round:ExecutionRound,usage:ModelUsage|null,output:string,reasoning:string)=>{
+   append:(round:ExecutionRound,usage:ModelUsage|null)=>{
+     state.rounds.push(round)
      if(settings.enabled&&settings.agentRunEnabled){
        const reported=reportedContextTokens(effectiveProtocol(request.protocol),usage??undefined)
-       state.latestContext=reported===undefined?{tokens:estimate(withSummary(state.summary,state.coveredCallIds),state.rounds)+estimateTextTokens(output)+estimateTextTokens(reasoning),source:'estimated'}:{tokens:reported,source:'provider'}
+       // Without provider usage, estimate the next actual protocol request,
+       // including this completed tool result and its exact replay metadata.
+       state.latestContext=reported===undefined?{tokens:estimate(withSummary(state.summary,state.coveredCallIds),state.rounds),source:'estimated'}:{tokens:reported,source:'provider'}
      }
-     state.rounds.push(round)
    }
  }
 }

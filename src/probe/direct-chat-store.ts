@@ -488,7 +488,7 @@ export async function runStoredChat(input:{
           await retain(activity,result,runSignal)
           if('stopAfterFailure' in result&&result.stopAfterFailure)throw new DirectChatError('transport','Host reported tool failure; inspect actual effects before retrying')
           if(runSignal.aborted)throw new DirectChatError('cancelled','Workspace request cancelled')
-          compression.append({activityId:activity.callId,exchange:{call,text,reasoning,result:result.result,isError:result.state!=='completed',...(replay?{replay}:{})}},receipt.usage,text,reasoning)
+          compression.append({activityId:activity.callId,exchange:{call,text,reasoning,result:result.result,isError:result.state!=='completed',...(replay?{replay}:{})}},receipt.usage)
         }
         throw new DirectChatError('unsupported-output','Tool round limit reached')
       }

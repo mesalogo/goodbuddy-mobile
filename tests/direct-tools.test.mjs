@@ -347,3 +347,20 @@ test('execution summary destination changed during receipt commit prevents summa
  assert.equal(turn.toolTrace.compressions[0].model,'reviewed-summary')
  assert.equal(turn.toolTrace.compressions[0].usage,null)
 }))
+
+test('execution compression without provider usage estimates the next serialized request including the completed tool result',()=>fixture(async f=>{
+ const settings={...runSettings,triggerTokens:8000};await f.store.setCompressionSettings('c',settings)
+ await f.materials.importFile('earlier','c','Large.txt','text/plain',new TextEncoder().encode('first\n'+'界'.repeat(4000)+'\nlast'))
+ const call=toolFrame('large-no-usage','earlier/Large.txt','workspace_read_text',true,JSON.stringify({path:'earlier/Large.txt',offsetBytes:0})).filter(e=>typeof e==='string'||!e.usage)
+ const bodies=[]
+ const rows=await send(f,{includeHistory:false,materials:{store:f.materials,ids:['earlier']},compression:{digest:runDigest,id:'unused',expectedSettings:settings},fetcher:async(_,init)=>{
+   const b=JSON.parse(init.body);bodies.push(b)
+   if(bodies.length===1)return response(...call)
+   if(!b.tools){const source=JSON.parse(b.messages.at(-1).content);assert.match(source.earlierRounds[0].result,/界{100}/u);return response(...answer('Selected file read.'))}
+   return response(...answer('Done'))
+ }})
+ const row=rows.at(-1);assert.equal(row.status,'complete');assert.equal(bodies.length,3,'large completed tool result should trigger summary before next model round')
+ assert.equal(bodies[1].tools,undefined);assert.ok(bodies[2].tools);assert.equal(bodies[2].messages.filter(m=>m.role==='tool').length,0)
+ const receipt=row.toolTrace.compressions[0];assert.equal(receipt.state,'complete');assert.equal(receipt.triggerMetric.source,'estimated');assert.equal(receipt.triggerMetric.tokens,receipt.estimatedBeforeTokens);assert.ok(receipt.estimatedBeforeTokens>=8000);assert.ok(receipt.estimatedAfterTokens<receipt.estimatedBeforeTokens)
+ assert.equal(row.toolTrace.activities.length,1);assert.equal(row.toolTrace.activities[0].state,'completed');await f.reopen();assert.deepEqual((await f.store.list('c')).at(-1),row)
+}))
