@@ -35,6 +35,7 @@ import { canIncludeMaterial, selectionWithinLimits, MATERIAL_LIMIT_NOTE } from '
 import { requireOptionalNativeModule } from 'expo'
 import { parseNativeShare,saveNativeShare,type NativeShareState,type IncomingSharePort } from './incoming-share'
 import { readablePageUrl,saveWebReading,WebReadError } from './web-reading'
+import type {ManagedHost} from './managed-host'
 import {RemoteWorkspacePanel,type RemoteWorkspaceSelection} from './RemoteWorkspacePanel'
 import {openNativeAgentSsh,nativeAgentSsh} from './native-agent-ssh'
 import {prepareRemoteReadWorkspace,remoteHostConfigSchema,type RemoteHostConfig,type RemoteReadWorkspace} from './remote-workspace'
@@ -189,11 +190,14 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [readOnlyTools,setReadOnlyTools]=useState(false)
   const [remoteSelection,setRemoteSelection]=useState<(RemoteWorkspaceSelection & {conversationId:string})|null>(null)
   const remoteActive=useRef(false)
+  const remoteForegroundEpoch=useRef(0)
   const [savedRemoteHost,setSavedRemoteHost]=useState<RemoteHostConfig|null>(null)
   const [remoteHostReading,setRemoteHostReading]=useState(false)
+  const [hostLibrary,setHostLibrary]=useState<ManagedHost[]>([])
+  const [hostBinding,setHostBinding]=useState<Awaited<ReturnType<ChatStore['managedHosts']['binding']>>>(null)
   useEffect(()=>{setRemoteSelection(null)},[conversationId,store])
   useEffect(()=>{
-    const listener=AppState.addEventListener('change',state=>{if(state!=='active'){setRemoteSelection(null);if(remoteActive.current)active.current?.abort()}})
+    const listener=AppState.addEventListener('change',state=>{if(state!=='active'){remoteForegroundEpoch.current++;setRemoteSelection(null);if(remoteActive.current)active.current?.abort()}})
     return ()=>listener.remove()
   },[])
   const [compressionRevision,setCompressionRevision]=useState(0)
@@ -890,8 +894,11 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         // Consume the explicit scope before the connection attempt; never
         // restore credentials or silently repeat a failed attach.
         setRemoteSelection(null);remoteActive.current=true
-        const stream=await openNativeAgentSsh(remote.config,{password:remote.password,privateKey:remote.privateKey},requestId,controller.signal)
-        remoteWorkspace=await prepareRemoteReadWorkspace({stream,config:remote.config,requestId,nonce:Crypto.randomUUID(),prompt:text,signal:controller.signal,newCallId:Crypto.randomUUID})
+        const assertHostCurrent=remote.managedHost?()=>store.managedHosts.assertCurrent(remote.managedHost!,remote.config):undefined
+        await assertHostCurrent?.()
+        if(controller.signal.aborted)return
+        const stream=await openNativeAgentSsh(remote.config,{password:remote.password,privateKey:remote.privateKey},requestId,controller.signal,assertHostCurrent?{assertHostCurrent,digest:digestHistory}:undefined)
+        remoteWorkspace=await prepareRemoteReadWorkspace({stream,config:remote.config,requestId,nonce:Crypto.randomUUID(),prompt:text,signal:controller.signal,newCallId:Crypto.randomUUID,...(remote.managedHost?{managedHost:remote.managedHost,assertHostCurrent,registryInspection:stream.registryInspection}:{})})
       }
       if(mounted.current){setPrompt('');setSelectedMaterialIds([]);setReadOnlyTools(false)}
       drafts.current.delete(conversationId)
@@ -1194,14 +1201,22 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       {matchingModels.length===0&&<Text style={styles.note}>No matching models.</Text>}
     </>}
           </>}
-          {page==='remote-workspace'&&<RemoteWorkspacePanel key={conversationId} initialHost={savedRemoteHost} onForget={async()=>{if(!store)throw Error('Storage unavailable');await store.setRemoteHost(conversationId,null);if(await store.remoteHost(conversationId)!==null)throw Error('Removal not confirmed');setSavedRemoteHost(null)}} onCancel={()=>{setRemoteSelection(null);navigate('chat')}} onSelect={async value=>{
+          {page==='remote-workspace'&&store&&<RemoteWorkspacePanel key={conversationId} initialHost={savedRemoteHost} hosts={store.managedHosts} initialHosts={hostLibrary} initialBinding={hostBinding} onForget={async()=>{await store.setRemoteHost(conversationId,null);await store.managedHosts.unbind(conversationId);if(await store.remoteHost(conversationId)!==null||await store.managedHosts.binding(conversationId)!==null)throw Error('Removal not confirmed');setSavedRemoteHost(null);setHostBinding(null)}} onCancel={()=>{setRemoteSelection(null);navigate('chat')}} onSelect={async value=>{
+              const epoch=remoteForegroundEpoch.current
+              if(value.managedHost){await store.managedHosts.assertCurrent(value.managedHost,value.config)}
               if(value.saveHost){
                 if(!store||reopening.current)throw Error('Storage unavailable')
                 reopening.current=true;setBusy(true)
-                try{const {paths:_,programmingTools:__,...host}=value.config;await store.setRemoteHost(conversationId,remoteHostConfigSchema.parse(host));const saved=await store.remoteHost(conversationId);if(JSON.stringify(saved)!==JSON.stringify(host))throw Error('Host readback mismatch')}
+                try{
+                  if(value.managedHost){await store.managedHosts.bind(conversationId,value.managedHost,value.config.root)}
+                  else{
+                    if(await store.managedHosts.binding(conversationId))throw Error('Remove the saved Host reference before saving a one-request connection')
+                    const {paths:_,programmingTools:__,...host}=value.config;await store.setRemoteHost(conversationId,remoteHostConfigSchema.parse(host));const saved=await store.remoteHost(conversationId);if(JSON.stringify(saved)!==JSON.stringify(host))throw Error('Host readback mismatch')
+                  }
+                }
                 finally{reopening.current=false;if(mounted.current)setBusy(false)}
               }
-              if(!mounted.current||AppState.currentState!=='active')throw Error('Foreground scope changed')
+              if(!mounted.current||AppState.currentState!=='active'||remoteForegroundEpoch.current!==epoch)throw Error('Foreground scope changed')
               setRemoteSelection({...value,conversationId});setSelectedMaterialIds([]);setReadOnlyTools(false);navigate('chat')
             }}/> }
           {page==='context'&&<>
@@ -1271,6 +1286,9 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         <Text selectable style={styles.note}>Prepared request: {t.requestContext.origin} · {t.requestContext.model}{t.requestContext.protocol?' · '+t.requestContext.protocol:''}{t.requestContext.modelSelection?' · '+t.requestContext.modelSelection.source:''} · {t.requestContext.includeHistory?'with history':'current message only'}</Text>
         {t.requestContext.compression&&<Text style={styles.note}>Context summary used: {t.requestContext.compression.coveredMessageCount} covered messages</Text>}
         {t.requestContext.remoteWorkspace&&<Text selectable style={styles.note}>Remote workspace: {t.requestContext.remoteWorkspace.host}:{t.requestContext.remoteWorkspace.port} · {t.requestContext.remoteWorkspace.root} · generation {t.requestContext.remoteWorkspace.generation} · {t.requestContext.remoteWorkspace.enabledTools?.join(', ')??t.requestContext.remoteWorkspace.paths.length+' selected file(s)'}{t.requestContext.remoteWorkspace.outputLifetime?' · live handles only during original request; saved copies shown below':''}</Text>}
+        {t.requestContext.remoteWorkspace?.managedHost&&<Text selectable style={styles.note}>Managed Host {t.requestContext.remoteWorkspace.managedHost.id} · revision {t.requestContext.remoteWorkspace.managedHost.revision} · key generation {t.requestContext.remoteWorkspace.managedHost.hostKeyGeneration} · Agent {t.requestContext.remoteWorkspace.agentVersion} / {t.requestContext.remoteWorkspace.architecture} · capability generation {t.requestContext.remoteWorkspace.capabilityGeneration}</Text>}
+        {t.requestContext.remoteWorkspace?.installationExpectation&&<Text selectable style={styles.note}>Agent matched imported registry expectation · {t.requestContext.remoteWorkspace.observedPlatform} · {t.requestContext.remoteWorkspace.installationExpectation.registrySha256} · not bundle verification</Text>}
+        {t.requestContext.remoteWorkspace?.remoteRegistry&&<Text selectable style={styles.note}>Authenticated registry current entry matched Agent status · {t.requestContext.remoteWorkspace.remoteRegistry.registrySha256} · not signed bundle verification</Text>}
         {t.requestContext.toolScope&&<Text style={styles.note}>Read-only workspace scope: {t.requestContext.toolScope.paths.length} selected text file(s)</Text>}
         <Text style={styles.note}>Prepared materials: {t.requestContext.materials.length} (not delivery proof)</Text>
         {t.requestContext.materials.map(ref=><Text key={ref.id} selectable style={styles.note}>{ref.name} · {ref.mimeType} · {ref.size} bytes · SHA-256 {ref.sha256}</Text>)}
@@ -1317,7 +1335,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           </View>
           {scopeExpanded&&<ScrollView style={{maxHeight:180}} nestedScrollEnabled keyboardShouldPersistTaps="handled" contentContainerStyle={{gap:6}}>
 
-    {nativeAgentSsh&&<Pressable accessibilityRole="button" disabled={busy||remoteHostReading} style={styles.secondary} onPress={()=>{if(reopening.current)return;setRemoteSelection(null);reopening.current=true;setRemoteHostReading(true);void (async()=>{try{const saved=store?await store.remoteHost(conversationId):null;if(!mounted.current||AppState.currentState!=='active')return;setSavedRemoteHost(saved);reopening.current=false;navigate('remote-workspace')}catch{setError('Saved Host details unavailable; reopen storage to inspect.')}finally{reopening.current=false;setRemoteHostReading(false)}})()}}><Text>Configure remote workspace</Text></Pressable>}
+    {nativeAgentSsh&&<Pressable accessibilityRole="button" disabled={busy||remoteHostReading} style={styles.secondary} onPress={()=>{if(reopening.current)return;setRemoteSelection(null);reopening.current=true;setRemoteHostReading(true);void (async()=>{try{const binding=store?await store.managedHosts.binding(conversationId):null;const saved=store&&!binding?await store.remoteHost(conversationId):null;const library=store?await store.managedHosts.list():[];if(!mounted.current||AppState.currentState!=='active')return;setHostBinding(binding);setHostLibrary(library);setSavedRemoteHost(saved);reopening.current=false;navigate('remote-workspace')}catch{setError('Saved Host details unavailable; reopen storage to inspect.')}finally{reopening.current=false;setRemoteHostReading(false)}})()}}><Text>Configure remote workspace</Text></Pressable>}
     {!!remoteSelection&&<Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>setRemoteSelection(null)}><Text>Remove remote workspace scope</Text></Pressable>}
     <Text style={styles.note}>Selected materials: {selectedMaterialIds.length} · {selectedBytes} bytes. {readOnlyTools?'Only the selected file manifest and requested pages are sent.':'Selected text and original image bytes are included once; they are not automatically attached to later turns. Images require a vision-capable model and may contain location or other metadata.'}</Text>
     {selectedMaterials.map(row=><Text key={row.id} style={styles.note}>{row.name} · {row.size} bytes</Text>)}
