@@ -7,7 +7,6 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
@@ -77,43 +76,13 @@ class AgentSshModule : Module() {
           check(value.registryReads == (if(value.channel==null) 0 else 1))
           value.copy(registryReads=value.registryReads+1).also { link=it }
         }
-        val sftp=current.session.openChannel("sftp") as ChannelSftp
         try {
-          sftp.connect(10000)
-          val home=sftp.realpath(".")
-          require(home.startsWith("/") && home.length<=4096 &&
-            home.none { it.code<32 || it.code==127 || it in "*?[]\\" })
-          val base=home.trimEnd('/')
-          val parent=base+"/.goodbuddy"
-          val agent=parent+"/agent"
-          val registry=agent+"/registry.json"
-          fun checkedSize(): Long {
-            for (path in listOf(home,parent,agent)) {
-              val attrs=sftp.lstat(path)
-              require(attrs.isDir && !attrs.isLink)
-            }
-            val attrs=sftp.lstat(registry)
-            require(attrs.isReg && !attrs.isLink && attrs.size in 1..1048576L)
-            require(sftp.realpath(registry)==registry)
-            return attrs.size
-          }
-          val size=checkedSize()
-          val bytes=ByteArrayOutputStream(size.toInt())
-          sftp.get(registry).use { input ->
-            val buffer=ByteArray(16384)
-            while (true) {
-              val n=input.read(buffer)
-              if(n<0)break
-              require(n>0 && bytes.size()+n<=1048576)
-              bytes.write(buffer,0,n)
-            }
-          }
-          require(bytes.size().toLong()==size && checkedSize()==size)
+          val bytes=InstallationRegistryReader.read(current.session)
           live(token)
-          Base64.encodeToString(bytes.toByteArray(),Base64.NO_WRAP)
+          Base64.encodeToString(bytes,Base64.NO_WRAP)
         } catch (_: Exception) {
           close(token); throw IllegalStateException("Installed Agent registry read not confirmed")
-        } finally { sftp.disconnect() }
+        }
       }
     }
     AsyncFunction("attach") Coroutine { token: String ->

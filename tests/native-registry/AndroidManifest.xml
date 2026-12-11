@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.goodbuddy.test.registryreader">
+ <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="30"/>
+ <uses-permission android:name="android.permission.INTERNET"/>
+ <application android:label="Local registry reader test" android:allowBackup="false"/>
+ <instrumentation android:name=".RegistryReadInstrumentation" android:targetPackage="org.goodbuddy.test.registryreader"/>
+</manifest>
