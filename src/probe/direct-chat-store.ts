@@ -3,6 +3,7 @@ import { streamDirectChat, streamDirectToolRound, DirectChatError, type DirectCh
 
 import { prepareMaterialContext,type RequestContext } from './material-context.ts'
 import type { LocalMaterials } from './local-materials.ts'
+import {openConversationOutputs,type RetainedOutput} from './conversation-output'
 import {remoteHostConfigSchema,type RemoteHostConfig,type RemoteReadWorkspace} from './remote-workspace'
 import {prepareMaterialWorkspace} from './material-workspace.ts'
 import {maxToolCalls,toolTraceSchema,toolActivitySchema,type ToolTrace,type ToolCall,type ToolExchange} from '../model/direct-tool-contract.ts'
@@ -16,7 +17,7 @@ import {estimateContextInputTokens,estimateTextTokens,getEffectiveContextTrigger
 import {compressionSettingsSchema,defaultCompressionSettings,compressionPlanSchema,compressionResultSchema,compressionAttemptSchema,prepareCompressedHistory,postCompressionSchema,type PostCompression,type CompressionSettings,type CompressionPlan,type CompressionResult,type CompressionAttempt,type Digest,type SummaryProfileResolver} from '../model/context-compression.ts'
 
 export type TurnStatus = 'streaming' | 'complete' | 'failed' | 'cancelled' | 'interrupted' | 'truncated' | 'filtered'
-export type ChatTurn = { id: string; prompt: string; answer: string; reasoning: string; status: TurnStatus; error: string | null; requestContext: RequestContext | null; usage?:ModelUsage; diagnostic?:ModelDiagnostic; postCompression?:PostCompression; toolTrace?:ToolTrace }
+export type ChatTurn = { id: string; prompt: string; answer: string; reasoning: string; status: TurnStatus; error: string | null; requestContext: RequestContext | null; usage?:ModelUsage; diagnostic?:ModelDiagnostic; postCompression?:PostCompression; toolTrace?:ToolTrace; retainedOutputs?:RetainedOutput[] }
 export type Conversation = { id: string; title: string; createdAt: number; turnCount: number; projectId: string | null }
 export type LocalProject = { id:string; name:string; description:string; status:'active'|'archived'; createdAt:number; updatedAt:number; conversationCount:number }
 type SqlValue = string | number | null
@@ -106,6 +107,7 @@ export async function openChatStore(db: ChatSqlite) {
     await db.execAsync('ALTER TABLE direct_chat_conversations ADD COLUMN model_profile_id TEXT')
   if(!conversationColumns.some(column=>column.name==='remote_host'))
     await db.execAsync('ALTER TABLE direct_chat_conversations ADD COLUMN remote_host TEXT')
+  const outputs=await openConversationOutputs(db)
   const requireChange = (result: {changes:number}) => {
     if(result.changes !== 1) throw new Error('Chat turn is absent or no longer active')
   }
@@ -151,6 +153,7 @@ export async function openChatStore(db: ChatSqlite) {
     }
   }
   return {
+    outputs,
     compressionState,
     async recordToolTrace(conversationId:string,id:string,trace:ToolTrace){
       requireChange(await db.runAsync("UPDATE direct_chat_turns SET tool_trace=? WHERE conversation_id=? AND id=? AND status='streaming'",JSON.stringify(toolTraceSchema.parse(trace)),conversationId,id))
@@ -258,7 +261,8 @@ export async function openChatStore(db: ChatSqlite) {
     async list(conversationId:string):Promise<ChatTurn[]>{
       const rows=await db.getAllAsync<Omit<ChatTurn,'requestContext'|'usage'|'diagnostic'|'postCompression'|'toolTrace'>&{requestContext:string|null;modelUsage:string|null;modelDiagnostic:string|null;postCompression:string|null;toolTrace:string|null}>(
         'SELECT id,prompt,answer,reasoning,status,error,request_context AS requestContext,model_usage AS modelUsage,model_diagnostic AS modelDiagnostic,post_compression AS postCompression,tool_trace AS toolTrace FROM direct_chat_turns WHERE conversation_id = ? ORDER BY sequence',conversationId)
-      return rows.map(({modelUsage,modelDiagnostic,postCompression,toolTrace,...row})=>({...row,requestContext:row.requestContext===null?null:JSON.parse(row.requestContext) as RequestContext,...(modelUsage===null?{}:{usage:modelUsageSchema.parse(JSON.parse(modelUsage))}),...(modelDiagnostic===null?{}:{diagnostic:modelDiagnosticSchema.parse(JSON.parse(modelDiagnostic))}),...(postCompression===null?{}:{postCompression:postCompressionSchema.parse(JSON.parse(postCompression))}),...(toolTrace===null?{}:{toolTrace:toolTraceSchema.parse(JSON.parse(toolTrace))})}))
+      const retained=await outputs.list(conversationId)
+      return rows.map(({modelUsage,modelDiagnostic,postCompression,toolTrace,...row})=>({...row,...(retained.some(o=>o.turnId===row.id)?{retainedOutputs:retained.filter(o=>o.turnId===row.id)}:{}),requestContext:row.requestContext===null?null:JSON.parse(row.requestContext) as RequestContext,...(modelUsage===null?{}:{usage:modelUsageSchema.parse(JSON.parse(modelUsage))}),...(modelDiagnostic===null?{}:{diagnostic:modelDiagnosticSchema.parse(JSON.parse(modelDiagnostic))}),...(postCompression===null?{}:{postCompression:postCompressionSchema.parse(JSON.parse(postCompression))}),...(toolTrace===null?{}:{toolTrace:toolTraceSchema.parse(JSON.parse(toolTrace))})}))
     },
     async recover(conversationId:string) {
       await db.runAsync("UPDATE conversation_compressions SET state='interrupted',diagnostic=? WHERE conversation_id=? AND state='streaming'",JSON.stringify(modelDiagnostic('interrupted')),conversationId)
@@ -408,6 +412,17 @@ export async function runStoredChat(input:{
         }
         Object.assign(activity,{state:result.state,output:result.result,...('outputReferences' in result&&result.outputReferences?{outputReferences:result.outputReferences}:{})})
         await commit()
+        if(input.remoteWorkspace?.outputPage&&result.state==='completed'&&'outputReferences' in result&&result.outputReferences){
+          const remote=input.remoteWorkspace
+          for(const ref of result.outputReferences){
+            const owner={conversationId,turnId:id,callId:call.id,handle:ref.handle}
+            try{
+              await store.outputs.capture(owner,ref,cursor=>remote.outputPage!(ref.handle,cursor),signal)
+              remote.useRetainedOutput?.(ref.handle,(cursor,limit)=>store.outputs.read(owner,cursor,limit))
+            }catch{/* A known execution result is not undone by failed output retention. The live reference may still be readable. */}
+          }
+          await refresh()
+        }
         if('stopAfterFailure' in result&&result.stopAfterFailure)throw new DirectChatError('transport','Host reported tool failure; inspect actual effects before retrying')
         if(signal.aborted)throw new DirectChatError('cancelled','Workspace read cancelled')
         exchanges.push({call,text,reasoning,result:result.result,isError:result.state!=='completed',...(replay?{replay}:{})})

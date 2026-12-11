@@ -19,6 +19,7 @@ import {defaultCompressionSettings,compressionSettingsSchema,prepareCompressedHi
 import {estimateContextInputTokens} from '../shared/portable/context-window'
 import { protocolLabel, defaultAnthropicMaximumOutputTokens, type SupportedTextProtocol } from '../model/model-protocol'
 import { MarkdownAnswer } from './MarkdownAnswer'
+import {RetainedOutputView,RecordedToolOutput} from './RetainedOutputView'
 import { openLocalMaterials, type LocalMaterials, type MaterialRow } from './local-materials'
 import { openLocalMatters,MATTER_ENTRY_KINDS,MAX_MATTER_CONTEXT_ENTRIES,type LocalMatters,type LocalMatter,type MatterConversation,type MatterEntry,type MatterEntryKind } from './local-matters'
 import { boundedRead, materialFile, nativeMaterialFiles } from './native-material-files'
@@ -1269,7 +1270,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       {t.requestContext&&<View style={{gap:3}}>
         <Text selectable style={styles.note}>Prepared request: {t.requestContext.origin} · {t.requestContext.model}{t.requestContext.protocol?' · '+t.requestContext.protocol:''}{t.requestContext.modelSelection?' · '+t.requestContext.modelSelection.source:''} · {t.requestContext.includeHistory?'with history':'current message only'}</Text>
         {t.requestContext.compression&&<Text style={styles.note}>Context summary used: {t.requestContext.compression.coveredMessageCount} covered messages</Text>}
-        {t.requestContext.remoteWorkspace&&<Text selectable style={styles.note}>Remote workspace: {t.requestContext.remoteWorkspace.host}:{t.requestContext.remoteWorkspace.port} · {t.requestContext.remoteWorkspace.root} · generation {t.requestContext.remoteWorkspace.generation} · {t.requestContext.remoteWorkspace.enabledTools?.join(', ')??t.requestContext.remoteWorkspace.paths.length+' selected file(s)'}{t.requestContext.remoteWorkspace.outputLifetime?' · output handles valid only during original request':''}</Text>}
+        {t.requestContext.remoteWorkspace&&<Text selectable style={styles.note}>Remote workspace: {t.requestContext.remoteWorkspace.host}:{t.requestContext.remoteWorkspace.port} · {t.requestContext.remoteWorkspace.root} · generation {t.requestContext.remoteWorkspace.generation} · {t.requestContext.remoteWorkspace.enabledTools?.join(', ')??t.requestContext.remoteWorkspace.paths.length+' selected file(s)'}{t.requestContext.remoteWorkspace.outputLifetime?' · live handles only during original request; saved copies shown below':''}</Text>}
         {t.requestContext.toolScope&&<Text style={styles.note}>Read-only workspace scope: {t.requestContext.toolScope.paths.length} selected text file(s)</Text>}
         <Text style={styles.note}>Prepared materials: {t.requestContext.materials.length} (not delivery proof)</Text>
         {t.requestContext.materials.map(ref=><Text key={ref.id} selectable style={styles.note}>{ref.name} · {ref.mimeType} · {ref.size} bytes · SHA-256 {ref.sha256}</Text>)}
@@ -1284,7 +1285,12 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         {t.toolTrace.activities.map(a=><View key={a.callId} style={{gap:2}}>
           <Text selectable style={styles.note}>{a.name} · {a.state}</Text>
           {a.input&&<Text selectable style={styles.note}>{a.input}</Text>}
-          {a.output&&<Text selectable style={styles.note}>{a.output}</Text>}
+          {a.output&&(a.name==='output_read'?<RecordedToolOutput value={a.output}/>:<Text selectable style={styles.note}>{a.output}</Text>)}
+          {a.outputReferences?.map(ref=><View key={ref.handle} style={{gap:3}}>
+            <Text selectable style={styles.note}>Output · {ref.totalBytes} bytes · {ref.handle}</Text>
+            {store&&t.retainedOutputs?.some(o=>o.callId===a.callId&&o.handle===ref.handle&&o.totalBytes===ref.totalBytes)?
+              <RetainedOutputView key={conversationId+':'+t.id+':'+ref.handle} store={store} owner={{conversationId,turnId:t.id,callId:a.callId,handle:ref.handle}} totalBytes={ref.totalBytes} busy={busy||t.status==='streaming'} onRemoved={()=>setTurns(rows=>rows.map(row=>row.id===t.id?{...row,retainedOutputs:row.retainedOutputs?.filter(o=>o.callId!==a.callId||o.handle!==ref.handle)}:row))}/>:<Text style={styles.note}>{t.status==='streaming'?'Local output copy not yet confirmed':'Full local copy unavailable (original tool record retained)'}</Text>}
+          </View>)}
           {a.error&&<Text style={styles.note}>{a.error}</Text>}
         </View>)}
         {t.toolTrace.modelCalls.map(c=><Text key={c.round} style={styles.note}>Model call {c.round}: {c.terminal??'running'} · {c.usage?usageLabel(c.usage):'usage not reported'}</Text>)}

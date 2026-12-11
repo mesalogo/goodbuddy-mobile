@@ -194,3 +194,100 @@ test('nonsecret Host connection details persist without any authorization or cre
   await store.setRemoteHost('a',null);assert.equal(await store.remoteHost('a'),null)
  }finally{raw.close()}
 })
+
+test('actual tool loop adopts complete long output into existing SQLite turn and reuses it without host reads after adoption',async()=>{
+ const {DatabaseSync}=await import('node:sqlite');const {openChatStore,runStoredChat}=await import('../src/probe/direct-chat-store.ts')
+ const {mkdtempSync,rmSync}=await import('node:fs');const {join}=await import('node:path');const {tmpdir}=await import('node:os')
+ const dir=mkdtempSync(join(tmpdir(),'gb-retained-output-'));const file=join(dir,'chat.db');let raw,store
+ const reopen=async()=>{raw?.close();raw=new DatabaseSync(file);store=await openChatStore({async execAsync(s){raw.exec(s)},async runAsync(s,...p){return raw.prepare(s).run(...p)},async getAllAsync(s,...p){return raw.prepare(s).all(...p).map(r=>({...r}))}})}
+ const body='\uFEFF'+'界'.repeat(33333)+'X\n',bytes=enc.encode(body),ref={handle:'process:actual',nextCursor:0,totalBytes:bytes.length}
+ let hostReads=0,execution=0
+ const p=peer({handle:{access:'read-write'},action:a=>{
+   if(a.kind==='call'){execution++;return nativeResult({exitCode:3,stdout:'',stderr:'ERR',stdoutTruncated:true,stderrTruncated:false,stdoutReference:ref},[ref])}
+   hostReads++
+   let end=Math.min(bytes.length,a.cursor+32768)
+   while(end<bytes.length&&(bytes[end]&192)===128)end--
+   return {kind:'page',page:{handle:ref.handle,content:new TextDecoder('utf-8',{ignoreBOM:true}).decode(bytes.subarray(a.cursor,end)),cursor:a.cursor,nextCursor:end,totalBytes:bytes.length,eof:end===bytes.length}}
+ }})
+ const ws=await open(p,{config:programmingConfig('process_execute')})
+ const turnId=randomUUID(),owner={conversationId:'c',turnId,callId:'proc',handle:ref.handle}
+ const frame=x=>'data: '+(typeof x==='string'?x:JSON.stringify(x))+'\n\n'
+ const choice=(delta,finish_reason=null)=>({choices:[{index:0,delta,finish_reason}]})
+ const response=(...xs)=>new Response(xs.map(frame).join(''),{headers:{'content-type':'text/event-stream'}})
+ const tool=(id,name,args)=>response(choice({tool_calls:[{index:0,id,type:'function',function:{name,arguments:JSON.stringify(args)}}]}),choice({},'tool_calls'),'[DONE]')
+ const connection={baseUrl:'https://fixture.invalid/v1',model:'fixture',authentication:'none'}
+ try{
+   await reopen();await store.createConversation('c','C');await store.createConversation('other','Other')
+   let round=0
+   const rows=await runStoredChat({store,conversationId:'c',id:turnId,prompt:'verify output',remoteWorkspace:ws,connection,fetcher:async(_,init)=>{
+     const b=JSON.parse(init.body);round++
+     if(round===1)return tool('proc','process_execute',{command:'synthetic',timeoutMs:10000})
+     if(round===2){assert.equal(hostReads,4);assert.equal((await store.outputs.list('c')).length,1);assert.equal(JSON.parse(b.messages.at(-1).content).exitCode,3);return tool('read','output_read',{handle:ref.handle,cursor:0,limitBytes:4})}
+     assert.equal(hostReads,4);const page=JSON.parse(b.messages.at(-1).content);assert.equal(page.content,'\uFEFF');assert.equal(page.nextCursor,3)
+     return response(choice({content:'done'}),choice({},'stop'),'[DONE]')
+   }})
+   assert.equal(rows[0].status,'complete');assert.equal(rows[0].retainedOutputs.length,1);assert.equal(execution,1)
+   await ws.close();assert.equal(p.requests.filter(r=>r.params?.action?.kind==='release').length,1)
+   await reopen();await store.recoverAll()
+   let cursor=0,actual=''
+   while(cursor<bytes.length){const page=await store.outputs.read(owner,cursor,4096);actual+=page.content;cursor=page.nextCursor}
+   assert.equal(actual,body);assert.equal(execution,1);assert.equal(hostReads,4)
+   await assert.rejects(store.outputs.read({...owner,conversationId:'other'}));await assert.rejects(store.outputs.read({...owner,callId:'read'}));await assert.rejects(store.outputs.read(owner,1))
+   await store.outputs.remove(owner);assert.deepEqual(await store.outputs.list('c'),[]);await assert.rejects(store.outputs.read(owner))
+   assert.equal((await store.list('c'))[0].toolTrace.activities[0].state,'completed')
+   assert.equal(raw.prepare('SELECT COUNT(*) n FROM conversation_tool_output_pages').get().n,0)
+ }finally{await ws.close();raw?.close();rmSync(dir,{recursive:true,force:true})}
+})
+
+test('retention refuses foreign or uncommitted owners, bounds bytes, cleans partial transfer and preserves known effect',async()=>{
+ const {DatabaseSync}=await import('node:sqlite');const {openChatStore}=await import('../src/probe/direct-chat-store.ts')
+ const raw=new DatabaseSync(':memory:');const db={async execAsync(s){raw.exec(s)},async runAsync(s,...p){return raw.prepare(s).run(...p)},async getAllAsync(s,...p){return raw.prepare(s).all(...p).map(r=>({...r}))}}
+ try{
+   let store=await openChatStore(db);await store.createConversation('c','C');await store.createConversation('other','Other')
+   const turnId=randomUUID(),owner={conversationId:'c',turnId,callId:'proc',handle:'process:1'},ref={handle:owner.handle,nextCursor:0,totalBytes:6}
+   await store.begin('c',turnId,'synthetic')
+   const trace={activities:[{requestId:turnId,type:'tool',callId:'proc',name:'process_execute',state:'completed',summary:'known',output:'confirmed exit',outputReferences:[ref]}],modelCalls:[]}
+   let calls=0;const source=async cursor=>{calls++;return {handle:ref.handle,content:'abc',cursor,nextCursor:cursor+3,totalBytes:6,eof:cursor===3}}
+   const signal=new AbortController().signal
+   await assert.rejects(store.outputs.capture(owner,ref,source,signal));assert.equal(calls,0)
+   await store.recordToolTrace('c',turnId,trace)
+   await assert.rejects(store.outputs.capture({...owner,conversationId:'other'},ref,source,signal));assert.equal(calls,0)
+   await assert.rejects(store.outputs.capture(owner,{...ref,totalBytes:1024*1024+1},source,signal));assert.equal(calls,0)
+   await assert.rejects(store.outputs.capture(owner,ref,async cursor=>cursor===0?source(cursor):{...await source(cursor),nextCursor:5},signal))
+   assert.deepEqual(await store.outputs.list('c'),[]);assert.equal(raw.prepare('SELECT COUNT(*) n FROM conversation_tool_output_pages').get().n,0)
+   assert.equal((await store.list('c'))[0].toolTrace.activities[0].output,'confirmed exit')
+   // Simulate a crash between staging writes and publication.
+   raw.prepare("INSERT INTO conversation_tool_outputs VALUES(?,?,?,?,'staging')").run(turnId,'proc',ref.handle,6)
+   raw.prepare("INSERT INTO conversation_tool_output_pages VALUES(?,?,?,?,?)").run(turnId,ref.handle,0,3,'abc')
+   store=await openChatStore(db);await store.recoverAll()
+   assert.deepEqual(await store.outputs.list('c'),[]);assert.equal(raw.prepare('SELECT COUNT(*) n FROM conversation_tool_output_pages').get().n,0)
+   assert.equal((await store.list('c'))[0].toolTrace.activities[0].state,'completed')
+   assert.equal((await store.list('c'))[0].status,'interrupted')
+ }finally{raw.close()}
+})
+
+test('large output over durable budget remains live and does not turn a known execution into failure',async()=>{
+ const {DatabaseSync}=await import('node:sqlite');const {openChatStore,runStoredChat}=await import('../src/probe/direct-chat-store.ts')
+ const raw=new DatabaseSync(':memory:'),db={async execAsync(s){raw.exec(s)},async runAsync(s,...p){return raw.prepare(s).run(...p)},async getAllAsync(s,...p){return raw.prepare(s).all(...p).map(r=>({...r}))}}
+ const ref={handle:'process:oversize',nextCursor:0,totalBytes:1024*1024+1};let reads=0,executions=0
+ const p=peer({handle:{access:'read-write'},action:a=>{
+   if(a.kind==='call'){executions++;return nativeResult({exitCode:0,stdout:'',stderr:'',stdoutTruncated:true,stderrTruncated:false,stdoutReference:ref},[ref])}
+   reads++;return {kind:'page',page:{handle:ref.handle,content:'kept live',cursor:0,nextCursor:9,totalBytes:ref.totalBytes,eof:false}}
+ }})
+ const ws=await open(p,{config:programmingConfig('process_execute')})
+ const frame=x=>'data: '+(typeof x==='string'?x:JSON.stringify(x))+'\n\n'
+ const choice=(delta,finish_reason=null)=>({choices:[{index:0,delta,finish_reason}]})
+ const response=(...xs)=>new Response(xs.map(frame).join(''),{headers:{'content-type':'text/event-stream'}})
+ const tool=(id,name,args)=>response(choice({tool_calls:[{index:0,id,type:'function',function:{name,arguments:JSON.stringify(args)}}]}),choice({},'tool_calls'),'[DONE]')
+ try{
+  const store=await openChatStore(db);await store.createConversation('c','C')
+  let round=0
+  const rows=await runStoredChat({store,conversationId:'c',id:randomUUID(),prompt:'verify oversized output',remoteWorkspace:ws,connection:{baseUrl:'https://fixture.invalid/v1',model:'fixture',authentication:'none'},fetcher:async(_,init)=>{
+    const b=JSON.parse(init.body);round++
+    if(round===1)return tool('proc','process_execute',{command:'synthetic'})
+    if(round===2){assert.equal(reads,0);assert.deepEqual(await store.outputs.list('c'),[]);assert.equal(JSON.parse(b.messages.at(-1).content).exitCode,0);return tool('read','output_read',{handle:ref.handle,cursor:0,limitBytes:9})}
+    assert.equal(reads,1);assert.equal(JSON.parse(b.messages.at(-1).content).content,'kept live');return response(choice({content:'done'}),choice({},'stop'),'[DONE]')
+  }})
+  assert.equal(rows[0].status,'complete');assert.equal(rows[0].toolTrace.activities[0].state,'completed');assert.equal(rows[0].retainedOutputs,undefined);assert.equal(executions,1)
+ }finally{await ws.close();raw.close()}
+})
