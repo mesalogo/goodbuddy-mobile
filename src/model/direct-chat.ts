@@ -65,7 +65,7 @@ function prepare(request: DirectChatRequest,exchanges?:readonly ToolExchange[]):
   try {config=checkedProtocolSettings(request)}catch{return invalid('Unsupported model protocol or settings')}
   const anthropic=config.protocol==='anthropic-messages'
   const responses=config.protocol==='openai-responses'
-  if(exchanges&&(anthropic||responses||exchanges.length>maxToolCalls||request.messages.some(m=>typeof m.content!=='string')))invalid('Read-only tools require Chat Completions text input')
+  if(exchanges&&(exchanges.length>maxToolCalls||request.messages.some(m=>typeof m.content!=='string')))invalid('Read-only tools require text input')
   try { url = anthropic?createAnthropicMessagesUrl(request.baseUrl):responses?createOpenAIResponsesUrl(request.baseUrl):createOpenAIChatCompletionsUrl(request.baseUrl) }
   catch { return invalid('Invalid model API base URL') }
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) {
@@ -112,7 +112,23 @@ function prepare(request: DirectChatRequest,exchanges?:readonly ToolExchange[]):
     if(exchanges){
       const prior=exchanges.map(e=>toolExchangeSchema.parse(e))
       if(new Set(prior.map(e=>e.call.id)).size!==prior.length)return invalid('Duplicate tool call ID')
-      Object.assign(runtimeBody,{tools:[workspaceReadTextTool],tool_choice:'auto',parallel_tool_calls:false,messages:[...messages,...prior.flatMap(e=>[
+      const definition=workspaceReadTextTool.function
+      if(anthropic||responses){
+        const expected=anthropic?'anthropic-messages':'openai-responses'
+        if(prior.some(e=>e.replay?.protocol!==expected||JSON.stringify(e.replay.items).length>262144||e.replay.items.filter(i=>i.type===(anthropic?'tool_use':'function_call')).length!==1||!e.replay.items.some(i=>anthropic?i.type==='tool_use'&&i.id===e.call.id&&i.name===e.call.name&&JSON.stringify(i.input)===e.call.arguments:i.type==='function_call'&&i.call_id===e.call.id&&i.name===e.call.name&&i.arguments===e.call.arguments)))return invalid('Missing or oversized protocol tool history')
+        if(anthropic)Object.assign(runtimeBody,{
+          tools:[{name:definition.name,description:definition.description,input_schema:definition.parameters}],
+          tool_choice:{type:'auto',disable_parallel_tool_use:true},
+          messages:[...anthropicMessages(),...prior.flatMap(e=>[
+            {role:'assistant',content:e.replay!.items},
+            {role:'user',content:[{type:'tool_result',tool_use_id:e.call.id,content:[{type:'text',text:e.result}],...(e.isError?{is_error:true}:{})}]}
+          ])]
+        })
+        else Object.assign(runtimeBody,{
+          tools:[{type:'function',...definition,strict:false}],tool_choice:'auto',parallel_tool_calls:false,
+          input:[...responsesInput(),...prior.flatMap(e=>[...e.replay!.items,{type:'function_call_output',call_id:e.call.id,output:[{type:'input_text',text:e.result}]}])]
+        })
+      }else Object.assign(runtimeBody,{tools:[workspaceReadTextTool],tool_choice:'auto',parallel_tool_calls:false,messages:[...messages,...prior.flatMap(e=>[
         {role:'assistant',content:e.text||null,...(e.reasoning?{reasoning_content:e.reasoning}:{}),tool_calls:[{id:e.call.id,type:'function',function:{name:e.call.name,arguments:e.call.arguments}}]},
         {role:'tool',tool_call_id:e.call.id,content:e.result}
       ])]})
@@ -120,14 +136,14 @@ function prepare(request: DirectChatRequest,exchanges?:readonly ToolExchange[]):
     const body=mergeModelRequestBody(custom.customBody,runtimeBody)
     assertTextModelRequestPolicy({protocol:config.protocol,model:request.model.trim(),supportsImageInput:config.supportsImageInput&&messages.some(m=>Array.isArray(m.content))},body)
     // Responses defaults may retain provider state; Mobile owns and explicitly replays history.
-    if(responses){body.store=false;body.background=false}
+    if(responses){body.store=false;body.background=false;if(exchanges)body.include=[...new Set([...(Array.isArray(body.include)?body.include:[]),'reasoning.encrypted_content'])]}
     return {url,headers:mergedRequestHeaderRecord(custom.customHeaders,headers),body:JSON.stringify(body),anthropic,responses}
   }catch{return invalid('Invalid custom request fields, request policy or non-HTTPS destination')}
 }
 
 type Finish = Extract<DirectChatEvent, { type: 'finish' }>['reason']
 type RoundFinish=Finish|'tool_calls'
-export type DirectToolRoundEvent=DirectChatEvent|{type:'tool-call';call:ToolCall}
+export type DirectToolRoundEvent=DirectChatEvent|{type:'tool-call';call:ToolCall;replay?:ToolExchange['replay']}
 class ToolDeltaAccumulator {
   private call={id:'',name:'',arguments:''}
   private seen=false
@@ -184,14 +200,15 @@ function readChunk(data: string, priorFinish?: RoundFinish,tool?:ToolDeltaAccumu
 /** Adapt Desktop Anthropic block/event semantics to the existing foreground text-only contract. */
 class AnthropicTextStream {
   private started=false
-  private blocks=new Map<number,{kind:'text'|'thinking';open:boolean}>()
-  private finish?:Finish
-  read(data:string):{events:DirectChatEvent[];terminal:boolean}{
+  private blocks=new Map<number,{kind:'text'|'thinking'|'tool_use'|'redacted_thinking';open:boolean;content:Record<string,unknown>;args:string}>()
+  private finish?:RoundFinish
+  constructor(private readonly tools=false){}
+  read(data:string):{events:DirectToolRoundEvent[];terminal:boolean}{
     let value:unknown
     try{value=JSON.parse(data)}catch{return protocol('Invalid JSON in Anthropic stream')}
     if(!isRecord(value)||typeof value.type!=='string')return protocol('Invalid Anthropic stream event')
     if(value.type==='error'||value.error!=null)throw new DirectChatError('provider-error','Model provider returned a stream error')
-    const events:DirectChatEvent[]=[]
+    const events:DirectToolRoundEvent[]=[]
     const index=()=>{if(typeof value.index!=='number'||!Number.isSafeInteger(value.index)||value.index<0||value.index>=4096)return protocol('Invalid Anthropic block index');return value.index}
     const emit=(kind:'text'|'reasoning',delta:unknown)=>{if(typeof delta!=='string')return protocol('Invalid Anthropic text delta');if(delta)events.push({type:kind,delta})}
     if(value.type==='ping')return {events,terminal:false}
@@ -202,29 +219,60 @@ class AnthropicTextStream {
       if(!this.started)return protocol('Anthropic stream missing message start')
       if(value.type==='message_stop'){
         if(!this.finish||[...this.blocks.values()].some(b=>b.open))return protocol('Anthropic stream ended without a complete message')
+        const items=[...this.blocks.entries()].sort(([a],[b])=>a-b).map(([,b])=>b.content)
+        const calls=items.filter(b=>b.type==='tool_use')
+        if(this.finish==='tool_calls'){
+          if(calls.length!==1||items.some(b=>b.type==='thinking'&&(typeof b.signature!=='string'||!b.signature)))return protocol('Incomplete Anthropic tool history')
+          const parsed=toolCallSchema.safeParse({id:calls[0]!.id,name:calls[0]!.name,arguments:JSON.stringify(calls[0]!.input)})
+          if(!parsed.success||JSON.stringify(items).length>262144)return protocol('Invalid Anthropic tool history')
+          return {events:[{type:'tool-call',call:parsed.data,replay:{protocol:'anthropic-messages',items}}],terminal:true}
+        }
+        if(calls.length)return protocol('Anthropic tool block without tool_use terminal')
         return {events:[{type:'finish',reason:this.finish}],terminal:true}
       }
       if(this.finish)return protocol('Anthropic event after stop reason')
       if(value.type==='content_block_start'){
         const i=index(),block=value.content_block
         if(!isRecord(block)||this.blocks.has(i))return protocol('Invalid Anthropic content block')
-        if(block.type!=='text'&&block.type!=='thinking')throw new DirectChatError('unsupported-output','This text adapter does not handle structured model output')
-        this.blocks.set(i,{kind:block.type,open:true});emit(block.type==='text'?'text':'reasoning',block.type==='text'?block.text:block.thinking)
+        const kind=block.type
+        if(kind!=='text'&&kind!=='thinking'&&!(this.tools&&(kind==='tool_use'||kind==='redacted_thinking')))throw new DirectChatError('unsupported-output','This text adapter does not handle structured model output')
+        if(this.tools&&this.blocks.size>=64)return protocol('Too many Anthropic blocks')
+        if(kind==='tool_use'&&(!isRecord(block.input)||!toolCallSchema.safeParse({id:block.id,name:block.name,arguments:JSON.stringify(block.input)}).success||[...this.blocks.values()].some(b=>b.kind==='tool_use')))return protocol('Invalid Anthropic tool start')
+        if(kind==='redacted_thinking'&&typeof block.data!=='string')return protocol('Invalid redacted thinking')
+        this.blocks.set(i,{kind,open:true,content:this.tools?{...block}:{},args:''})
+        if(kind==='text'||kind==='thinking')emit(kind==='text'?'text':'reasoning',kind==='text'?block.text:block.thinking)
       }else if(value.type==='content_block_delta'){
         const block=this.blocks.get(index()),delta=value.delta
         if(!block?.open||!isRecord(delta))return protocol('Invalid Anthropic content delta')
-        if(block.kind==='text'&&delta.type==='text_delta')emit('text',delta.text)
-        else if(block.kind==='thinking'&&delta.type==='thinking_delta')emit('reasoning',delta.thinking)
-        else if(block.kind==='thinking'&&delta.type==='signature_delta'&&typeof delta.signature==='string'){/* signatures are not replayed as history */}
+        const append=(key:string,value:unknown,maximum:number)=>{
+          const old=block.content[key]??''
+          if(typeof value!=='string'||typeof old!=='string'||old.length+value.length>maximum)return protocol('Anthropic block exceeds bound or is invalid')
+          block.content[key]=old+value
+        }
+        if(block.kind==='text'&&delta.type==='text_delta'){if(this.tools)append('text',delta.text,32768);emit('text',delta.text)}
+        else if(block.kind==='thinking'&&delta.type==='thinking_delta'){if(this.tools)append('thinking',delta.thinking,32768);emit('reasoning',delta.thinking)}
+        else if(block.kind==='thinking'&&delta.type==='signature_delta'&&typeof delta.signature==='string'){if(this.tools)append('signature',delta.signature,131072)}
+        else if(block.kind==='tool_use'&&delta.type==='input_json_delta'){
+          if(typeof delta.partial_json!=='string'||block.args.length+delta.partial_json.length>4096)return protocol('Invalid Anthropic tool arguments')
+          block.args+=delta.partial_json
+        }
         else throw new DirectChatError('unsupported-output','Unsupported Anthropic content delta')
       }else if(value.type==='content_block_stop'){
         const block=this.blocks.get(index());if(!block?.open)return protocol('Invalid Anthropic content stop');block.open=false
+        if(block.kind==='tool_use'&&block.args){
+          if(Object.keys(block.content.input as object).length)return protocol('Conflicting Anthropic tool input')
+          let input:unknown
+          try{input=JSON.parse(block.args)}catch{return protocol('Invalid Anthropic tool JSON')}
+          if(!isRecord(input))return protocol('Invalid Anthropic tool input')
+          block.content.input=input
+        }
       }else if(value.type==='message_delta'){
         if(!isRecord(value.delta)||[...this.blocks.values()].some(b=>b.open))return protocol('Invalid Anthropic message delta')
         const reason=value.delta.stop_reason
         if(reason==='end_turn'||reason==='stop_sequence')this.finish='stop'
         else if(reason==='max_tokens'||reason==='model_context_window_exceeded')this.finish='length'
         else if(reason==='refusal')this.finish='content_filter'
+        else if(reason==='tool_use'&&this.tools)this.finish='tool_calls'
         else throw new DirectChatError('unsupported-output','Unsupported Anthropic stop reason')
       }else throw new DirectChatError('unsupported-output','Unsupported Anthropic stream event')
     }
@@ -237,11 +285,13 @@ class ResponsesTextStream {
   private answer=''
   private reasoning=''
   private refusalSeen=false
-  read(data:string):{events:DirectChatEvent[];terminal:boolean}{
+  private functionItem?:{index:number;id:string;callId:string;name:string;args:string;done:boolean;argumentsDone:boolean}
+  constructor(private readonly tools=false){}
+  read(data:string):{events:DirectToolRoundEvent[];terminal:boolean}{
     let value:unknown
     try{value=JSON.parse(data)}catch{return protocol('Invalid JSON in Responses stream')}
     if(!isRecord(value)||typeof value.type!=='string')return protocol('Invalid Responses stream event')
-    const type=value.type, events:DirectChatEvent[]=[]
+    const type=value.type, events:DirectToolRoundEvent[]=[]
     const unsupported=()=>{throw new DirectChatError('unsupported-output','This text adapter does not handle structured Responses output')}
     const emit=(kind:'text'|'reasoning',delta:unknown)=>{
       if(typeof delta!=='string')return protocol('Invalid Responses text delta')
@@ -255,15 +305,42 @@ class ResponsesTextStream {
       if(typeof refusal!=='string')return protocol('Invalid Responses refusal')
       this.refusalSeen=true
     }else if(type==='response.output_item.added'||type==='response.output_item.done'){
-      if(!isRecord(value.item)||!['message','reasoning'].includes(String(value.item.type)))return unsupported()
+      const item=value.item
+      if(!isRecord(item))return unsupported()
+      if(item.type==='function_call'&&this.tools){
+        const parsed=toolCallSchema.safeParse({id:item.call_id,name:item.name,arguments:item.arguments})
+        if(!parsed.success||typeof item.id!=='string'||!item.id||item.id.length>128||typeof value.output_index!=='number'||!Number.isSafeInteger(value.output_index)||value.output_index<0||value.output_index>=64)return protocol('Invalid Responses tool item')
+        if(type==='response.output_item.added'){
+          if(this.functionItem||item.arguments!=='')return protocol('Unexpected Responses tool start')
+          this.functionItem={index:value.output_index,id:item.id,callId:parsed.data.id,name:parsed.data.name,args:'',done:false,argumentsDone:false}
+        }else{
+          const f=this.functionItem
+          if(!f||f.done||!f.argumentsDone||f.index!==value.output_index||f.id!==item.id||f.callId!==parsed.data.id||f.name!==parsed.data.name||f.args!==parsed.data.arguments||item.status!=='completed')return protocol('Conflicting Responses tool completion')
+          f.done=true
+        }
+      }else if(!['message','reasoning'].includes(String(item.type)))return unsupported()
+    }else if(type==='response.function_call_arguments.delta'||type==='response.function_call_arguments.done'){
+      if(!this.tools)return unsupported()
+      const f=this.functionItem
+      if(!f||f.done||f.argumentsDone||value.item_id!==f.id||value.output_index!==f.index)return protocol('Unexpected Responses tool arguments')
+      if(type==='response.function_call_arguments.delta'){
+        if(typeof value.delta!=='string'||f.args.length+value.delta.length>4096)return protocol('Invalid Responses tool arguments')
+        f.args+=value.delta
+      }else{
+        if(value.arguments!==f.args||(value.name!==undefined&&value.name!==f.name))return protocol('Conflicting Responses tool arguments')
+        f.argumentsDone=true
+      }
     }else if(type==='response.content_part.added'||type==='response.content_part.done'){
       if(!isRecord(value.part)||!['output_text','refusal'].includes(String(value.part.type)))return unsupported()
     }else if(type==='response.completed'||type==='response.incomplete'){
       const r=value.response
       if(!isRecord(r)||r.status!==(type==='response.completed'?'completed':'incomplete')||!Array.isArray(r.output))return protocol('Invalid Responses terminal payload')
       let text='',summary='',refused=false,hasSummary=false
+      let call:ToolCall|undefined
+      const items:Record<string,unknown>[]=[]
       for(const item of r.output){
         if(!isRecord(item))return protocol('Invalid Responses output')
+        items.push(item)
         if(item.type==='message'){
           if(item.role!=='assistant'||!Array.isArray(item.content))return protocol('Invalid Responses message')
           for(const part of item.content){
@@ -274,8 +351,13 @@ class ResponsesTextStream {
           }
         }else if(item.type==='reasoning'){
           if(item.summary!==undefined){if(!Array.isArray(item.summary))return protocol('Invalid Responses summary');for(const part of item.summary){if(!isRecord(part)||part.type!=='summary_text'||typeof part.text!=='string')return protocol('Invalid Responses summary');hasSummary=true;summary+=part.text}}
+        }else if(item.type==='function_call'&&this.tools){
+          const f=this.functionItem, parsed=toolCallSchema.safeParse({id:item.call_id,name:item.name,arguments:item.arguments})
+          if(call||!f?.done||!parsed.success||f.index!==items.length-1||f.id!==item.id||f.callId!==parsed.data.id||f.name!==parsed.data.name||f.args!==parsed.data.arguments||item.status!=='completed')return protocol('Responses terminal tool differs from stream')
+          call=parsed.data
         }else return unsupported()
       }
+      if(this.functionItem&&!call)return protocol('Responses terminal omitted tool')
       if(this.refusalSeen&&!refused)return protocol('Responses refusal missing from terminal result')
       if(!text.startsWith(this.answer))return protocol('Responses streamed text differs from terminal result')
       emit('text',text.slice(this.answer.length))
@@ -288,7 +370,11 @@ class ResponsesTextStream {
         else if(details.reason==='content_filter')reason='content_filter'
         else return unsupported()
       }else if(refused)reason='content_filter'
-      events.push({type:'finish',reason});return {events,terminal:true}
+      if(call){
+        if(type!=='response.completed'||refused||items.length>64||JSON.stringify(items).length>262144||items.some(b=>b.type==='reasoning'&&(typeof b.encrypted_content!=='string'||!b.encrypted_content)))return protocol('Incomplete or oversized Responses tool history')
+        events.push({type:'tool-call',call,replay:{protocol:'openai-responses',items}})
+      }else events.push({type:'finish',reason})
+      return {events,terminal:true}
     }else if(!['response.created','response.in_progress','response.output_text.done','response.reasoning_summary_part.added','response.reasoning_summary_part.done','response.reasoning_summary_text.done','response.reasoning_text.done'].includes(type))return unsupported()
     return {events,terminal:false}
   }
@@ -325,7 +411,7 @@ async function* streamModelRound(
       usage=next
       return {type:'usage',usage}
     }
-    const protocolStream=anthropic?new AnthropicTextStream():responses?new ResponsesTextStream():undefined
+    const protocolStream=anthropic?new AnthropicTextStream(!!exchanges):responses?new ResponsesTextStream(!!exchanges):undefined
     while (true) {
       const {value, done} = await reader.read()
       if (request.signal?.aborted) throw new DirectChatError('cancelled', 'Model request cancelled')

@@ -10,7 +10,7 @@ import {join} from 'node:path'
 import {openChatStore,runStoredChat} from '../src/probe/direct-chat-store.ts'
 import {openLocalMaterials} from '../src/probe/local-materials.ts'
 import {prepareMaterialWorkspace} from '../src/probe/material-workspace.ts'
-import {streamDirectToolRound} from '../src/model/direct-chat.ts'
+import {streamDirectChat,streamDirectToolRound} from '../src/model/direct-chat.ts'
 import {mobileAgentEventSchema} from '../src/probe/contracts.ts'
 const connection={baseUrl:'https://fixture.invalid/v1',model:'fixture',authentication:'none',requestUsage:true}
 const frame=x=>'data: '+(typeof x==='string'?x:JSON.stringify(x))+'\n\n'
@@ -97,8 +97,72 @@ test('byte pagination preserves UTF-8 boundary and long-line continuation',()=>f
  const rest=await read({offsetBytes:offset});assert.equal(rest.state,'completed');assert.match(rest.result,/end of file/)
  assert.equal((await read({offsetBytes:1})).state,'recoverable')
 }))
-test('non-Chat-Completions and insecure tool endpoints fail before network',()=>fixture(async f=>{
- await assert.rejects(send(f,{connection:{...connection,protocol:'anthropic-messages',requestUsage:undefined},fetcher:async()=>assert.fail('wrong protocol sent')}))
+test('insecure tool endpoints fail before network',()=>fixture(async f=>{
  await assert.rejects(send(f,{connection:{...connection,baseUrl:'http://remote.invalid/v1'},fetcher:async()=>assert.fail('unsafe endpoint sent')}))
  assert.equal((await f.store.list('c')).length,0)
 }))
+
+const aStart={type:'message_start',message:{role:'assistant',content:[],stop_reason:null,usage:{input_tokens:12,output_tokens:0}}}
+const aBlock=(index,content_block)=>({type:'content_block_start',index,content_block})
+const aDelta=(index,delta)=>({type:'content_block_delta',index,delta})
+const aStop=index=>({type:'content_block_stop',index})
+const aEnd=reason=>[{type:'message_delta',delta:{stop_reason:reason},usage:{output_tokens:4}},{type:'message_stop'}]
+const aTool=(id,path='chosen/Source.txt')=>{
+ const args=JSON.stringify({path,offset:2,limit:1})
+ return [aStart,aBlock(0,{type:'thinking',thinking:'',signature:''}),aDelta(0,{type:'thinking_delta',thinking:'inspect'}),aDelta(0,{type:'signature_delta',signature:'fixture-signature'}),aStop(0),aBlock(1,{type:'tool_use',id,name:'workspace_read_text',input:{}}),aDelta(1,{type:'input_json_delta',partial_json:args.slice(0,12)}),aDelta(1,{type:'input_json_delta',partial_json:args.slice(12)}),aStop(1),...aEnd('tool_use')]
+}
+const aAnswer=[aStart,aBlock(0,{type:'text',text:''}),aDelta(0,{type:'text_delta',text:'Verified evidence'}),aStop(0),...aEnd('end_turn')]
+const rReason={type:'reasoning',id:'rs_fixture',summary:[{type:'summary_text',text:'inspect'}],encrypted_content:'fixture-encrypted'}
+const rTool=(call_id,path='chosen/Source.txt')=>{
+ const item={type:'function_call',id:'fc_'+call_id,call_id,name:'workspace_read_text',arguments:JSON.stringify({path,offset:2,limit:1}),status:'completed'}
+ return [{type:'response.output_item.added',output_index:0,item:{...rReason,summary:[]}},{type:'response.output_item.done',output_index:0,item:rReason},
+ {type:'response.output_item.added',output_index:1,item:{...item,status:'in_progress',arguments:''}},
+ ...[item.arguments.slice(0,12),item.arguments.slice(12)].map(delta=>({type:'response.function_call_arguments.delta',output_index:1,item_id:item.id,delta})),
+ {type:'response.function_call_arguments.done',output_index:1,item_id:item.id,arguments:item.arguments,name:item.name},
+ {type:'response.output_item.done',output_index:1,item},
+ {type:'response.completed',response:{id:'resp_fixture',status:'completed',output:[rReason,item],usage:{input_tokens:12,output_tokens:4,total_tokens:16}}}]
+}
+const rAnswer=[{type:'response.output_text.delta',delta:'Verified evidence'},{type:'response.completed',response:{id:'resp_final',status:'completed',output:[{type:'message',role:'assistant',content:[{type:'output_text',text:'Verified evidence'}]}],usage:{input_tokens:22,output_tokens:4,total_tokens:26}}}]
+for(const [protocol,makeTool,final] of [['anthropic-messages',aTool,aAnswer],['openai-responses',rTool,rAnswer]]){
+ const config={...connection,protocol,requestUsage:undefined}
+ test(protocol+' real HTTP tool rounds: scoped denial, exact protocol replay, disk result, durable receipts and ordinary chat isolation',()=>fixture(async f=>{
+  const requests=[]
+  const server=createServer(async(req,res)=>{const chunks=[];for await(const c of req)chunks.push(c);requests.push({url:req.url,headers:req.headers,body:JSON.parse(Buffer.concat(chunks).toString())});res.writeHead(200,{'content-type':'text/event-stream'});res.end((requests.length===1?makeTool('bad','../outside'):requests.length===2?makeTool('good'):final).map(frame).join(''))})
+  server.listen(0,'127.0.0.1');await once(server,'listening')
+  try{
+   const local={...config,baseUrl:'http://127.0.0.1:'+server.address().port+'/v1'}
+   const rows=await send(f,{connection:local})
+   assert.equal(rows[0].status,'complete',JSON.stringify(rows[0].diagnostic));assert.equal(rows[0].answer,'Verified evidence');assert.equal(requests.length,3)
+   const [first,second,third]=requests.map(r=>r.body)
+   assert.ok(!JSON.stringify(first).includes('EVIDENCE-2373-EXACT'))
+   const expectResult='2: EVIDENCE-2373-EXACT\n[lines 2-2; more available]'
+   if(protocol==='anthropic-messages'){
+    assert.equal(requests[0].url,'/v1/messages');assert.equal(requests[0].headers['anthropic-version'],'2023-06-01')
+    assert.equal(first.tools[0].name,'workspace_read_text');assert.ok(first.tools[0].input_schema);assert.equal(first.tool_choice.disable_parallel_tool_use,true)
+    assert.deepEqual(second.messages[1].content,[{type:'thinking',thinking:'inspect',signature:'fixture-signature'},{type:'tool_use',id:'bad',name:'workspace_read_text',input:{path:'../outside',offset:2,limit:1}}])
+    const err=second.messages[2].content[0];assert.equal(err.tool_use_id,'bad');assert.equal(err.is_error,true);assert.equal(JSON.parse(err.content[0].text).recoverable,true)
+    assert.deepEqual(third.messages.at(-1).content,[{type:'tool_result',tool_use_id:'good',content:[{type:'text',text:expectResult}]}])
+   }else{
+    assert.equal(requests[0].url,'/v1/responses');assert.equal(first.store,false);assert.equal(first.background,false);assert.equal(first.parallel_tool_calls,false);assert.ok(first.include.includes('reasoning.encrypted_content'));assert.equal(first.tools[0].strict,false)
+    assert.deepEqual(second.input[1],rReason);assert.equal(second.input[2].call_id,'bad')
+    assert.equal(second.input[3].call_id,'bad');assert.equal(JSON.parse(second.input[3].output[0].text).recoverable,true)
+    assert.deepEqual(third.input.at(-1),{type:'function_call_output',call_id:'good',output:[{type:'input_text',text:expectResult}]})
+   }
+   assert.deepEqual(f.reads,['chosen/Source.txt','chosen/Source.txt'])
+   assert.deepEqual(rows[0].toolTrace.activities.map(a=>a.state),['recoverable','completed'])
+   assert.deepEqual(rows[0].toolTrace.modelCalls.map(c=>c.terminal),['tool_calls','tool_calls','stop'])
+   await f.reopen();assert.deepEqual(await f.store.list('c'),rows)
+   await send(f,{connection:local,readOnlyTools:false,materials:undefined});assert.equal(requests.length,4);assert.equal(requests[3].body.tools,undefined);assert.ok(!JSON.stringify(requests[3].body).includes('EVIDENCE-2373-EXACT'))
+  }finally{server.closeAllConnections();await new Promise(r=>server.close(r))}
+ }))
+ test(protocol+' incomplete or conflicting tool terminal never dispatches; normal text adapter rejects tools',()=>fixture(async f=>{
+  const full=makeTool('call')
+  const bad=protocol==='anthropic-messages'?full.map(x=>x.type==='message_delta'?{...x,delta:{stop_reason:'end_turn'}}:x):full.map(x=>x.type==='response.completed'?{...x,response:{...x.response,output:x.response.output.map(i=>i.type==='function_call'?{...i,call_id:'changed'}:i)}}:x)
+  for(const events of [full.slice(0,-1),bad]){
+   const rows=await send(f,{connection:config,includeHistory:false,fetcher:async()=>response(...events)})
+   assert.notEqual(rows.at(-1).status,'complete');assert.equal(rows.at(-1).toolTrace.activities.length,0)
+  }
+  await assert.rejects(async()=>{for await(const e of streamDirectChat({...config,messages:[{role:'user',content:'plain'}]},async()=>response(...full))){}},e=>e.code==='unsupported-output')
+  assert.deepEqual(f.reads,['chosen/Source.txt','chosen/Source.txt'])
+ }))
+}
