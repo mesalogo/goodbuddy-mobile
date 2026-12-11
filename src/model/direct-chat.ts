@@ -8,6 +8,7 @@ import { SseDataParser, SseFramingError } from './sse-data.ts'
 import {mergeModelRequestBody} from './model-request-customization.ts'
 import {assertTextModelRequestPolicy} from './model-request-policy.ts'
 import {checkedCustomization,mergedRequestHeaderRecord,type RequestCustomization} from './request-customization.ts'
+import {estimateTextTokens,estimatedContextRequestOverheadTokens} from '../shared/portable/context-window.ts'
 import {workspaceReadTextTool,toolCallSchema,toolExchangeSchema,maxToolCalls,maxRemoteToolCalls,directToolDefinitionSchema,type DirectToolScope,type ToolCall,type ToolExchange} from './direct-tool-contract.ts'
 
 export type ChatMessage =
@@ -472,6 +473,11 @@ export async function* streamDirectChat(request:DirectChatRequest,fetcher:typeof
     if(event.type==='tool-call')return protocol('Unexpected tool call')
     yield event
   }
+}
+// Estimate the actual serialized protocol payload, including exact recent
+// replay items and custom fields. No transport or credentials are persisted.
+export function estimateToolRequestTokens(request:DirectChatRequest,exchanges:readonly ToolExchange[],scope?:DirectToolScope){
+  return estimateTextTokens(prepare(request,exchanges,scope).body)+estimatedContextRequestOverheadTokens
 }
 export function streamDirectToolRound(request:DirectChatRequest,exchanges:readonly ToolExchange[],fetcher:typeof fetch=globalThis.fetch,scope?:DirectToolScope){
   return streamModelRound(request,fetcher,exchanges,scope)

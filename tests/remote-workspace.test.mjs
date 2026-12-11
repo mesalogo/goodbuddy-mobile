@@ -629,3 +629,107 @@ test('managed Host revision changed during workspace validation closes lease wit
    assert.equal((await store.managedHosts.read(h.id)).revision,2)
  }finally{raw.close()}
 })
+
+test('Agent-run compression during a real child tool loop retains parent identity and original output; summary profile isolated',async()=>{
+ const {createHash}=await import('node:crypto');const {DatabaseSync}=await import('node:sqlite');const {runStoredChat}=await import('../src/probe/direct-chat-store.ts')
+ const raw=new DatabaseSync(':memory:'),store=await sqliteSubagent(raw)
+ const settings={enabled:true,agentRunEnabled:true,triggerTokens:8000,recentRawTokens:4000,modelSource:{kind:'profile',profileId:'summary-profile'}}
+ await store.createConversation('c','C');await store.setCompressionSettings('c',settings)
+ const body='CHILD-TOOL-OUTPUT\n'+'界'.repeat(6000),bytes=enc.encode(body),ref={handle:'rg:child',nextCursor:0,totalBytes:bytes.length}
+ let executions=0,hostReads=0
+ const p=peer({action:a=>{
+  if(a.kind==='call'){executions++;return nativeResult({exitCode:0,stdout:'',stderr:'',stdoutTruncated:true,stderrTruncated:false,stdoutReference:ref},[ref])}
+  hostReads++;return {kind:'page',page:{handle:ref.handle,content:body,cursor:0,nextCursor:bytes.length,totalBytes:bytes.length,eof:true}}
+ }})
+ const ws=await open(p,{config:programmingConfig('workspace_rg','subagent_delegate')})
+ const digest=async s=>createHash('sha256').update(s).digest('hex')
+ let round=0,summaryCalls=0
+ try{
+ const rows=await runStoredChat({store,conversationId:'c',id:randomUUID(),prompt:'PARENT-OBJECTIVE',includeHistory:false,remoteWorkspace:ws,connection:subagentConnection,compression:{id:'unused',digest,expectedSettings:settings,resolveSummaryProfile:async id=>{
+    assert.equal(id,'summary-profile');return {...subagentConnection,baseUrl:'https://summary.invalid/v1',model:'summary'}
+ }},fetcher:async(url,init)=>{
+   const b=JSON.parse(init.body),last=b.messages.at(-1);round++
+   if(round===1)return subagentTool('delegate','subagent_delegate',{task:'CHILD-OBJECTIVE'})
+   if(round===2)return subagentTool('search','workspace_rg',{args:['--files']})
+   if(round===3){assert.equal(JSON.parse(last.content).stdoutReference.handle,ref.handle);return subagentTool('page','output_read',{handle:ref.handle,cursor:0,limitBytes:16000},{prompt_tokens:16000,completion_tokens:5,total_tokens:16005})}
+   if(round===4){
+     summaryCalls++;assert.equal(new URL(url).origin,'https://summary.invalid');assert.equal(b.model,'summary');assert.equal(b.tools,undefined)
+     const source=JSON.parse(last.content);assert.equal(source.originalTask,'CHILD-OBJECTIVE');assert.equal(source.earlierRounds.length,2);assert.equal(source.confirmedToolIndex[0].exitCode,0);assert.equal(source.confirmedToolIndex[1].page.handle,ref.handle);assert.equal(source.confirmedToolIndex[1].page.nextCursor,JSON.parse(source.earlierRounds[1].result).nextCursor);assert.match(source.earlierRounds[1].result,/CHILD-TOOL-OUTPUT/);assert.ok(!JSON.stringify(b).includes('PARENT-OBJECTIVE'))
+     return subagentAnswer('Child search completed; long output retained in rg:child.',{prompt_tokens:7000,completion_tokens:20,total_tokens:7020})
+   }
+   if(round===5){
+     assert.equal(b.model,'fixture');assert.ok(JSON.stringify(b).includes('CHILD-OBJECTIVE'));assert.ok(JSON.stringify(b).includes('rg:child'));assert.equal(b.messages.filter(m=>m.role==='tool').length,0)
+     return subagentAnswer('Child finished.')
+   }
+   assert.equal(round,6);assert.equal(JSON.parse(last.content).status,'completed');assert.equal(b.model,'fixture');return subagentAnswer('Parent finished.')
+ }})
+ const t=rows[0];assert.equal(t.status,'complete',JSON.stringify(t.diagnostic));assert.equal(t.answer,'Parent finished.');assert.equal(summaryCalls,1)
+ const c=t.toolTrace.compressions[0],child=t.toolTrace.activities[0].subagent
+ assert.equal(c.state,'complete');assert.equal(c.childRunId,child.childRunId);assert.equal(c.profileId,'summary-profile');assert.equal(c.model,'summary');assert.equal(c.usage.outputTokens,20)
+ assert.deepEqual(c.coveredCallIds,t.toolTrace.activities.slice(1).map(a=>a.callId));assert.equal(child.state,'completed');assert.equal(child.modelCalls.length,3);assert.equal(t.toolTrace.modelCalls.length,2)
+ assert.equal(executions,1);assert.equal(hostReads,1);assert.equal(t.retainedOutputs[0].totalBytes,bytes.length)
+ await ws.close()
+ }finally{await ws.close();raw.close()}
+})
+
+test('managed Host revision remains binding across execution compression; stale read denied before dispatch',async()=>{
+ const {DatabaseSync}=await import('node:sqlite'),{snapshot,hostInput}=await import('../src/probe/managed-host.ts')
+ const {runStoredChat}=await import('../src/probe/direct-chat-store.ts'),{createHash}=await import('node:crypto')
+ const digest=async s=>createHash('sha256').update(s).digest('hex')
+ const installationId='agent-'+'a'.repeat(64),selected={...config,installationId}
+ const {paths,root,...identity}=selected
+ for(const changeHost of [false,true]){
+   const raw=new DatabaseSync(':memory:'),store=await sqliteSubagent(raw)
+   const settings={enabled:true,agentRunEnabled:true,triggerTokens:8000,recentRawTokens:4000}
+   await store.createConversation('c','C');await store.setCompressionSettings('c',settings)
+   const h=await store.managedHosts.create(randomUUID(),{...identity,name:'Compression fixture'})
+   const expected=snapshot(h),assertHostCurrent=()=>store.managedHosts.assertCurrent(expected,selected)
+   const registryInspection=await registryFixture(selected)
+   const p=peer({welcome:{installationId},status:{installationId}})
+   const ws=await open(p,{config:selected,managedHost:expected,assertHostCurrent,registryInspection})
+   const reasoning='Earlier synthetic reasoning. '.repeat(1000)
+   let round=0
+   try{
+     const rows=await runStoredChat({store,conversationId:'c',id:randomUUID(),prompt:'read evidence',includeHistory:false,remoteWorkspace:ws,connection:subagentConnection,compression:{id:'unused',digest,expectedSettings:settings},fetcher:async(_,init)=>{
+       const b=JSON.parse(init.body);round++
+       if(round===1){
+         assert.deepEqual(b.tools.map(t=>t.function.name),['workspace_read_text'])
+         return subagentResponse(subagentChoice({reasoning_content:reasoning}),subagentChoice({tool_calls:[{index:0,id:'first',type:'function',function:{name:'workspace_read_text',arguments:JSON.stringify({path:'selected.txt',offset:2,limit:1})}}]}),subagentChoice({},'tool_calls'),{choices:[],usage:{prompt_tokens:12000,completion_tokens:100,total_tokens:12100}},'[DONE]')
+       }
+       if(round===2){
+         assert.equal(b.tools,undefined)
+         const source=JSON.parse(b.messages.at(-1).content)
+         assert.equal(source.earlierRounds[0].result,content)
+         assert.equal(source.earlierRounds[0].reasoning,reasoning)
+         if(changeHost)await store.managedHosts.update(expected,{...hostInput(h),name:'Revised during summary'})
+         return subagentAnswer('Selected text was read; retain original read scope.',{prompt_tokens:15,completion_tokens:5,total_tokens:20})
+       }
+       if(round===3){
+         assert.deepEqual(b.tools.map(t=>t.function.name),['workspace_read_text'])
+         assert.equal(b.messages.filter(m=>m.role==='tool').length,0)
+         assert.ok(!JSON.stringify(b).includes(reasoning))
+         return subagentTool('second','workspace_read_text',{path:'selected.txt',offset:2,limit:1})
+       }
+       assert.equal(changeHost,false)
+       assert.equal(round,4)
+       assert.equal(b.messages.at(-1).content,content)
+       return subagentAnswer('Read scope retained.')
+     }})
+     const t=rows[0]
+     assert.equal(t.status,changeHost?'failed':'complete')
+     assert.deepEqual(t.requestContext.remoteWorkspace.managedHost,expected)
+     assert.deepEqual(t.requestContext.remoteWorkspace.remoteRegistry,registryInspection.initial)
+     assert.equal(t.toolTrace.compressions[0].state,'complete')
+     assert.deepEqual(t.toolTrace.compressions[0].coveredCallIds,['first'])
+     assert.equal(t.toolTrace.activities[0].state,'completed')
+     assert.equal(t.toolTrace.activities[0].output,content)
+     assert.equal(t.toolTrace.activities[1].state,changeHost?'failed':'completed')
+     assert.equal(p.requests.filter(r=>r.params?.action?.kind==='call').length,changeHost?1:2)
+     assert.equal(round,changeHost?3:4)
+     await ws.close()
+     assert.equal(p.closeCount,1)
+     assert.equal(p.requests.at(-1).method,'workspace/close')
+     assert.equal((await store.managedHosts.read(h.id)).revision,changeHost?2:1)
+   }finally{await ws.close();raw.close()}
+ }
+})

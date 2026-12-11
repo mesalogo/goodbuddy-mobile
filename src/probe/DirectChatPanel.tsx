@@ -204,6 +204,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [compressionRead,setCompressionRead]=useState<{conversationId:string;value:Awaited<ReturnType<ChatStore['compressionState']>>}|null>(null)
   const compressionState=compressionRead?.conversationId===conversationId?compressionRead.value:null
   const [compressionEnabled,setCompressionEnabled]=useState(false)
+  const [agentRunCompressionEnabled,setAgentRunCompressionEnabled]=useState(false)
   const [compressionTrigger,setCompressionTrigger]=useState(String(defaultCompressionSettings.triggerTokens))
   const [compressionRecent,setCompressionRecent]=useState(String(defaultCompressionSettings.recentRawTokens))
   const [compressionStatus,setCompressionStatus]=useState('')
@@ -226,7 +227,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     let alive=true
     if(!store||!conversationId){setCompressionRead(null);return}
     void store.compressionState(conversationId).then(value=>{
-      if(alive){setCompressionRead({conversationId,value});setCompressionEnabled(value.settings.enabled);setCompressionTrigger(String(value.settings.triggerTokens));setCompressionRecent(String(value.settings.recentRawTokens));setSummarySource(value.settings.modelSource??{kind:'current'});setSummaryPromptDraft(value.settings.summaryPrompt??defaultSummaryPrompt)}
+      if(alive){setCompressionRead({conversationId,value});setCompressionEnabled(value.settings.enabled);setAgentRunCompressionEnabled(value.settings.agentRunEnabled===true);setCompressionTrigger(String(value.settings.triggerTokens));setCompressionRecent(String(value.settings.recentRawTokens));setSummarySource(value.settings.modelSource??{kind:'current'});setSummaryPromptDraft(value.settings.summaryPrompt??defaultSummaryPrompt)}
     }).catch(()=>{if(alive){setCompressionRead(null);setCompressionStatus('Unable to read saved context state. Reopen storage before sending.')}})
     return ()=>{alive=false}
   },[store,conversationId,compressionRevision])
@@ -848,7 +849,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     const changed=()=>{if(mounted.current)setCompressionRevision(v=>v+1)}
     const run=(async()=>{
       if(action==='save'){
-        const settings=compressionSettingsSchema.parse({enabled:compressionEnabled,triggerTokens:Number(compressionTrigger),recentRawTokens:Number(compressionRecent),modelSource:summarySource,summaryPrompt:summaryPromptDraft})
+        const settings=compressionSettingsSchema.parse({enabled:compressionEnabled,agentRunEnabled:agentRunCompressionEnabled,triggerTokens:Number(compressionTrigger),recentRawTokens:Number(compressionRecent),modelSource:summarySource,summaryPrompt:summaryPromptDraft})
         if(settings.modelSource?.kind==='profile')await profileStore.resolve(settings.modelSource.profileId)
         await store.setCompressionSettings(conversationId,settings)
         if(JSON.stringify((await store.compressionState(conversationId)).settings)!==JSON.stringify(settings))throw new Error('Settings not confirmed')
@@ -1220,15 +1221,17 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
               setRemoteSelection({...value,conversationId});setSelectedMaterialIds([]);setReadOnlyTools(false);navigate('chat')
             }}/> }
           {page==='context'&&<>
-            <Text style={styles.heading}>Conversation context compression</Text>
+            <Text style={styles.heading}>Conversation and Agent execution context compression</Text>
             <Text style={styles.note}>{destination}</Text>
-            <Text style={styles.note}>Earlier history is sent to the saved summary connection in a separate text-only summary request. Automatic mode can also compress after a completed answer using provider-reported context or a text estimate. This can consume additional tokens. Original messages remain on this device. Latest raw turns stay in the conversation. History off excludes both raw history and summaries.</Text>
+            <Text style={styles.note}>Earlier history is sent to the saved summary connection in a separate text-only summary request. Automatic mode can also compress after a completed answer using provider-reported context or a text estimate. This can consume additional tokens. Original messages remain on this device. Latest raw turns stay in the conversation. History off excludes prior conversation history and its summaries, not explicitly enabled compression of the current Agent run.</Text>
             {compressionState?<>
               <Pressable accessibilityRole="checkbox" accessibilityLabel="Automatic context compression" accessibilityState={{checked:compressionEnabled}} disabled={busy} style={[styles.secondary,compressionEnabled&&styles.selected]} onPress={()=>setCompressionEnabled(v=>!v)}><Text>{compressionEnabled?'Automatic compression enabled (save settings)':'Automatic compression disabled'}</Text></Pressable>
               <Text style={styles.note}>Trigger tokens (minimum 8000)</Text>
               <TextInput accessibilityLabel="Compression trigger tokens" style={styles.input} keyboardType="number-pad" value={compressionTrigger} onChangeText={setCompressionTrigger} editable={!busy}/>
               <Text style={styles.note}>Recent raw tokens (minimum 4000, below trigger)</Text>
               <TextInput accessibilityLabel="Recent raw tokens" style={styles.input} keyboardType="number-pad" value={compressionRecent} onChangeText={setCompressionRecent} editable={!busy}/>
+              <Pressable accessibilityRole="checkbox" accessibilityLabel="Agent-run context compression" accessibilityState={{checked:agentRunCompressionEnabled}} disabled={busy} style={[styles.secondary,agentRunCompressionEnabled&&styles.selected]} onPress={()=>setAgentRunCompressionEnabled(v=>!v)}><Text>{agentRunCompressionEnabled?'Agent-run compression enabled (save settings)':'Agent-run compression disabled'}</Text></Pressable>
+              <Text style={styles.note}>Requires automatic compression and this separate opt-in. During authorized Agent tool loops, including a delegated child, the selected summary model may receive earlier model text/reasoning, tool arguments/results and the current task. It has no tools. Original tool records and retained output remain in the conversation. Provider charges and retention may apply. Existing saved settings do not grant this new transfer automatically.</Text>
               <Text style={styles.heading}>Summary model</Text>
               <Text style={styles.note}>Choose the service allowed to receive earlier conversation history. Its credentials and request settings are used only for summary calls. Save to apply.</Text>
               <Pressable accessibilityRole="button" accessibilityLabel="Use current model for summary" accessibilityState={{selected:summarySource.kind==='current'}} disabled={busy} style={[styles.secondary,summarySource.kind==='current'&&styles.selected]} onPress={()=>setSummarySource({kind:'current'})}><Text>Current chat connection</Text></Pressable>
@@ -1311,6 +1314,13 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
               <RetainedOutputView key={conversationId+':'+t.id+':'+ref.handle} store={store} owner={{conversationId,turnId:t.id,callId:a.callId,handle:ref.handle}} totalBytes={ref.totalBytes} busy={busy||t.status==='streaming'} onRemoved={()=>setTurns(rows=>rows.map(row=>row.id===t.id?{...row,retainedOutputs:row.retainedOutputs?.filter(o=>o.callId!==a.callId||o.handle!==ref.handle)}:row))}/>:<Text style={styles.note}>{t.status==='streaming'?'Local output copy not yet confirmed':'Full local copy unavailable (original tool record retained)'}</Text>}
           </View>)}
           {a.error&&<Text style={styles.note}>{a.error}</Text>}
+        </View>)}
+        {t.toolTrace.compressions?.map(c=><View key={c.count} style={{gap:2}}>
+          <Text style={styles.note}>Agent-run compression {c.count} · {c.state}{c.childRunId?' · child '+c.childRunId:''}</Text>
+          <Text style={styles.note}>Covered tool calls: {c.coveredCallIds.length} · recent: {c.recentCallIds.length} · estimated before {c.estimatedBeforeTokens}{c.estimatedAfterTokens===undefined?'':' → '+c.estimatedAfterTokens} tokens · threshold {c.effectiveTriggerTokens} ({c.triggerMetric.source})</Text>
+          <Text style={styles.note}>Summary model: {c.model} · {c.protocol} · {c.usage?usageLabel(c.usage):'usage not reported'}</Text>
+          {c.diagnostic&&<Text style={styles.note}>Summary failure: {c.diagnostic.code}{c.diagnostic.httpStatus?' · HTTP '+c.diagnostic.httpStatus:''}</Text>}
+          {!!c.summary&&<Text selectable style={styles.note}>Execution summary: {c.summary}</Text>}
         </View>)}
         {t.toolTrace.modelCalls.map(c=><Text key={c.round} style={styles.note}>Model call {c.round}: {c.terminal??'running'} · {c.usage?usageLabel(c.usage):'usage not reported'}</Text>)}
       </View>}

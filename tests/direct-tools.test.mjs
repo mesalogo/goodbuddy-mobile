@@ -107,14 +107,14 @@ const aBlock=(index,content_block)=>({type:'content_block_start',index,content_b
 const aDelta=(index,delta)=>({type:'content_block_delta',index,delta})
 const aStop=index=>({type:'content_block_stop',index})
 const aEnd=reason=>[{type:'message_delta',delta:{stop_reason:reason},usage:{output_tokens:4}},{type:'message_stop'}]
-const aTool=(id,path='chosen/Source.txt')=>{
- const args=JSON.stringify({path,offset:2,limit:1})
+const aTool=(id,path='chosen/Source.txt',input={path,offset:2,limit:1})=>{
+ const args=JSON.stringify(input)
  return [aStart,aBlock(0,{type:'thinking',thinking:'',signature:''}),aDelta(0,{type:'thinking_delta',thinking:'inspect'}),aDelta(0,{type:'signature_delta',signature:'fixture-signature'}),aStop(0),aBlock(1,{type:'tool_use',id,name:'workspace_read_text',input:{}}),aDelta(1,{type:'input_json_delta',partial_json:args.slice(0,12)}),aDelta(1,{type:'input_json_delta',partial_json:args.slice(12)}),aStop(1),...aEnd('tool_use')]
 }
 const aAnswer=[aStart,aBlock(0,{type:'text',text:''}),aDelta(0,{type:'text_delta',text:'Verified evidence'}),aStop(0),...aEnd('end_turn')]
 const rReason={type:'reasoning',id:'rs_fixture',summary:[{type:'summary_text',text:'inspect'}],encrypted_content:'fixture-encrypted'}
-const rTool=(call_id,path='chosen/Source.txt')=>{
- const item={type:'function_call',id:'fc_'+call_id,call_id,name:'workspace_read_text',arguments:JSON.stringify({path,offset:2,limit:1}),status:'completed'}
+const rTool=(call_id,path='chosen/Source.txt',input={path,offset:2,limit:1})=>{
+ const item={type:'function_call',id:'fc_'+call_id,call_id,name:'workspace_read_text',arguments:JSON.stringify(input),status:'completed'}
  return [{type:'response.output_item.added',output_index:0,item:{...rReason,summary:[]}},{type:'response.output_item.done',output_index:0,item:rReason},
  {type:'response.output_item.added',output_index:1,item:{...item,status:'in_progress',arguments:''}},
  ...[item.arguments.slice(0,12),item.arguments.slice(12)].map(delta=>({type:'response.function_call_arguments.delta',output_index:1,item_id:item.id,delta})),
@@ -181,3 +181,186 @@ test('explicit remote catalog is encoded without scope widening by all three tex
    assert.equal(calls,1)
  }
 })
+
+const runDigest=async text=>createHash('sha256').update(text).digest('hex')
+const runSettings={enabled:true,agentRunEnabled:true,triggerTokens:16000,recentRawTokens:4000}
+function highUsage(events,protocol,tokens){
+ if(protocol==='openai-chat-completions')return events.map(e=>e.usage?usage(tokens,3):e)
+ if(protocol==='anthropic-messages')return events.map(e=>e.type==='message_start'?{...e,message:{...e.message,usage:{input_tokens:tokens,output_tokens:0}}}:e)
+ return events.map(e=>e.type==='response.completed'?{...e,response:{...e.response,usage:{input_tokens:tokens,output_tokens:4,total_tokens:tokens+4}}}:e)
+}
+for(const [protocol,makeTool,finish] of [
+ ['openai-chat-completions',(id,path)=>toolFrame(id,path,'workspace_read_text',true,JSON.stringify({path,offsetBytes:0})),answer('Final task complete')],
+ ['anthropic-messages',(id,path)=>aTool(id,path,id==='old-round'?{path,offsetBytes:0}:undefined),aAnswer],
+ ['openai-responses',(id,path)=>rTool(id,path,id==='old-round'?{path,offsetBytes:0}:undefined),rAnswer]
+]){
+ test(protocol+' Agent execution compression preserves whole recent protocol pair, base task and immutable durable trace',()=>fixture(async f=>{
+  // Two distinct file pages: the earlier one is large, the recent one small.
+  // For Anthropic and Responses the existing fixture call reads line 2.
+  const content='first\n'+'界'.repeat(4000)+'\nlast'
+  await f.materials.importFile('earlier','c','Large.txt','text/plain',new TextEncoder().encode(content))
+  await f.store.setCompressionSettings('c',runSettings)
+  const bodies=[];let summarySource,retainedRecent
+  const earlierPath='earlier/Large.txt',recentPath='chosen/Source.txt'
+  const opts={connection:{...connection,protocol,requestUsage:protocol==='openai-chat-completions'?true:undefined},materials:{store:f.materials,ids:['earlier','chosen']},includeHistory:false,compression:{digest:runDigest,id:'unused-ordinary',expectedSettings:runSettings}}
+  const rows=await send(f,{...opts,fetcher:async(_,init)=>{
+   const b=JSON.parse(init.body);bodies.push(b)
+   if(bodies.length===1)return response(...makeTool('old-round',earlierPath))
+   if(bodies.length===2){assert.ok(JSON.stringify(b).includes('old-round'));return response(...highUsage(makeTool('recent-round',recentPath),protocol,16000))}
+   if(bodies.length===3){
+     assert.equal(b.tools,undefined);assert.equal(b.tool_choice,undefined)
+     const raw=JSON.stringify(b);assert.match(raw,/earlier execution rounds/);assert.ok(raw.includes('old-round'));assert.ok(!raw.includes('recent-round'));assert.ok(!raw.includes('fixture-signature'));assert.ok(!raw.includes('fixture-encrypted'))
+     summarySource=JSON.parse(protocol==='openai-responses'?b.input.at(-1).content:b.messages.at(-1).content)
+     assert.equal(summarySource.earlierRounds[0].call.id,'old-round')
+     // tool-free summary protocol-specific terminal; short factual summary
+     return response(...(protocol==='openai-chat-completions'?answer('Earlier selected file read; continue original task.'):finish))
+   }
+   assert.equal(bodies.length,4);assert.ok(b.tools);const raw=JSON.stringify(b)
+   assert.ok(raw.includes('Earlier steps from this Agent run'));assert.ok(raw.includes('Read evidence'));assert.ok(raw.includes('old-round')) // deterministic record index
+   if(protocol==='openai-chat-completions'){
+     assert.equal(b.messages.filter(m=>m.role==='tool').length,1);assert.equal(b.messages.at(-1).tool_call_id,'recent-round');retainedRecent=b.messages.slice(-2)
+   }else if(protocol==='anthropic-messages'){
+     assert.deepEqual(b.messages.at(-2).content,[{type:'thinking',thinking:'inspect',signature:'fixture-signature'},{type:'tool_use',id:'recent-round',name:'workspace_read_text',input:{path:recentPath,offset:2,limit:1}}]);assert.equal(b.messages.at(-1).content[0].tool_use_id,'recent-round')
+     assert.equal(b.messages.filter(m=>Array.isArray(m.content)&&m.content.some(i=>i.type==='tool_use')).length,1)
+   }else{
+     assert.deepEqual(b.input.at(-3),rReason);assert.equal(b.input.at(-2).call_id,'recent-round');assert.equal(b.input.at(-1).call_id,'recent-round')
+     assert.equal(b.input.filter(i=>i.type==='function_call').length,1);assert.equal(b.store,false);assert.equal(b.background,false)
+   }
+   return response(...finish)
+  }})
+  const row=rows.at(-1);assert.equal(row.status,'complete',JSON.stringify(row));assert.equal(row.toolTrace.activities.length,2)
+  const c=row.toolTrace.compressions[0];assert.equal(c.state,'complete');assert.deepEqual(c.coveredCallIds,['old-round']);assert.deepEqual(c.recentCallIds,['recent-round'])
+  assert.equal(c.sourceDigest,await runDigest(JSON.stringify(summarySource)));assert.equal(c.coveredTraceDigest,await runDigest(JSON.stringify([row.toolTrace.activities[0]])));assert.equal(c.summaryDigest,await runDigest(c.summary));assert.ok(c.estimatedAfterTokens<c.estimatedBeforeTokens)
+  assert.equal(row.toolTrace.modelCalls.length,3);assert.equal((await f.store.compressionState('c')).receipts.length,0)
+  await f.reopen();assert.deepEqual((await f.store.list('c')).at(-1),row)
+ }))
+}
+test('Agent compression opt-in, summary failure and compressed call identity do not authorize replay',()=>fixture(async f=>{
+ const settings={...runSettings,triggerTokens:8000}
+ const opts={includeHistory:false,compression:{digest:runDigest,id:'none',expectedSettings:settings}}
+ await f.materials.importFile('earlier','c','Large.txt','text/plain',new TextEncoder().encode('first\n'+'界'.repeat(4000)+'\nlast'))
+ const selected={store:f.materials,ids:['earlier']}
+ const call=highUsage(toolFrame('once','earlier/Large.txt','workspace_read_text',true,JSON.stringify({path:'earlier/Large.txt',offsetBytes:0})),'openai-chat-completions',12000)
+ await f.store.setCompressionSettings('c',{...settings,agentRunEnabled:false})
+ let n=0
+ let rows=await send(f,{...opts,compression:{...opts.compression,expectedSettings:{...settings,agentRunEnabled:false}},materials:selected,fetcher:async(_,init)=>{assert.ok(JSON.parse(init.body).tools);return response(...(++n===1?call:answer()))}})
+ assert.equal(rows.at(-1).status,'complete');assert.equal(n,2);assert.equal(rows.at(-1).toolTrace.compressions,undefined)
+ await f.store.setCompressionSettings('c',settings);n=0
+ rows=await send(f,{...opts,materials:selected,fetcher:async(_,init)=>{n++;if(n===1)return response(...call);assert.equal(JSON.parse(init.body).tools,undefined);return new Response('failed',{status:429})}})
+ assert.equal(n,2);assert.equal(rows.at(-1).status,'failed');assert.equal(rows.at(-1).toolTrace.compressions[0].state,'failed');assert.equal(rows.at(-1).toolTrace.activities[0].state,'completed')
+ n=0;rows=await send(f,{...opts,materials:selected,fetcher:async(_,init)=>{n++;return response(...(n===1?call:n===2?answer('Earlier read completed.'):call))}})
+ assert.equal(n,3);assert.equal(rows.at(-1).status,'failed');assert.equal(rows.at(-1).toolTrace.compressions[0].state,'complete');assert.equal(rows.at(-1).toolTrace.activities.length,1)
+}))
+
+test('repeated Agent compression carries prior summary and exact accumulated index, including interrupted receipt recovery',()=>fixture(async f=>{
+ const settings={...runSettings,triggerTokens:8000};await f.store.setCompressionSettings('c',settings)
+ await f.materials.importFile('earlier','c','Large.txt','text/plain',new TextEncoder().encode('first\n'+'界'.repeat(4000)+'\nlast'))
+ const selected={store:f.materials,ids:['earlier']}
+ const call=id=>highUsage(toolFrame(id,'earlier/Large.txt','workspace_read_text',true,JSON.stringify({path:'earlier/Large.txt',offsetBytes:0})),'openai-chat-completions',12000)
+ let n=0
+ const rows=await send(f,{includeHistory:false,materials:selected,compression:{digest:runDigest,id:'unused',expectedSettings:settings},fetcher:async(_,init)=>{
+   n++;const b=JSON.parse(init.body)
+   if(n===1)return response(...call('one'))
+   if(n===2){assert.equal(b.tools,undefined);return response(...answer('First selected read.'))}
+   if(n===3){assert.ok(b.tools);assert.match(JSON.stringify(b),/First selected read/);return response(...call('two'))}
+   if(n===4){const source=JSON.parse(b.messages.at(-1).content);assert.equal(b.tools,undefined);assert.equal(source.previousSummary,'First selected read.');assert.equal(source.earlierRounds[0].call.id,'two');assert.deepEqual(source.confirmedToolIndex.map(a=>a.callId),['one','two']);return response(...answer('Both selected reads.'))}
+   assert.equal(n,5);assert.match(JSON.stringify(b),/Both selected reads/);assert.ok(!JSON.stringify(b).includes('First selected read.'));assert.equal(b.messages.filter(m=>m.role==='tool').length,0);return response(...answer('Done'))
+ }})
+ const row=rows.at(-1);assert.equal(row.status,'complete');assert.equal(n,5)
+ const [first,second]=row.toolTrace.compressions;assert.deepEqual(first.coveredCallIds,['one']);assert.deepEqual(second.coveredCallIds,['one','two']);assert.equal(second.previousSummaryDigest,first.summaryDigest);assert.equal(second.count,2)
+ // Same shape as a process stopped during a summary; source is original tools.
+ const id=randomUUID();await f.store.begin('c',id,'interrupted')
+ const {summary,summaryDigest,estimatedAfterTokens,...running}=second
+ await f.store.recordToolTrace('c',id,{activities:row.toolTrace.activities.map(a=>({...a,requestId:id})),modelCalls:row.toolTrace.modelCalls,compressions:[{...running,state:'running',count:1}]})
+ await f.reopen();await f.store.recoverAll()
+ const interrupted=(await f.store.list('c')).at(-1);assert.equal(interrupted.status,'interrupted');assert.equal(interrupted.toolTrace.compressions[0].state,'interrupted');assert.equal(interrupted.toolTrace.compressions[0].diagnostic.code,'interrupted');assert.equal(interrupted.toolTrace.activities.length,2)
+}))
+
+test('real local HTTP execution compression performs separate tool-free summary then resumes current request',()=>fixture(async f=>{
+ const settings={...runSettings,triggerTokens:8000}
+ await f.store.setCompressionSettings('c',settings)
+ const content='first\n'+'界'.repeat(4000)+'\nlast'
+ await f.materials.importFile('earlier','c','Large.txt','text/plain',new TextEncoder().encode(content))
+ const bodies=[]
+ const server=createServer(async(req,res)=>{
+   const chunks=[];for await(const c of req)chunks.push(c)
+   bodies.push(JSON.parse(Buffer.concat(chunks).toString()))
+   const n=bodies.length
+   const events=n===1?highUsage(toolFrame('actual','earlier/Large.txt','workspace_read_text',true,JSON.stringify({path:'earlier/Large.txt',offsetBytes:0})),'openai-chat-completions',12000):n===2?answer('Selected file read, original task still active.'):answer('Task completed')
+   res.writeHead(200,{'content-type':'text/event-stream'});res.end(events.map(frame).join(''))
+ })
+ server.listen(0,'127.0.0.1');await once(server,'listening')
+ try{
+  const rows=await send(f,{connection:{...connection,baseUrl:'http://127.0.0.1:'+server.address().port+'/v1'},materials:{store:f.materials,ids:['earlier']},includeHistory:false,compression:{digest:runDigest,id:'unused',expectedSettings:settings}})
+  const row=rows.at(-1);assert.equal(row.status,'complete');assert.equal(row.answer,'Task completed');assert.equal(bodies.length,3)
+  assert.ok(bodies[0].tools);assert.equal(bodies[1].tools,undefined);assert.ok(bodies[2].tools)
+  const source=JSON.parse(bodies[1].messages.at(-1).content)
+  assert.match(source.earlierRounds[0].result,/界{100}/u);assert.ok(!JSON.stringify(bodies[2]).includes('界'.repeat(100)))
+  assert.ok(JSON.stringify(bodies[2]).includes('Read evidence'));assert.equal(bodies[2].messages.filter(m=>m.role==='tool').length,0)
+  const r=row.toolTrace.compressions[0];assert.equal(r.state,'complete');assert.equal(r.sourceDigest,await runDigest(JSON.stringify(source)));assert.ok(r.estimatedAfterTokens<r.estimatedBeforeTokens)
+  assert.equal(row.toolTrace.activities[0].output,source.earlierRounds[0].result)
+  await f.reopen();assert.deepEqual((await f.store.list('c')).at(-1),row)
+ }finally{server.closeAllConnections();await new Promise(r=>server.close(r))}
+}))
+
+test('revoked execution-summary consent after running receipt commit prevents source disclosure',()=>fixture(async f=>{
+ const settings={...runSettings,triggerTokens:8000}
+ await f.store.setCompressionSettings('c',settings)
+ await f.materials.importFile('earlier','c','Large.txt','text/plain',new TextEncoder().encode('first\n'+'界'.repeat(4000)+'\nlast'))
+ const call=highUsage(toolFrame('once','earlier/Large.txt','workspace_read_text',true,JSON.stringify({path:'earlier/Large.txt',offsetBytes:0})),'openai-chat-completions',12000)
+ let calls=0,revoked=false
+ const rows=await send(f,{includeHistory:false,materials:{store:f.materials,ids:['earlier']},
+ compression:{digest:runDigest,id:'unused',expectedSettings:settings},
+ onCommitted:rows=>{
+   if(!revoked&&rows.at(-1)?.toolTrace?.compressions?.[0]?.state==='running'){
+     const changed=f.raw.prepare('UPDATE conversation_compression_settings SET settings=? WHERE conversation_id=?').run(JSON.stringify({...settings,agentRunEnabled:false}),'c')
+     assert.equal(changed.changes,1);revoked=true
+   }
+ },
+ fetcher:async(_,init)=>{calls++;if(calls===1)return response(...call);return response(...answer('Summary must not be sent after revocation.'))}
+ })
+ const turn=rows.at(-1)
+ assert.equal(revoked,true);assert.equal(calls,1,'no summary request after revocation')
+ assert.equal(turn.status,'failed');assert.equal(turn.toolTrace.compressions[0].state,'failed')
+ assert.equal(turn.toolTrace.activities.length,1);assert.equal(turn.toolTrace.activities[0].state,'completed')
+ await f.reopen();assert.deepEqual((await f.store.list('c')).at(-1),turn)
+}))
+
+test('execution summary destination changed during receipt commit prevents summary dispatch',()=>fixture(async f=>{
+ const settings={...runSettings,triggerTokens:8000,modelSource:{kind:'profile',profileId:'summary'}}
+ await f.store.setCompressionSettings('c',settings)
+ await f.materials.importFile('earlier','c','Large.txt','text/plain',new TextEncoder().encode('first\n'+'界'.repeat(4000)+'\nlast'))
+ const call=highUsage(toolFrame('once','earlier/Large.txt','workspace_read_text',true,JSON.stringify({path:'earlier/Large.txt',offsetBytes:0})),'openai-chat-completions',12000)
+ let calls=0,changed=false,resolutions=0
+ const rows=await send(f,{includeHistory:false,materials:{store:f.materials,ids:['earlier']},
+ compression:{digest:runDigest,id:'unused',expectedSettings:settings,resolveSummaryProfile:async id=>{
+   assert.equal(id,'summary');resolutions++
+   return {...connection,model:changed?'changed-summary':'reviewed-summary'}
+ }},
+ onCommitted:rows=>{if(rows.at(-1)?.toolTrace?.compressions?.[0]?.state==='running')changed=true},
+ fetcher:async()=>{calls++;return response(...(calls===1?call:answer('Unexpected summary request.')))}
+ })
+ const turn=rows.at(-1)
+ assert.equal(changed,true);assert.equal(resolutions,2);assert.equal(calls,1)
+ assert.equal(turn.status,'failed');assert.equal(turn.toolTrace.compressions[0].state,'failed')
+ assert.equal(turn.toolTrace.activities[0].state,'completed')
+ assert.equal(turn.toolTrace.compressions[0].model,'reviewed-summary')
+ assert.equal(turn.toolTrace.compressions[0].usage,null)
+}))
+
+test('execution compression without provider usage estimates the next serialized request including the completed tool result',()=>fixture(async f=>{
+ const settings={...runSettings,triggerTokens:8000};await f.store.setCompressionSettings('c',settings)
+ await f.materials.importFile('earlier','c','Large.txt','text/plain',new TextEncoder().encode('first\n'+'界'.repeat(4000)+'\nlast'))
+ const call=toolFrame('large-no-usage','earlier/Large.txt','workspace_read_text',true,JSON.stringify({path:'earlier/Large.txt',offsetBytes:0})).filter(e=>typeof e==='string'||!e.usage)
+ const bodies=[]
+ const rows=await send(f,{includeHistory:false,materials:{store:f.materials,ids:['earlier']},compression:{digest:runDigest,id:'unused',expectedSettings:settings},fetcher:async(_,init)=>{
+   const b=JSON.parse(init.body);bodies.push(b)
+   if(bodies.length===1)return response(...call)
+   if(!b.tools){const source=JSON.parse(b.messages.at(-1).content);assert.match(source.earlierRounds[0].result,/界{100}/u);return response(...answer('Selected file read.'))}
+   return response(...answer('Done'))
+ }})
+ const row=rows.at(-1);assert.equal(row.status,'complete');assert.equal(bodies.length,3,'large completed tool result should trigger summary before next model round')
+ assert.equal(bodies[1].tools,undefined);assert.ok(bodies[2].tools);assert.equal(bodies[2].messages.filter(m=>m.role==='tool').length,0)
+ const receipt=row.toolTrace.compressions[0];assert.equal(receipt.state,'complete');assert.equal(receipt.triggerMetric.source,'estimated');assert.equal(receipt.triggerMetric.tokens,receipt.estimatedBeforeTokens);assert.ok(receipt.estimatedBeforeTokens>=8000);assert.ok(receipt.estimatedAfterTokens<receipt.estimatedBeforeTokens)
+ assert.equal(row.toolTrace.activities.length,1);assert.equal(row.toolTrace.activities[0].state,'completed');await f.reopen();assert.deepEqual((await f.store.list('c')).at(-1),row)
+}))
