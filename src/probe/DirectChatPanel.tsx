@@ -34,6 +34,9 @@ import { canIncludeMaterial, selectionWithinLimits, MATERIAL_LIMIT_NOTE } from '
 import { requireOptionalNativeModule } from 'expo'
 import { parseNativeShare,saveNativeShare,type NativeShareState,type IncomingSharePort } from './incoming-share'
 import { readablePageUrl,saveWebReading,WebReadError } from './web-reading'
+import {RemoteWorkspacePanel,type RemoteWorkspaceSelection} from './RemoteWorkspacePanel'
+import {openNativeAgentSsh,nativeAgentSsh} from './native-agent-ssh'
+import {prepareRemoteReadWorkspace,type RemoteReadWorkspace} from './remote-workspace'
 import { saveNodeObservation,type NodeObservationPort } from './node-observation'
 
 const incomingPort=Platform.OS==='android'?requireOptionalNativeModule<IncomingSharePort>('GoodBuddyIncomingShare'):null
@@ -54,7 +57,7 @@ async function readVoiceCache(uri:string,token:string){
 const fetcher: typeof fetch = (url,init) => expoFetch(String(url),init)
 const digestHistory=(value:string)=>Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256,value)
 
-type Page='context'|'incoming'|'projects'|'matters'|'conversations'|'chat'|'materials'|'models'|'diagnostics'
+type Page='remote-workspace'|'context'|'incoming'|'projects'|'matters'|'conversations'|'chat'|'materials'|'models'|'diagnostics'
 const pages: {id:Page;label:string}[]=[
   {id:'conversations',label:'Chats'},{id:'chat',label:'Chat'},{id:'materials',label:'Materials'},{id:'models',label:'Models'}
 ]
@@ -183,6 +186,13 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [selectedMaterialIds,setSelectedMaterialIds]=useState<string[]>([])
   const [includeHistory,setIncludeHistory]=useState(true)
   const [readOnlyTools,setReadOnlyTools]=useState(false)
+  const [remoteSelection,setRemoteSelection]=useState<(RemoteWorkspaceSelection & {conversationId:string})|null>(null)
+  const remoteActive=useRef(false)
+  useEffect(()=>{setRemoteSelection(null)},[conversationId,store])
+  useEffect(()=>{
+    const listener=AppState.addEventListener('change',state=>{if(state!=='active'){setRemoteSelection(null);if(remoteActive.current)active.current?.abort()}})
+    return ()=>listener.remove()
+  },[])
   const [compressionRevision,setCompressionRevision]=useState(0)
   const [compressionRead,setCompressionRead]=useState<{conversationId:string;value:Awaited<ReturnType<ChatStore['compressionState']>>}|null>(null)
   const compressionState=compressionRead?.conversationId===conversationId?compressionRead.value:null
@@ -859,6 +869,10 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     setBusy(true);setError('')
     const text=prompt
     const toolMode=readOnlyTools
+    const remote=remoteSelection?.conversationId===conversationId?remoteSelection:null
+    if(remote&&(toolMode||selectedMaterialIds.length)){active.current=null;setBusy(false);setError('Choose only one workspace scope.');return}
+    let remoteWorkspace:RemoteReadWorkspace|undefined
+    const requestId=Crypto.randomUUID()
     followLatest.current=true;Keyboard.dismiss();setScopeExpanded(false)
     const run=(async()=>{
       // Fresh SQLite membership, global choice and secure envelope must match the displayed selection.
@@ -869,10 +883,17 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       }
       const connection=fresh.connection??unsavedConnection()
       if(controller.signal.aborted)return
+      if(remote){
+        // Consume the explicit scope before the connection attempt; never
+        // restore credentials or silently repeat a failed attach.
+        setRemoteSelection(null);remoteActive.current=true
+        const stream=await openNativeAgentSsh(remote.config,{password:remote.password,privateKey:remote.privateKey},requestId,controller.signal)
+        remoteWorkspace=await prepareRemoteReadWorkspace({stream,config:remote.config,requestId,nonce:Crypto.randomUUID(),prompt:text,signal:controller.signal,newCallId:Crypto.randomUUID})
+      }
       if(mounted.current){setPrompt('');setSelectedMaterialIds([]);setReadOnlyTools(false)}
       drafts.current.delete(conversationId)
       await runStoredChat({
-        store,conversationId,id:Crypto.randomUUID(),prompt:text,
+        store,conversationId,id:requestId,prompt:text,remoteWorkspace,
         connection:{...connection,signal:controller.signal},
         materials:{store:materialStore,ids:selectedMaterialIds},includeHistory,readOnlyTools:toolMode,modelSelection:{source:fresh.choice.source,profileId:fresh.choice.profileId},
         compression:{digest:digestHistory,id:Crypto.randomUUID(),postId:Crypto.randomUUID(),onPostIssue:()=>{if(mounted.current)setError('Answer saved. Post-answer compression receipt not confirmed; reopen storage before retrying compression.')},expectedSettings:compressionState?.settings,resolveSummaryProfile,onChanged:()=>{if(mounted.current)setCompressionRevision(v=>v+1)}},
@@ -880,8 +901,8 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       })
       const list=await store.conversations()
       if(mounted.current)setConversations(list)
-    })().catch(error=>{if(mounted.current){setError(error instanceof Error&&['Model destination changed','Model selection requires repair'].includes(error.message)?'Model destination changed or is unavailable. Review the active connection and send again.':error instanceof Error&&/^(Context compression|Saved context summary|Context summary adoption)/u.test(error.message)?error.message:'Chat preparation failed. Check model configuration, selected file format, size and integrity; reopen storage if needed.');setPrompt(text);setSelectedMaterialIds(selectedMaterialIds);setReadOnlyTools(toolMode)}})
-      .finally(()=>{active.current=null;pending.current=null;if(mounted.current)setBusy(false)})
+    })().catch(error=>{if(mounted.current){setError(remote?'Remote connection or chat preparation was not confirmed. Check the pinned SSH host, installed Agent identity, workspace and connection; configure again explicitly.':error instanceof Error&&['Model destination changed','Model selection requires repair'].includes(error.message)?'Model destination changed or is unavailable. Review the active connection and send again.':error instanceof Error&&/^(Context compression|Saved context summary|Context summary adoption)/u.test(error.message)?error.message:'Chat preparation failed. Check model configuration, selected file format, size and integrity; reopen storage if needed.');setPrompt(text);setSelectedMaterialIds(selectedMaterialIds);setReadOnlyTools(toolMode)}})
+      .finally(async()=>{try{await remoteWorkspace?.close()}catch{if(mounted.current)setError('Remote workspace close was not confirmed; SSH connection was closed.')}finally{remoteActive.current=false;active.current=null;pending.current=null;if(mounted.current)setBusy(false)}})
     pending.current=run
   }
 
@@ -1170,6 +1191,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       {matchingModels.length===0&&<Text style={styles.note}>No matching models.</Text>}
     </>}
           </>}
+          {page==='remote-workspace'&&<RemoteWorkspacePanel onCancel={()=>{setRemoteSelection(null);navigate('chat')}} onSelect={value=>{setRemoteSelection({...value,conversationId});setSelectedMaterialIds([]);setReadOnlyTools(false);navigate('chat')}}/>}
           {page==='context'&&<>
             <Text style={styles.heading}>Conversation context compression</Text>
             <Text style={styles.note}>{destination}</Text>
@@ -1236,6 +1258,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       {t.requestContext&&<View style={{gap:3}}>
         <Text selectable style={styles.note}>Prepared request: {t.requestContext.origin} · {t.requestContext.model}{t.requestContext.protocol?' · '+t.requestContext.protocol:''}{t.requestContext.modelSelection?' · '+t.requestContext.modelSelection.source:''} · {t.requestContext.includeHistory?'with history':'current message only'}</Text>
         {t.requestContext.compression&&<Text style={styles.note}>Context summary used: {t.requestContext.compression.coveredMessageCount} covered messages</Text>}
+        {t.requestContext.remoteWorkspace&&<Text selectable style={styles.note}>Remote workspace: {t.requestContext.remoteWorkspace.host}:{t.requestContext.remoteWorkspace.port} · {t.requestContext.remoteWorkspace.root} · generation {t.requestContext.remoteWorkspace.generation} · {t.requestContext.remoteWorkspace.paths.length} selected file(s)</Text>}
         {t.requestContext.toolScope&&<Text style={styles.note}>Read-only workspace scope: {t.requestContext.toolScope.paths.length} selected text file(s)</Text>}
         <Text style={styles.note}>Prepared materials: {t.requestContext.materials.length} (not delivery proof)</Text>
         {t.requestContext.materials.map(ref=><Text key={ref.id} selectable style={styles.note}>{ref.name} · {ref.mimeType} · {ref.size} bytes · SHA-256 {ref.sha256}</Text>)}
@@ -1276,6 +1299,8 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           </View>
           {scopeExpanded&&<ScrollView style={{maxHeight:180}} nestedScrollEnabled keyboardShouldPersistTaps="handled" contentContainerStyle={{gap:6}}>
 
+    {nativeAgentSsh&&<Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>{setRemoteSelection(null);navigate('remote-workspace')}}><Text>Configure remote workspace</Text></Pressable>}
+    {!!remoteSelection&&<Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>setRemoteSelection(null)}><Text>Remove remote workspace scope</Text></Pressable>}
     <Text style={styles.note}>Selected materials: {selectedMaterialIds.length} · {selectedBytes} bytes. {readOnlyTools?'Only the selected file manifest and requested pages are sent.':'Selected text and original image bytes are included once; they are not automatically attached to later turns. Images require a vision-capable model and may contain location or other metadata.'}</Text>
     {selectedMaterials.map(row=><Text key={row.id} style={styles.note}>{row.name} · {row.size} bytes</Text>)}
     <Pressable accessibilityRole="checkbox" accessibilityLabel="Read selected text with tools" accessibilityState={{checked:readOnlyTools}} disabled={busy||(!toolModeAvailable&&!readOnlyTools)} style={[styles.secondary,readOnlyTools&&styles.selected]} onPress={()=>setReadOnlyTools(v=>!v)}><Text>{readOnlyTools?'Read-only workspace tools enabled for next request':'Use read-only workspace tools (selected text)'}</Text></Pressable>
@@ -1285,6 +1310,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
 
     <Text style={styles.note}>Earlier messages and answers may quote material content. Turn off history to omit those messages. Sending gives the chosen model service the selected data; its retention policy applies.</Text>
           </ScrollView>}
+          {remoteSelection&&<Text style={styles.note}>Remote read on · {remoteSelection.config.host}:{remoteSelection.config.port} · {remoteSelection.config.paths.length} file(s) · {remoteSelection.config.root}</Text>}
           {readOnlyTools&&<Text style={styles.note}>Read-only tools on · {toolModeAvailable?'selected text files only':'choose text files'}</Text>}
           {!scopeExpanded&&<Text style={styles.note}>{selectedMaterialIds.length} selected file(s) · {selectedBytes} bytes. {includeHistory?'Prior messages may contain material excerpts.':'No prior messages sent.'}</Text>}
           {!scopeExpanded&&selectedImageCount>0&&<Text style={styles.note}>{selectedImageCount} image(s): original bytes and metadata sent to the chosen model. Vision support required.</Text>}
