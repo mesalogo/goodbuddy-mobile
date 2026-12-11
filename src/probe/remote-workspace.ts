@@ -7,7 +7,8 @@ import {REMOTE_MODEL_TOOLS_CAPABILITY,remoteModelToolsRequestSchema,remoteModelT
 import {readTextInputSchema,workspaceReadTextTool,subagentDelegateTool,maxToolCalls,maxRemoteToolCalls,type DirectToolDefinition,type DirectToolScope,type ToolCall,type ToolOutputReference} from '../model/direct-tool-contract'
 import {DirectChatError} from '../model/direct-chat'
 import {RemoteToolOutput} from './remote-tool-output'
-import type {ManagedHostSnapshot} from './managed-host'
+import {assertInstallationObservation,type InstallationExpectation} from './installation-expectation'
+import type {ManagedHost,ManagedHostSnapshot} from './managed-host'
 import type {OutputPage} from './conversation-output'
 
 export const programmingToolNames=['workspace_rg','workspace_apply_patch','process_execute','subagent_delegate'] as const
@@ -31,7 +32,7 @@ export const remoteReadConfigSchema=remoteHostConfigSchema.extend({
  programmingTools:z.array(programmingToolSchema).max(4).optional()
 }).strict().refine(v=>new Set(v.paths).size===v.paths.length&&new Set(v.programmingTools??[]).size===(v.programmingTools??[]).length&&((v.programmingTools?.length??0)>0?v.paths.length===0:v.paths.length>0))
 export type RemoteReadConfig=z.infer<typeof remoteReadConfigSchema>
-export type RemoteReadReceipt={host:string;port:number;hostKey:string;installationId:string;binaryDigest:string;daemonBootId:string;workspaceId:string;workspaceIdentity:string;generation:number;root:string;paths:string[];enabledTools?:string[];access?:'read-only'|'read-write';outputLifetime?:'request';managedHost?:ManagedHostSnapshot;agentVersion?:string;architecture?:string;capabilityGeneration?:number}
+export type RemoteReadReceipt={host:string;port:number;hostKey:string;installationId:string;binaryDigest:string;daemonBootId:string;workspaceId:string;workspaceIdentity:string;generation:number;root:string;paths:string[];enabledTools?:string[];access?:'read-only'|'read-write';outputLifetime?:'request';managedHost?:ManagedHostSnapshot;agentVersion?:string;architecture?:string;capabilityGeneration?:number;installationExpectation?:InstallationExpectation;observedPlatform?:'linux'|'darwin'}
 const encoder=new TextEncoder()
 const unavailable=()=>({state:'recoverable' as const,result:JSON.stringify({ok:false,recoverable:true,error:'Remote tool unavailable or outside the authorized scope',nextAction:'Use only the enabled tool names and permitted arguments. Do not retry unchanged failed parameters.'})})
 export type RemoteReadWorkspace={
@@ -47,7 +48,7 @@ export type RemoteReadWorkspace={
 }
 // A one-request remote read projection. Credentials are owned by the SSH
 // transport; neither the model nor durable chat receives them.
-export async function prepareRemoteReadWorkspace(input:{stream:AgentByteStream;config:RemoteReadConfig;requestId:string;nonce:string;prompt:string;signal:AbortSignal;newCallId:()=>string;managedHost?:ManagedHostSnapshot;assertHostCurrent?:()=>Promise<unknown>}):Promise<RemoteReadWorkspace>{
+export async function prepareRemoteReadWorkspace(input:{stream:AgentByteStream;config:RemoteReadConfig;requestId:string;nonce:string;prompt:string;signal:AbortSignal;newCallId:()=>string;managedHost?:ManagedHostSnapshot;assertHostCurrent?:()=>Promise<ManagedHost>}):Promise<RemoteReadWorkspace>{
  let control:AgentControl|undefined
  let closing=false
  let handle:RemoteReadReceipt|undefined
@@ -76,7 +77,8 @@ export async function prepareRemoteReadWorkspace(input:{stream:AgentByteStream;c
    checkAbort()
    const config=remoteReadConfigSchema.parse(input.config)
    if(input.managedHost&&!input.assertHostCurrent)throw Error('Managed Host current-state check required')
-   await input.assertHostCurrent?.();checkAbort()
+   const currentHost=await input.assertHostCurrent?.();checkAbort()
+   const expectation=currentHost?.installationExpectation
    const programming=config.programmingTools??[]
    const access=programming.some(n=>n==='workspace_apply_patch'||n==='process_execute')?'read-write':'read-only'
    // Desktop RemoteWorkspaceAccess.modelTools validates a read-write lease
@@ -89,11 +91,12 @@ export async function prepareRemoteReadWorkspace(input:{stream:AgentByteStream;c
    checkAbort()
    const status=await deadline(control.request('agent/status',{},daemonStatusSchema))
    if(status.state!=='ready'||status.draining||status.installationId!==config.installationId||status.binaryDigest!==config.binaryDigest||status.daemonBootId!==control.welcome.daemonBootId||status.protocol.major!==AGENT_PROTOCOL_VERSION.major||status.protocol.minor!==AGENT_PROTOCOL_VERSION.minor)throw new Error('Agent identity or readiness changed')
+   if(expectation)assertInstallationObservation(expectation,status)
    const capabilities=await deadline(control.request('agent/capabilities',{},daemonCapabilitiesSchema))
    if(!capabilities.capabilities.some(c=>c.name===REMOTE_MODEL_TOOLS_CAPABILITY&&c.version===1))throw new Error('Agent has no workspace model tools capability')
    const opened=await deadline(control.request('workspace/validate',remoteWorkspaceValidateRequestSchema.parse({remoteRootPath:config.root,requestedAccess:access,requiredCapabilities}),remoteWorkspaceValidateResultSchema))
    const h=opened.handle
-   handle={host:config.host,port:config.port,hostKey:config.hostKey,installationId:config.installationId,binaryDigest:config.binaryDigest,daemonBootId:status.daemonBootId,workspaceId:h.workspaceId,workspaceIdentity:h.workspaceIdentity,generation:h.generation,...(input.managedHost?{managedHost:input.managedHost,agentVersion:status.agentVersion,architecture:status.architecture,capabilityGeneration:capabilities.generation}:{}),root:h.canonicalDisplayPath,paths:[...config.paths],...(programming.length?{enabledTools:['workspace_read_text',...programming,...(paged?['output_read']:[])],access,outputLifetime:'request' as const}:{})}
+   handle={host:config.host,port:config.port,hostKey:config.hostKey,installationId:config.installationId,binaryDigest:config.binaryDigest,daemonBootId:status.daemonBootId,workspaceId:h.workspaceId,workspaceIdentity:h.workspaceIdentity,generation:h.generation,...(input.managedHost?{managedHost:input.managedHost,agentVersion:status.agentVersion,architecture:status.architecture,capabilityGeneration:capabilities.generation,observedPlatform:status.platform,...(expectation?{installationExpectation:expectation}:{})}:{}),root:h.canonicalDisplayPath,paths:[...config.paths],...(programming.length?{enabledTools:['workspace_read_text',...programming,...(paged?['output_read']:[])],access,outputLifetime:'request' as const}:{})}
    if(h.access!==access||h.canonicalDisplayPath!==config.root||!requiredCapabilities.every(c=>h.capabilities.includes(c)))throw new Error('Workspace root or access differs from the requested scope')
    const ref={workspaceId:h.workspaceId,generation:h.generation}
    const rpc=(action:RemoteModelToolsAction)=>deadline(control!.request('workspace/modelTools',remoteModelToolsRequestSchema.parse({...ref,action}),remoteModelToolsResultSchema))

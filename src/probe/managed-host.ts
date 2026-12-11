@@ -1,22 +1,28 @@
 import {z} from 'zod'
 import {remoteHostConfigSchema,type RemoteHostConfig} from './remote-workspace'
+import {installationExpectationSchema,assertInstallationIdentity} from './installation-expectation'
 import type {ChatSqlite} from './direct-chat-store'
 
 // Desktop SshHostStore's identity and optimistic revision contract, projected
 // to Mobile's existing foreground credential port. Declared pins and digest
 // are expectations, not verified installation or authentication records.
-export const managedHostInputSchema=remoteHostConfigSchema.omit({root:true}).extend({
- name:z.string().trim().min(1).max(120).refine(v=>![...v].some(c=>c.charCodeAt(0)<32||c.charCodeAt(0)===127))
+const managedHostFields=remoteHostConfigSchema.omit({root:true}).extend({
+ name:z.string().trim().min(1).max(120).refine(v=>![...v].some(c=>c.charCodeAt(0)<32||c.charCodeAt(0)===127)),
+ installationExpectation:installationExpectationSchema.optional()
 }).strict()
+const checkExpectation=(host:z.infer<typeof managedHostFields>,ctx:z.RefinementCtx)=>{
+ if(host.installationExpectation)try{assertInstallationIdentity(host.installationExpectation,host)}catch{ctx.addIssue({code:'custom',message:'Installation expectation does not match Host identity'})}
+}
+export const managedHostInputSchema=managedHostFields.superRefine(checkExpectation)
 export type ManagedHostInput=z.infer<typeof managedHostInputSchema>
-export const managedHostSchema=managedHostInputSchema.extend({
+export const managedHostSchema=managedHostFields.extend({
  id:z.string().uuid(),revision:z.number().int().positive().safe(),hostKeyGeneration:z.number().int().positive().safe()
-}).strict()
+}).strict().superRefine(checkExpectation)
 export type ManagedHost=z.infer<typeof managedHostSchema>
-export const managedHostSnapshotSchema=managedHostSchema.pick({id:true,revision:true,hostKeyGeneration:true})
+export const managedHostSnapshotSchema=z.object({id:z.string().uuid(),revision:z.number().int().positive().safe(),hostKeyGeneration:z.number().int().positive().safe()}).strict()
 export type ManagedHostSnapshot=z.infer<typeof managedHostSnapshotSchema>
 export const hostInput=(host:ManagedHost):ManagedHostInput=>managedHostInputSchema.parse({
- name:host.name,host:host.host,port:host.port,user:host.user,hostKey:host.hostKey,installationId:host.installationId,binaryDigest:host.binaryDigest
+ name:host.name,host:host.host,port:host.port,user:host.user,hostKey:host.hostKey,installationId:host.installationId,binaryDigest:host.binaryDigest,...(host.installationExpectation?{installationExpectation:host.installationExpectation}:{})
 })
 export const snapshot=(host:ManagedHost):ManagedHostSnapshot=>managedHostSnapshotSchema.parse({id:host.id,revision:host.revision,hostKeyGeneration:host.hostKeyGeneration})
 export function assertManagedHostConfig(host:ManagedHost,config:RemoteHostConfig){
@@ -89,7 +95,7 @@ export async function openManagedHosts(db:ChatSqlite){
    },
    async bind(conversationId:string,expected:ManagedHostSnapshot,root:string){
      const current=await assertCurrent(expected)
-     const {name:_,...identity}=hostInput(current)
+     const {name:_,installationExpectation:__,...identity}=hostInput(current)
      const parsed=remoteHostConfigSchema.parse({...identity,root})
      check(await db.runAsync(`INSERT INTO conversation_managed_hosts(conversation_id,host_id,root,revision,host_key_generation)
        SELECT ?,id,?,revision,host_key_generation FROM managed_ssh_hosts WHERE id=? AND revision=? AND host_key_generation=? AND retired=0

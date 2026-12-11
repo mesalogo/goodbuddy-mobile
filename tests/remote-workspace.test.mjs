@@ -462,3 +462,72 @@ test('managed attach passes actual revision and key generation; stale identity b
    assert.equal(noCheck.prefaces.length,0);assert.equal(noCheck.closeCount,1)
  }finally{raw.close()}
 })
+
+test('Desktop registry import uses current only, exact source hash and strict manifest identity/protocol',async()=>{
+ const {readInstallationExpectation}=await import('../src/probe/installation-expectation.ts'),{createHash}=await import('node:crypto')
+ const digest=async s=>createHash('sha256').update(s).digest('hex')
+ const current={installationId:'agent-'+'a'.repeat(64),agentVersion:'0.16.10',manifestSha256:'a'.repeat(64),arch:'arm64',protocol:AGENT_PROTOCOL_VERSION}
+ const candidate={...current,installationId:'agent-'+'b'.repeat(64),manifestSha256:'b'.repeat(64),agentVersion:'0.16.11'}
+ const raw=JSON.stringify({formatVersion:1,current,candidate},null,2)
+ const expected=await readInstallationExpectation(raw,digest)
+ assert.deepEqual(expected,{source:'user-imported-registry',registrySha256:await digest(raw),current})
+ const legacy=JSON.stringify({formatVersion:1,current:{...current,releaseSequence:4,productVersion:'0.16.10',binaryDigest:'sha256:'+current.manifestSha256},minimumTrustedReleaseSequence:4})
+ assert.deepEqual((await readInstallationExpectation(legacy,digest)).current,current)
+ for(const value of [
+  {formatVersion:1,candidate},
+  {formatVersion:1,current,candidate:current},
+  {formatVersion:1,current:{...current,installationId:'other'}},
+  {formatVersion:1,current:{...current,protocol:undefined}},
+  {formatVersion:1,current:{...current,protocol:{major:999,minor:0}}},
+  {formatVersion:1,current:{...current,arch:'unknown'}},
+  {formatVersion:1,current:{...current,agentVersion:'invalid'}},
+  {formatVersion:1,current,unexpected:true}
+ ])await assert.rejects(readInstallationExpectation(JSON.stringify(value),digest))
+ await assert.rejects(readInstallationExpectation(' '.repeat(1024*1024+1),digest))
+})
+
+test('imported installation expectation survives reopen and refuses inconsistent Host changes',async()=>{
+ const {DatabaseSync}=await import('node:sqlite'),{snapshot,hostInput}=await import('../src/probe/managed-host.ts'),{readInstallationExpectation}=await import('../src/probe/installation-expectation.ts'),{createHash}=await import('node:crypto')
+ const raw=new DatabaseSync(':memory:');let store=await sqliteSubagent(raw)
+ const current={installationId:'agent-'+'a'.repeat(64),agentVersion:'0.16.10',manifestSha256:'a'.repeat(64),arch:'arm64',protocol:AGENT_PROTOCOL_VERSION}
+ const expectation=await readInstallationExpectation(JSON.stringify({formatVersion:1,current}),async s=>createHash('sha256').update(s).digest('hex'))
+ const {paths,root,...identity}=config
+ const value={...identity,name:'Imported registry',installationId:current.installationId,installationExpectation:expectation}
+ try{
+  await store.createConversation('c','C')
+  const h=await store.managedHosts.create(randomUUID(),value)
+  await store.managedHosts.bind('c',snapshot(h),root)
+  store=await sqliteSubagent(raw)
+  assert.deepEqual(await store.managedHosts.read(h.id),h);assert.deepEqual(hostInput(h),value)
+  await assert.rejects(store.managedHosts.update(snapshot(h),{...value,binaryDigest:'sha256:'+'b'.repeat(64)}))
+  await assert.rejects(store.managedHosts.update(snapshot(h),{...value,installationExpectation:{...expectation,signatureVerified:true}}))
+  const renamed=await store.managedHosts.update(snapshot(h),{...hostInput(h),name:'Renamed'})
+  assert.deepEqual(renamed.installationExpectation,expectation);assert.equal((await store.managedHosts.binding('c')).stale,true)
+  await assert.rejects(store.managedHosts.assertCurrent(snapshot(h)))
+ }finally{raw.close()}
+})
+
+test('registry expectation matches observed status before any workspace access; wrong version or architecture stops attach',async()=>{
+ const {DatabaseSync}=await import('node:sqlite'),{snapshot}=await import('../src/probe/managed-host.ts'),{readInstallationExpectation}=await import('../src/probe/installation-expectation.ts'),{createHash}=await import('node:crypto')
+ const raw=new DatabaseSync(':memory:'),store=await sqliteSubagent(raw)
+ const current={installationId:'agent-'+'a'.repeat(64),agentVersion:'0.16.10',manifestSha256:'a'.repeat(64),arch:'arm64',protocol:AGENT_PROTOCOL_VERSION}
+ const expectation=await readInstallationExpectation(JSON.stringify({formatVersion:1,current}),async s=>createHash('sha256').update(s).digest('hex'))
+ const {paths,root,...identity}=config
+ const selected={...config,installationId:current.installationId}
+ try{
+  const h=await store.managedHosts.create(randomUUID(),{...identity,name:'Imported registry',installationId:current.installationId,installationExpectation:expectation})
+  const expected=snapshot(h),assertHostCurrent=()=>store.managedHosts.assertCurrent(expected,selected)
+  const p=peer({welcome:{installationId:current.installationId},status:{installationId:current.installationId}})
+  const ws=await open(p,{config:selected,managedHost:expected,assertHostCurrent})
+  assert.deepEqual(ws.receipt.installationExpectation,expectation)
+  assert.equal(ws.receipt.observedPlatform,'darwin');assert.equal(ws.receipt.agentVersion,current.agentVersion);assert.equal(ws.receipt.architecture,current.arch)
+  assert.deepEqual(p.requests.map(r=>r.method),['agent/status','agent/capabilities','workspace/validate','workspace/modelTools'])
+  await ws.close()
+  for(const changed of [{agentVersion:'0.16.11'},{architecture:'x64'},{draining:true}]){
+    const bad=peer({welcome:{installationId:current.installationId},status:{installationId:current.installationId,...changed}})
+    await assert.rejects(open(bad,{config:selected,managedHost:expected,assertHostCurrent}))
+    assert.deepEqual(bad.requests.map(r=>r.method),['agent/status'])
+    assert.equal(bad.closeCount,1)
+  }
+ }finally{raw.close()}
+})
