@@ -92,6 +92,15 @@ export function createAgentRunCompression(input:{
    check();(trace.compressions??=[]).push(receipt);await input.commit()
    let summary='',complete=false
    try{
+     // The running receipt is committed asynchronously. Recheck consent
+     // and source before transmitting any execution data to the model.
+     if(modelSource.kind==='profile'){
+       const resolved=await input.resolveSummaryProfile!(modelSource.profileId)
+       if(JSON.stringify(resolved)!==JSON.stringify(summaryConnection))throw Error('Execution summary model changed before dispatch')
+     }
+     if(await digest(JSON.stringify(currentRecords(coveredCallIds)))!==receipt.coveredTraceDigest)throw Error('Execution compression source changed before dispatch')
+     if(JSON.stringify(await input.readSettings())!==JSON.stringify(settings))throw Error('Execution compression settings changed before dispatch')
+     check()
      for await(const event of streamDirectChat({...summaryConnection,signal,supportsImageInput:false,messages:[{role:'system',content:summaryPrompt},{role:'user',content:source}]},input.fetcher)){
        if(event.type==='usage'){receipt.usage=event.usage;await input.commit()}
        else if(event.type==='text'){summary+=event.delta;if(summary.length>32768)throw Error('Execution summary exceeds bound')}

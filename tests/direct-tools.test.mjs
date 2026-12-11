@@ -302,3 +302,48 @@ test('real local HTTP execution compression performs separate tool-free summary 
   await f.reopen();assert.deepEqual((await f.store.list('c')).at(-1),row)
  }finally{server.closeAllConnections();await new Promise(r=>server.close(r))}
 }))
+
+test('revoked execution-summary consent after running receipt commit prevents source disclosure',()=>fixture(async f=>{
+ const settings={...runSettings,triggerTokens:8000}
+ await f.store.setCompressionSettings('c',settings)
+ await f.materials.importFile('earlier','c','Large.txt','text/plain',new TextEncoder().encode('first\n'+'界'.repeat(4000)+'\nlast'))
+ const call=highUsage(toolFrame('once','earlier/Large.txt','workspace_read_text',true,JSON.stringify({path:'earlier/Large.txt',offsetBytes:0})),'openai-chat-completions',12000)
+ let calls=0,revoked=false
+ const rows=await send(f,{includeHistory:false,materials:{store:f.materials,ids:['earlier']},
+ compression:{digest:runDigest,id:'unused',expectedSettings:settings},
+ onCommitted:rows=>{
+   if(!revoked&&rows.at(-1)?.toolTrace?.compressions?.[0]?.state==='running'){
+     const changed=f.raw.prepare('UPDATE conversation_compression_settings SET settings=? WHERE conversation_id=?').run(JSON.stringify({...settings,agentRunEnabled:false}),'c')
+     assert.equal(changed.changes,1);revoked=true
+   }
+ },
+ fetcher:async(_,init)=>{calls++;if(calls===1)return response(...call);return response(...answer('Summary must not be sent after revocation.'))}
+ })
+ const turn=rows.at(-1)
+ assert.equal(revoked,true);assert.equal(calls,1,'no summary request after revocation')
+ assert.equal(turn.status,'failed');assert.equal(turn.toolTrace.compressions[0].state,'failed')
+ assert.equal(turn.toolTrace.activities.length,1);assert.equal(turn.toolTrace.activities[0].state,'completed')
+ await f.reopen();assert.deepEqual((await f.store.list('c')).at(-1),turn)
+}))
+
+test('execution summary destination changed during receipt commit prevents summary dispatch',()=>fixture(async f=>{
+ const settings={...runSettings,triggerTokens:8000,modelSource:{kind:'profile',profileId:'summary'}}
+ await f.store.setCompressionSettings('c',settings)
+ await f.materials.importFile('earlier','c','Large.txt','text/plain',new TextEncoder().encode('first\n'+'界'.repeat(4000)+'\nlast'))
+ const call=highUsage(toolFrame('once','earlier/Large.txt','workspace_read_text',true,JSON.stringify({path:'earlier/Large.txt',offsetBytes:0})),'openai-chat-completions',12000)
+ let calls=0,changed=false,resolutions=0
+ const rows=await send(f,{includeHistory:false,materials:{store:f.materials,ids:['earlier']},
+ compression:{digest:runDigest,id:'unused',expectedSettings:settings,resolveSummaryProfile:async id=>{
+   assert.equal(id,'summary');resolutions++
+   return {...connection,model:changed?'changed-summary':'reviewed-summary'}
+ }},
+ onCommitted:rows=>{if(rows.at(-1)?.toolTrace?.compressions?.[0]?.state==='running')changed=true},
+ fetcher:async()=>{calls++;return response(...(calls===1?call:answer('Unexpected summary request.')))}
+ })
+ const turn=rows.at(-1)
+ assert.equal(changed,true);assert.equal(resolutions,2);assert.equal(calls,1)
+ assert.equal(turn.status,'failed');assert.equal(turn.toolTrace.compressions[0].state,'failed')
+ assert.equal(turn.toolTrace.activities[0].state,'completed')
+ assert.equal(turn.toolTrace.compressions[0].model,'reviewed-summary')
+ assert.equal(turn.toolTrace.compressions[0].usage,null)
+}))
