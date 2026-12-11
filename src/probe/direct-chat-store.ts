@@ -3,6 +3,7 @@ import { streamDirectChat, streamDirectToolRound, DirectChatError, type DirectCh
 
 import { prepareMaterialContext,type RequestContext } from './material-context.ts'
 import type { LocalMaterials } from './local-materials.ts'
+import type {RemoteReadWorkspace} from './remote-workspace'
 import {prepareMaterialWorkspace} from './material-workspace.ts'
 import {maxToolCalls,toolTraceSchema,toolActivitySchema,type ToolTrace,type ToolCall,type ToolExchange} from '../model/direct-tool-contract.ts'
 import { createOpenAIChatCompletionsUrl,createOpenAIResponsesUrl } from '../model/openai-endpoint.ts'
@@ -287,7 +288,7 @@ export function turnHistory(turns: readonly ChatTurn[]) {
 export async function runStoredChat(input:{
   store:ChatStore; conversationId:string; id:string; prompt:string;
   connection:Omit<DirectChatRequest,'messages'>; fetcher?:typeof fetch;
-  materials?: {store:LocalMaterials;ids:readonly string[]}; includeHistory?:boolean;readOnlyTools?:boolean;
+  materials?: {store:LocalMaterials;ids:readonly string[]}; includeHistory?:boolean;readOnlyTools?:boolean;remoteWorkspace?:RemoteReadWorkspace;
   onCommitted?: (turns:ChatTurn[])=>void
   modelSelection?:{source:ModelSource;profileId:string|null}
   compression?:{digest:Digest;id:string;postId?:string;onPostIssue?:()=>void;expectedSettings?:CompressionSettings;resolveSummaryProfile?:SummaryProfileResolver;onChanged?:()=>Promise<void>|void}
@@ -299,8 +300,10 @@ export async function runStoredChat(input:{
   if(prior.some(t=>t.status==='streaming')) throw new Error('Conversation already has an active request')
   const includeHistory=input.includeHistory!==false
   if(input.readOnlyTools&&!input.materials)throw new Error('Read-only tools require selected text materials')
-  const workspace=input.readOnlyTools&&input.materials?await prepareMaterialWorkspace({store:input.materials.store,ids:input.materials.ids,conversationId,prompt}):undefined
-  const selected=workspace?{references:workspace.entries.map(({path:_,...reference})=>reference),prompt:workspace.prompt}:input.materials
+  if(input.remoteWorkspace&&(input.readOnlyTools||input.materials?.ids.length))throw new Error('Choose one explicit workspace scope')
+  const materialWorkspace=input.readOnlyTools&&input.materials?await prepareMaterialWorkspace({store:input.materials.store,ids:input.materials.ids,conversationId,prompt}):undefined
+  const workspace=input.remoteWorkspace??materialWorkspace
+  const selected=input.remoteWorkspace?{references:[],prompt:input.remoteWorkspace.prompt}:materialWorkspace?{references:materialWorkspace.entries.map(({path:_,...reference})=>reference),prompt:materialWorkspace.prompt}:input.materials
     ? await prepareMaterialContext({store:input.materials.store,ids:input.materials.ids,conversationId,prompt})
     : {references:[],prompt}
   if(connection.contextWindowTokens!==undefined)contextWindowTokensSchema.parse(connection.contextWindowTokens)
@@ -317,7 +320,7 @@ export async function runStoredChat(input:{
   const history=compressed.history
   if(connection.signal?.aborted)throw new Error('Request cancelled before preparation')
   const estimatedInputTokens=typeof selected.prompt==='string'?estimateContextInputTokens({history,prompt:selected.prompt}):undefined
-  await store.begin(conversationId,id,prompt,{...(workspace?{toolScope:{name:'workspace_read_text' as const,paths:workspace.entries.map(e=>e.path)}}:{}),...('summaryId' in compressed&&compressed.summaryId?{compression:{summaryId:compressed.summaryId,coveredMessageCount:compressed.coveredMessageCount!}}:{}),...(estimatedInputTokens===undefined?{}:{estimatedInputTokens}),...(connection.contextWindowTokens===undefined?{}:{configuredContextWindowTokens:connection.contextWindowTokens}),materials:selected.references,origin:url.origin,model:connection.model.trim(),includeHistory,...(connection.protocol===undefined?{}:{protocol}),...(input.modelSelection?{modelSelection:input.modelSelection}:{})})
+  await store.begin(conversationId,id,prompt,{...(materialWorkspace?{toolScope:{name:'workspace_read_text' as const,paths:materialWorkspace.entries.map(e=>e.path)}}:{}),...(input.remoteWorkspace?{remoteWorkspace:input.remoteWorkspace.receipt}:{}),...('summaryId' in compressed&&compressed.summaryId?{compression:{summaryId:compressed.summaryId,coveredMessageCount:compressed.coveredMessageCount!}}:{}),...(estimatedInputTokens===undefined?{}:{estimatedInputTokens}),...(connection.contextWindowTokens===undefined?{}:{configuredContextWindowTokens:connection.contextWindowTokens}),materials:selected.references,origin:url.origin,model:connection.model.trim(),includeHistory,...(connection.protocol===undefined?{}:{protocol}),...(input.modelSelection?{modelSelection:input.modelSelection}:{})})
   const refresh=async()=>{const rows=await store.list(conversationId);onCommitted?.(rows);return rows}
   let status:Exclude<TurnStatus,'streaming'>='failed'
   let failure:string|null='Model stream ended without terminal evidence'
@@ -379,7 +382,7 @@ export async function runStoredChat(input:{
         }
         if(signal.aborted)throw new DirectChatError('cancelled','Workspace read cancelled')
         if(round>maxToolCalls||exchanges.some(e=>e.call.id===call!.id))throw new DirectChatError('unsupported-output','Tool budget or unique call ID violated')
-        const activity=toolActivitySchema.parse({requestId:id,type:'tool',callId:call.id,name:call.name,state:'running',summary:'Read selected workspace text',input:call.arguments})
+        const activity=toolActivitySchema.parse({requestId:id,type:'tool',callId:call.id,name:call.name,state:'running',summary:input.remoteWorkspace?'Read selected remote workspace text':'Read selected workspace text',input:call.arguments})
         trace.activities.push(activity)
         await commit()
         let result:Awaited<ReturnType<typeof workspace.call>>

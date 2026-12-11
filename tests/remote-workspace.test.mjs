@@ -1,0 +1,121 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {randomUUID} from 'node:crypto'
+import {prepareRemoteReadWorkspace} from '../src/probe/remote-workspace.ts'
+import {AGENT_PROTOCOL_VERSION} from '../src/shared/portable/agent-protocol/contracts.ts'
+import {AgentChannelState} from '../src/shared/portable/agent-protocol/channel-state.ts'
+import {encodeAgentFrame,decodeAgentFrame} from '../src/shared/portable/agent-protocol/frame.ts'
+import {attachPrefaceSchema} from '../src/shared/portable/agent-protocol/control-contracts.ts'
+import {remoteModelToolsRequestSchema} from '../src/shared/portable/remote-model-tools-contracts.ts'
+const config={host:'fixture.invalid',port:22,user:'fixture',hostKey:'SHA256:'+'A'.repeat(43),installationId:'installed-fixture',binaryDigest:'sha256:'+'a'.repeat(64),root:'/fixture/workspace',paths:['selected.txt']}
+const welcome={type:'goodbuddy-agent-welcome',protocol:AGENT_PROTOCOL_VERSION,connectionId:'connection',generation:4,installationId:config.installationId,binaryDigest:config.binaryDigest,daemonBootId:'boot'}
+const handle={workspaceId:'workspace',workspaceIdentity:'identity',canonicalDisplayPath:config.root,access:'read-only',git:'not-a-repository',capabilities:['read-text','search'],generation:7}
+const catalog={kind:'tools',tools:['workspace_read_text','workspace_apply_patch','process_execute','workspace_rg'].map(name=>({name,displayName:name,description:name,inputSchema:{type:'object'},source:'builtin'}))}
+const content='2: FIXTURE-READ\n[lines 2-2; end of file; 25 bytes]'
+const enc=new TextEncoder(),dec=new TextDecoder()
+const packet=v=>{const b=enc.encode(JSON.stringify(v)),out=new Uint8Array(b.length+4);new DataView(out.buffer).setUint32(0,b.length);out.set(b,4);return out}
+// Protocol fixture with deliberately fragmented reads. Actual SSH and Desktop
+// server acceptance is separate from these deterministic fault tests.
+function peer(options={}){
+ let closed=false,handshake=false,queue=new Uint8Array(),notify,closeCount=0
+ const requests=[]
+ const enqueue=bytes=>{const b=new Uint8Array(queue.length+bytes.length);b.set(queue);b.set(bytes,queue.length);queue=b;notify?.();notify=undefined}
+ const stream={
+  async read(n){while(!queue.length&&!closed)await new Promise(r=>{notify=r});if(closed)return new Uint8Array();const k=Math.min(queue.length,n,13),v=queue.slice(0,k);queue=queue.slice(k);return v},
+  async write(bytes){
+   if(closed)throw Error('closed')
+   if(!handshake){const n=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength).getUint32(0);assert.equal(n,bytes.length-4);attachPrefaceSchema.parse(JSON.parse(dec.decode(bytes.slice(4))));handshake=true;enqueue(packet({...welcome,...options.welcome}));return}
+   const frame=decodeAgentFrame(bytes),m=JSON.parse(dec.decode(frame.payload));requests.push(m)
+   const ch=new AgentChannelState({connectionId:welcome.connectionId,generation:welcome.generation,channelId:frame.header.channelId,channelEpoch:frame.header.channelEpoch,inboundDirection:'main-to-agent'})
+   ch.acceptInbound(frame.header)
+   const send=(value,kind='control')=>{const payload=enc.encode(JSON.stringify(value));enqueue(encodeAgentFrame({header:ch.reserveOutbound({protocolMajor:AGENT_PROTOCOL_VERSION.major,protocolMinor:AGENT_PROTOCOL_VERSION.minor,connectionId:welcome.connectionId,generation:welcome.generation,channelId:ch.channelId,channelEpoch:ch.channelEpoch,direction:'agent-to-main',kind,payloadLength:payload.length}),payload}))}
+   send({acknowledgedSequence:'1'},'ack')
+   let result,tool=false
+   switch(m.method){
+    case 'agent/status':result={state:'ready',installationId:welcome.installationId,binaryDigest:welcome.binaryDigest,daemonBootId:welcome.daemonBootId,agentVersion:'0.16.10',protocol:AGENT_PROTOCOL_VERSION,platform:'darwin',architecture:'arm64',supervisor:'detached-on-demand',remoteUserIdentity:'uid:501',draining:false,...options.status};break
+    case 'agent/capabilities':result={generation:3,capabilities:[{name:'workspace/model-tools',version:1,critical:false}],runtimes:[],...options.capabilities};break
+    case 'workspace/validate':result={handle:{...handle,...options.handle},validatedAt:'2026-12-11T02:00:00Z'};break
+    case 'workspace/close':result={workspaceId:handle.workspaceId,generation:handle.generation,closed:true};break
+    case 'workspace/modelTools':{
+     const r=remoteModelToolsRequestSchema.parse(m.params)
+     assert.equal(r.workspaceId,handle.workspaceId);assert.equal(r.generation,handle.generation)
+     if(r.action.kind==='list')result=catalog
+     else if(r.action.kind==='release')result={kind:'done'}
+     else if(r.action.kind==='call'){tool=true;if(options.hold)return;assert.equal(r.action.name,'workspace_read_text');assert.equal(r.action.arguments.path,'selected.txt');result=options.result??{kind:'result',result:{parts:[{type:'text',text:content}],contextBytes:enc.encode(content).length}}}
+     else assert.fail('Unexpected remote action');break
+    }
+    default:assert.fail('Unexpected method '+m.method)
+   }
+   send({jsonrpc:'2.0',id:options.badId&&tool?'wrong-id':m.id,result})
+   if(!(options.omitClose&&tool))send({jsonrpc:'2.0',method:'channel/close',params:{channelId:ch.channelId,channelEpoch:ch.channelEpoch}})
+  },
+  async close(){if(!closed)closeCount++;closed=true;notify?.();notify=undefined}
+ }
+ return {stream,requests,get closeCount(){return closeCount}}
+}
+const open=(p,extra={})=>prepareRemoteReadWorkspace({stream:p.stream,config,requestId:randomUUID(),nonce:randomUUID(),prompt:'read evidence',signal:new AbortController().signal,newCallId:randomUUID,...extra})
+const call=(ws,name,args,signal=new AbortController().signal)=>ws.call({id:randomUUID(),name,arguments:JSON.stringify(args)},signal)
+test('Desktop control frames, catalog intersection, scope, generation and exact close',async()=>{
+ const p=peer(),ws=await open(p)
+ assert.deepEqual(p.requests.map(r=>r.method),['agent/status','agent/capabilities','workspace/validate','workspace/modelTools'])
+ assert.deepEqual(JSON.parse(ws.prompt).workspace_files,[{path:'selected.txt'}]);assert.ok(!ws.prompt.includes(config.root))
+ assert.equal(ws.receipt.generation,7)
+ for(const [name,args] of [['process_execute',{command:'forbidden'}],['workspace_apply_patch',{patch:'forbidden'}],['workspace_rg',{args:['-F','x','.']}],['workspace_read_text',{path:'other.txt'}],['workspace_read_text',{path:'../selected.txt'}]])assert.equal((await call(ws,name,args)).state,'recoverable')
+ assert.equal(p.requests.length,4)
+ assert.deepEqual(await call(ws,'workspace_read_text',{path:'selected.txt',offset:2,limit:1}),{state:'completed',result:content})
+ assert.equal(p.requests.length,5);assert.equal(p.requests[4].params.action.arguments.offset,2)
+ await ws.close();assert.deepEqual(p.requests.at(-1).params,{workspaceId:'workspace',generation:7});assert.equal(p.closeCount,1)
+})
+test('changed installation, readiness, capability or root fails closed',async()=>{
+ for(const options of [{welcome:{binaryDigest:'sha256:'+'b'.repeat(64)}},{status:{daemonBootId:'changed'}},{status:{state:'draining',draining:true}},{capabilities:{capabilities:[]}},{handle:{canonicalDisplayPath:'/different'}}]){
+  const p=peer(options);await assert.rejects(open(p));assert.equal(p.closeCount,1);assert.ok(!p.requests.some(r=>r.method==='workspace/modelTools'))
+ }
+})
+test('identity conflict, incomplete terminal and cancellation do not retry or adopt results',async()=>{
+ for(const options of [{badId:true},{hold:true},{omitClose:true}]){
+  const p=peer(options),c=new AbortController(),ws=await open(p,{signal:c.signal})
+  const pending=call(ws,'workspace_read_text',{path:'selected.txt'},c.signal)
+  if(options.hold||options.omitClose)setTimeout(()=>c.abort(),10)
+  await assert.rejects(pending,e=>e.code===(options.badId?'transport':'cancelled'))
+  await ws.close().catch(()=>undefined);assert.equal(p.requests.filter(r=>r.params?.action?.kind==='call').length,1);assert.equal(p.closeCount,1)
+ }
+})
+test('inconsistent or oversized output rejected; retained output released',async()=>{
+ for(const result of [{kind:'result',result:{parts:[{type:'text',text:'x'.repeat(17001)}],contextBytes:17001}},{kind:'result',result:{parts:[{type:'text',text:content}],contextBytes:1}},{kind:'result',result:{parts:[{type:'text',text:content}],contextBytes:enc.encode(content).length,outputReferences:[{handle:'retained',nextCursor:1,totalBytes:2}]}}]){
+  const p=peer({result}),ws=await open(p)
+  try{assert.equal((await call(ws,'workspace_read_text',{path:'selected.txt'})).state,'recoverable');assert.equal(p.requests.filter(r=>r.params?.action?.kind==='release').length,result.result.outputReferences?1:0)}finally{await ws.close()}
+ }
+})
+
+test('stored chat reuses remote tool scope, reads back actual receipt, and ordinary chat never reopens tools',async()=>{
+ const {DatabaseSync}=await import('node:sqlite')
+ const {mkdtempSync,rmSync}=await import('node:fs')
+ const {tmpdir}=await import('node:os')
+ const {join}=await import('node:path')
+ const {openChatStore,runStoredChat}=await import('../src/probe/direct-chat-store.ts')
+ const root=mkdtempSync(join(tmpdir(),'gb-remote-workspace-db-')),file=join(root,'chat.db')
+ let raw,store
+ async function reopen(){raw?.close();raw=new DatabaseSync(file);store=await openChatStore({async execAsync(s){raw.exec(s)},async runAsync(s,...p){return raw.prepare(s).run(...p)},async getAllAsync(s,...p){return raw.prepare(s).all(...p).map(r=>({...r}))}})}
+ const p=peer(),ws=await open(p)
+ const connection={baseUrl:'https://fixture.invalid/v1',model:'fixture',authentication:'none'}
+ const frame=x=>'data: '+(typeof x==='string'?x:JSON.stringify(x))+'\n\n'
+ const choice=(delta,finish_reason=null)=>({choices:[{index:0,delta,finish_reason}]})
+ const response=(...xs)=>new Response(xs.map(frame).join(''),{headers:{'content-type':'text/event-stream'}})
+ try{
+  await reopen();await store.createConversation('c','Fixture')
+  let round=0
+  const rows=await runStoredChat({store,conversationId:'c',id:randomUUID(),prompt:'read evidence',connection,remoteWorkspace:ws,fetcher:async(_,init)=>{
+   const b=JSON.parse(init.body);round++
+   assert.equal(b.tools[0].function.name,'workspace_read_text')
+   assert.ok(!JSON.stringify(b).includes(config.binaryDigest));assert.ok(!JSON.stringify(b).includes(config.root))
+   if(round===1){assert.ok(!JSON.stringify(b).includes('FIXTURE-READ'));return response(choice({tool_calls:[{index:0,id:'read',type:'function',function:{name:'workspace_read_text',arguments:'{"path":"selected.txt","offset":2,"limit":1}'}}]}),choice({},'tool_calls'),'[DONE]')}
+   assert.deepEqual(b.messages.at(-1),{role:'tool',tool_call_id:'read',content})
+   return response(choice({content:'Remote verified'}),choice({},'stop'),'[DONE]')
+  }})
+  assert.equal(rows[0].status,'complete');assert.equal(rows[0].toolTrace.activities[0].output,content)
+  assert.equal(rows[0].requestContext.remoteWorkspace.workspaceId,'workspace');assert.equal(rows[0].requestContext.toolScope,undefined)
+  await ws.close();await reopen();assert.deepEqual(await store.list('c'),rows)
+  await runStoredChat({store,conversationId:'c',id:randomUUID(),prompt:'ordinary',connection,fetcher:async(_,init)=>{const b=JSON.parse(init.body);assert.equal(b.tools,undefined);assert.ok(!JSON.stringify(b).includes('FIXTURE-READ'));return response(choice({content:'Ordinary'}),choice({},'stop'),'[DONE]')}})
+  assert.equal(p.requests.filter(r=>r.params?.action?.kind==='call').length,1)
+ }finally{await ws.close();raw?.close();rmSync(root,{recursive:true,force:true})}
+})
