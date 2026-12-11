@@ -4,12 +4,12 @@ import {AGENT_PROTOCOL_VERSION,sha256DigestSchema} from '../shared/portable/agen
 import {daemonStatusSchema,daemonCapabilitiesSchema} from '../shared/portable/agent-protocol/control-contracts'
 import {remoteWorkspaceValidateRequestSchema,remoteWorkspaceValidateResultSchema,remoteWorkspaceCloseResultSchema,remoteRelativePathSchema} from '../shared/portable/remote-workspace-contracts'
 import {REMOTE_MODEL_TOOLS_CAPABILITY,remoteModelToolsRequestSchema,remoteModelToolsResultSchema,type RemoteModelToolsAction} from '../shared/portable/remote-model-tools-contracts'
-import {readTextInputSchema,workspaceReadTextTool,maxToolCalls,maxRemoteToolCalls,type DirectToolDefinition,type DirectToolScope,type ToolCall,type ToolOutputReference} from '../model/direct-tool-contract'
+import {readTextInputSchema,workspaceReadTextTool,subagentDelegateTool,maxToolCalls,maxRemoteToolCalls,type DirectToolDefinition,type DirectToolScope,type ToolCall,type ToolOutputReference} from '../model/direct-tool-contract'
 import {DirectChatError} from '../model/direct-chat'
 import {RemoteToolOutput} from './remote-tool-output'
 import type {OutputPage} from './conversation-output'
 
-export const programmingToolNames=['workspace_rg','workspace_apply_patch','process_execute'] as const
+export const programmingToolNames=['workspace_rg','workspace_apply_patch','process_execute','subagent_delegate'] as const
 const programmingToolSchema=z.enum(programmingToolNames)
 const rgSchema=z.object({args:z.array(z.string().refine(v=>!v.includes('\0'))).max(128),cwd:z.string().min(1).refine(v=>!v.includes('\0')).optional()}).strict()
 const patchSchema=z.object({patch:z.string().min(1)}).strict()
@@ -27,7 +27,7 @@ export const remoteHostConfigSchema=z.object({
 export type RemoteHostConfig=z.infer<typeof remoteHostConfigSchema>
 export const remoteReadConfigSchema=remoteHostConfigSchema.extend({
  paths:z.array(remoteRelativePathSchema.refine(v=>v.length>0&&v.length<=512)).max(8),
- programmingTools:z.array(programmingToolSchema).max(3).optional()
+ programmingTools:z.array(programmingToolSchema).max(4).optional()
 }).strict().refine(v=>new Set(v.paths).size===v.paths.length&&new Set(v.programmingTools??[]).size===(v.programmingTools??[]).length&&((v.programmingTools?.length??0)>0?v.paths.length===0:v.paths.length>0))
 export type RemoteReadConfig=z.infer<typeof remoteReadConfigSchema>
 export type RemoteReadReceipt={host:string;port:number;hostKey:string;installationId:string;binaryDigest:string;daemonBootId:string;workspaceId:string;workspaceIdentity:string;generation:number;root:string;paths:string[];enabledTools?:string[];access?:'read-only'|'read-write';outputLifetime?:'request'}
@@ -37,6 +37,8 @@ export type RemoteReadWorkspace={
  readonly receipt:RemoteReadReceipt
  readonly prompt:string
  readonly toolScope?:DirectToolScope
+ newChildId?():string
+ retainChildOutput?(callId:string,text:string):ToolOutputReference
  outputPage?(handle:string,cursor:number):Promise<OutputPage>
  useRetainedOutput?(handle:string,reader:(cursor:number,limitBytes:number)=>Promise<OutputPage>):void
  call(call:ToolCall,signal:AbortSignal):Promise<{state:'completed'|'recoverable'|'failed';result:string;outputReferences?:ToolOutputReference[];stopAfterFailure?:boolean}>
@@ -78,7 +80,8 @@ export async function prepareRemoteReadWorkspace(input:{stream:AgentByteStream;c
    // without requesting the unrelated file-service apply-change-set capability.
    // The actual model tool catalog plus explicit request grant governs dispatch.
    const requiredCapabilities=['read-text',...(programming.includes('workspace_rg')?['search']:[])] as ('read-text'|'search')[]
-   const paged=programming.includes('workspace_rg')||programming.includes('process_execute')
+   const delegate=programming.includes('subagent_delegate')
+   const paged=programming.includes('workspace_rg')||programming.includes('process_execute')||delegate
    control=await deadline(AgentControl.connect(input.stream,{controllerId:input.requestId,clientNonce:input.nonce,installationId:config.installationId,binaryDigest:config.binaryDigest}))
    checkAbort()
    const status=await deadline(control.request('agent/status',{},daemonStatusSchema))
@@ -94,7 +97,7 @@ export async function prepareRemoteReadWorkspace(input:{stream:AgentByteStream;c
    const catalog=await rpc({kind:'list'})
    if(catalog.kind!=='tools'||!catalog.tools.some(t=>t.name==='workspace_read_text'))throw new Error('Remote read tool unavailable')
    const paths=new Set(config.paths)
-   const enabled=['workspace_read_text',...programming]
+   const enabled=['workspace_read_text',...programming.filter(n=>n!=='subagent_delegate')]
    const definitions:DirectToolDefinition[]=programming.length?enabled.map(name=>{
      const tool=catalog.tools.find(t=>t.name===name)
      if(!tool)throw Error('An explicitly selected remote tool is unavailable')
@@ -103,11 +106,14 @@ export async function prepareRemoteReadWorkspace(input:{stream:AgentByteStream;c
      delete parameters.$schema
      return {type:'function',function:{name,description:name==='process_execute'?'Execute one command as the authenticated remote user. Can access resources outside the workspace. Nonzero exit is an actual command result. Timeout at most 10 seconds in this foreground client. Use output_read for retained stdout/stderr.':name==='workspace_rg'?'Run native ripgrep args with current remote account permissions, without external rg config. May access resources beyond the workspace. Native stdout, stderr and exitCode; use output_read to continue.':'Apply one Desktop *** Begin Patch block to add, update or delete UTF-8 files within the remote workspace. Inspect actual state after failures.',parameters}}
    }):[workspaceReadTextTool]
+   if(delegate)definitions.push(subagentDelegateTool)
    if(paged)definitions.push(outputReadTool)
+   if(handle.enabledTools)handle.enabledTools=definitions.map(d=>d.function.name)
    outputs=new RemoteToolOutput(rpc,input.newCallId)
    const seen=new Set<string>()
    return {
      receipt:handle,
+     ...(delegate?{newChildId:input.newCallId,retainChildOutput:(callId:string,text:string)=>outputs!.retainLocal(callId,text)}:{}),
      outputPage:(handle,cursor)=>{checkAbort();if(closing)throw Error('Workspace closed');return outputs!.page(handle,cursor)},
      useRetainedOutput:(handle,reader)=>outputs!.useRetained(handle,reader),
      ...(programming.length?{toolScope:{definitions,maxCalls:maxRemoteToolCalls}}:{}),

@@ -1283,7 +1283,8 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       {t.toolTrace&&<View style={{gap:3}}>
         <Text style={styles.heading}>Tool activity</Text>
         {t.toolTrace.activities.map(a=><View key={a.callId} style={{gap:2}}>
-          <Text selectable style={styles.note}>{a.name} · {a.state}</Text>
+          <Text selectable style={styles.note}>{a.name} · {a.state}{a.childRunId?' · child '+a.childRunId:''}</Text>
+          {a.subagent&&<View style={{gap:3}}><Text selectable style={styles.note}>Subagent · {a.subagent.state} · {a.subagent.childRunId}</Text>{a.subagent.state!=='completed'&&a.subagent.outputPreview&&<Text selectable style={styles.note}>Partial child output: {a.subagent.outputPreview}{a.subagent.outputTruncated?'…':''}</Text>}{a.subagent.modelCalls.map(c=><Text key={c.round} style={styles.note}>Child model call {c.round}: {c.terminal??'running'} · {c.usage?usageLabel(c.usage):'usage not reported'}</Text>)}</View>}
           {a.input&&<Text selectable style={styles.note}>{a.input}</Text>}
           {a.output&&(a.name==='output_read'?<RecordedToolOutput value={a.output}/>:<Text selectable style={styles.note}>{a.output}</Text>)}
           {a.outputReferences?.map(ref=><View key={ref.handle} style={{gap:3}}>

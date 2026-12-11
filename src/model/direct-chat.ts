@@ -115,7 +115,7 @@ function prepare(request: DirectChatRequest,exchanges?:readonly ToolExchange[],s
       const prior=exchanges.map(e=>toolExchangeSchema.parse(e))
       if(new Set(prior.map(e=>e.call.id)).size!==prior.length)return invalid('Duplicate tool call ID')
       const definitions=scope?scope.definitions.map(d=>directToolDefinitionSchema.parse(d)):[workspaceReadTextTool]
-      if(!definitions.length||definitions.length>5||new Set(definitions.map(d=>d.function.name)).size!==definitions.length||JSON.stringify(definitions).length>32768)return invalid('Invalid tool catalog')
+      if(!definitions.length||definitions.length>6||new Set(definitions.map(d=>d.function.name)).size!==definitions.length||JSON.stringify(definitions).length>32768)return invalid('Invalid tool catalog')
       if(anthropic||responses){
         const expected=anthropic?'anthropic-messages':'openai-responses'
         if(prior.some(e=>e.replay?.protocol!==expected||JSON.stringify(e.replay.items).length>262144||e.replay.items.filter(i=>i.type===(anthropic?'tool_use':'function_call')).length!==1||!e.replay.items.some(i=>anthropic?i.type==='tool_use'&&i.id===e.call.id&&i.name===e.call.name&&JSON.stringify(i.input)===e.call.arguments:i.type==='function_call'&&i.call_id===e.call.id&&i.name===e.call.name&&i.arguments===e.call.arguments)))return invalid('Missing or oversized protocol tool history')

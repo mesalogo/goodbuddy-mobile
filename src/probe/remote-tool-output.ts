@@ -13,6 +13,12 @@ export class RemoteToolOutput {
  private owners=new Map<string,Owner>()
  private retained=new Set<string>()
  constructor(private rpc:Rpc,private newId:()=>string){}
+ retainLocal(callId:string,text:string):ToolOutputReference{
+   const bytes=enc.encode(text),handle='subagent:'+this.newId()
+   if(!bytes.length||bytes.length>192*1024||this.owners.has(handle))throw Error('Invalid child output')
+   this.owners.set(handle,{callId,totalBytes:bytes.length,local:bytes})
+   return {handle,nextCursor:0,totalBytes:bytes.length}
+ }
  // Preserve the actual execution metadata and native output identities. Only
  // reduce previews; retained bytes can be read by the original output_read.
  adopt(callId:string,result:Extract<RemoteModelToolsResult,{kind:'result'}>['result']){

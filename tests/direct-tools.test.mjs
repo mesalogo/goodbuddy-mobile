@@ -168,7 +168,7 @@ for(const [protocol,makeTool,final] of [['anthropic-messages',aTool,aAnswer],['o
 }
 
 test('explicit remote catalog is encoded without scope widening by all three text protocols',async()=>{
- const names=['workspace_read_text','workspace_rg','workspace_apply_patch','process_execute','output_read']
+ const names=['workspace_read_text','workspace_rg','workspace_apply_patch','process_execute','output_read','subagent_delegate']
  const scope={maxCalls:12,definitions:names.map(name=>({type:'function',function:{name,description:'Fixture capability',parameters:{type:'object',properties:{path:{type:'string'}},additionalProperties:false}}}))}
  for(const [protocol,final] of [['openai-chat-completions',answer()],['anthropic-messages',aAnswer],['openai-responses',rAnswer]]){
    let calls=0

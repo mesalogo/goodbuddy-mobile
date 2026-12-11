@@ -291,3 +291,89 @@ test('large output over durable budget remains live and does not turn a known ex
   assert.equal(rows[0].status,'complete');assert.equal(rows[0].toolTrace.activities[0].state,'completed');assert.equal(rows[0].retainedOutputs,undefined);assert.equal(executions,1)
  }finally{await ws.close();raw.close()}
 })
+
+const subagentConnection={baseUrl:'https://fixture.invalid/v1',model:'fixture',authentication:'none'}
+const subagentFrame=x=>'data: '+(typeof x==='string'?x:JSON.stringify(x))+'\n\n'
+const subagentChoice=(delta,finish_reason=null)=>({choices:[{index:0,delta,finish_reason}]})
+const subagentResponse=(...xs)=>new Response(xs.map(subagentFrame).join(''),{headers:{'content-type':'text/event-stream'}})
+const subagentTool=(id,name,args,usage)=>subagentResponse(subagentChoice({tool_calls:[{index:0,id,type:'function',function:{name,arguments:JSON.stringify(args)}}]}),subagentChoice({},'tool_calls'),...(usage?[{choices:[],usage}]:[]),'[DONE]')
+const subagentAnswer=(content,usage)=>subagentResponse(subagentChoice({content}),subagentChoice({},'stop'),...(usage?[{choices:[],usage}]:[]),'[DONE]')
+const sqliteSubagent=async(raw)=>{
+ const {openChatStore}=await import('../src/probe/direct-chat-store.ts')
+ return openChatStore({async execAsync(s){raw.exec(s)},async runAsync(s,...p){return raw.prepare(s).run(...p)},async getAllAsync(s,...p){return raw.prepare(s).all(...p).map(r=>({...r}))}})
+}
+test('one real child model loop inherits exact tools and lease, separate usage and durable parent-owned output',async()=>{
+ const {DatabaseSync}=await import('node:sqlite');const {runStoredChat}=await import('../src/probe/direct-chat-store.ts')
+ const {mkdtempSync,rmSync}=await import('node:fs');const {join}=await import('node:path');const {tmpdir}=await import('node:os')
+ const dir=mkdtempSync(join(tmpdir(),'gb-subagent-'));let raw=new DatabaseSync(join(dir,'chat.db'))
+ const p=peer({action:a=>{assert.equal(a.name,'workspace_rg');return nativeResult({exitCode:0,stdout:'CHILD-FOUND',stderr:'',stdoutTruncated:false,stderrTruncated:false})}})
+ const ws=await open(p,{config:programmingConfig('workspace_rg','subagent_delegate')})
+ const id=randomUUID(),childText='CHILD-RESULT\n'+'界'.repeat(3000)
+ const parentNames=['workspace_read_text','workspace_rg','subagent_delegate','output_read'],childNames=parentNames.filter(n=>n!=='subagent_delegate')
+ let store=await sqliteSubagent(raw),round=0,childId,ref
+ const usage={prompt_tokens:7,completion_tokens:3,total_tokens:10}
+ try{
+  await store.createConversation('c','Parent');await store.createConversation('other','Other')
+  const rows=await runStoredChat({store,conversationId:'c',id,prompt:'parent private history marker',remoteWorkspace:ws,connection:subagentConnection,fetcher:async(_,init)=>{
+    const b=JSON.parse(init.body);round++;const names=b.tools.map(t=>t.function.name),last=b.messages.at(-1)
+    if(round===1){assert.deepEqual(names,parentNames);return subagentTool('same','subagent_delegate',{task:'Focused search'},usage)}
+    if(round===2){assert.deepEqual(names,childNames);assert.equal(b.messages.length,2);assert.equal(b.messages[0].role,'system');assert.equal(last.content,'Focused search');assert.ok(!JSON.stringify(b).includes('parent private history marker'));return subagentTool('same','workspace_rg',{args:['-F','CHILD','canary.txt']},usage)}
+    if(round===3){assert.deepEqual(names,childNames);assert.match(last.content,/CHILD-FOUND/);return subagentTool('nested','subagent_delegate',{task:'forbidden'},usage)}
+    if(round===4){assert.deepEqual(names,childNames);assert.equal(JSON.parse(last.content).recoverable,true);return subagentTool('forbidden','process_execute',{command:'forbidden'},usage)}
+    if(round===5){assert.equal(JSON.parse(last.content).recoverable,true);return subagentAnswer(childText,usage)}
+    if(round===6){
+      assert.deepEqual(names,parentNames);assert.equal(last.tool_call_id,'same')
+      const result=JSON.parse(last.content);assert.equal(result.status,'completed');assert.equal(result.outputTruncated,true);assert.deepEqual(result.modelUsage,{inputTokens:28,outputTokens:12})
+      childId=result.childRunId;ref=result.outputReference;assert.equal(result.conversationId,'direct-model-subagent:'+id+':'+childId)
+      assert.equal(ref.totalBytes,enc.encode(childText).length);assert.equal(ref.nextCursor,enc.encode(result.output).length)
+      assert.equal((await store.outputs.list('c')).length,1);return subagentTool('read','output_read',{handle:ref.handle,cursor:0,limitBytes:100},usage)
+    }
+    if(round===7){assert.match(JSON.parse(last.content).content,/CHILD-RESULT/);return subagentTool('again','subagent_delegate',{task:'forbidden second child'},usage)}
+    assert.equal(round,8);assert.equal(JSON.parse(last.content).recoverable,true);return subagentAnswer('Parent final',usage)
+  }})
+  assert.equal(rows[0].status,'complete');assert.equal(rows[0].answer,'Parent final');assert.equal(rows[0].usage.inputTokens,7)
+  const trace=rows[0].toolTrace,delegation=trace.activities[0]
+  assert.equal(delegation.subagent.childRunId,childId);assert.equal(delegation.subagent.state,'completed');assert.equal(delegation.subagent.modelCalls.length,4)
+  assert.equal(trace.modelCalls.length,4);assert.equal(trace.activities.filter(a=>a.childRunId===childId).length,3)
+  assert.equal(trace.activities[1].providerCallId,'same');assert.notEqual(trace.activities[1].callId,'same')
+  assert.equal(p.requests.filter(r=>r.params?.action?.kind==='call').length,1)
+  await ws.close();raw.close();raw=new DatabaseSync(join(dir,'chat.db'));store=await sqliteSubagent(raw);await store.recoverAll()
+  const owner={conversationId:'c',turnId:id,callId:'same',handle:ref.handle}
+  let actual='',cursor=0
+  while(cursor<ref.totalBytes){const page=await store.outputs.read(owner,cursor,4096);actual+=page.content;cursor=page.nextCursor}
+  assert.equal(actual,childText);await assert.rejects(store.outputs.read({...owner,conversationId:'other'}))
+  assert.deepEqual((await store.list('c'))[0].toolTrace,trace)
+  await runStoredChat({store,conversationId:'c',id:randomUUID(),prompt:'ordinary',connection:subagentConnection,fetcher:async(_,init)=>{const b=JSON.parse(init.body);assert.equal(b.tools,undefined);assert.ok(!JSON.stringify(b).includes('CHILD-RESULT'));return subagentAnswer('ordinary')}})
+ }finally{await ws.close();raw.close();rmSync(dir,{recursive:true,force:true})}
+})
+test('unauthorized delegation never starts child; cancellation propagates and recovery retains interrupted identity',async()=>{
+ const {DatabaseSync}=await import('node:sqlite');const {runStoredChat}=await import('../src/probe/direct-chat-store.ts')
+ const raw=new DatabaseSync(':memory:');let store=await sqliteSubagent(raw);await store.createConversation('c','C')
+ const p=peer(),ws=await open(p,{config:programmingConfig('workspace_rg')})
+ try{
+  let round=0
+  const rows=await runStoredChat({store,conversationId:'c',id:randomUUID(),prompt:'no grant',remoteWorkspace:ws,connection:subagentConnection,fetcher:async(_,init)=>{
+    round++;if(round===1)return subagentTool('denied','subagent_delegate',{task:'not allowed'})
+    assert.equal(JSON.parse(JSON.parse(init.body).messages.at(-1).content).recoverable,true);return subagentAnswer('denied')
+  }})
+  assert.equal(round,2);assert.equal(rows[0].toolTrace.activities[0].subagent,undefined)
+ }finally{await ws.close()}
+ const controller=new AbortController(),p2=peer({hold:true}),ws2=await open(p2,{config:programmingConfig('workspace_rg','subagent_delegate'),signal:controller.signal})
+ const id=randomUUID();let round=0
+ try{
+  const rows=await runStoredChat({store,conversationId:'c',id,prompt:'cancel child',remoteWorkspace:ws2,connection:{...subagentConnection,signal:controller.signal},fetcher:async(_,init)=>{
+    round++;if(round===1)return subagentTool('delegate','subagent_delegate',{task:'cancel me'})
+    assert.equal(round,2);setTimeout(()=>controller.abort(),20);return subagentTool('rg','workspace_rg',{args:['--files']})
+  }})
+  const t=rows.at(-1);assert.equal(t.status,'cancelled');assert.equal(t.toolTrace.activities[0].subagent.state,'cancelled');assert.equal(t.toolTrace.activities[1].state,'failed');assert.equal(round,2)
+  assert.equal(p2.requests.filter(r=>r.params?.action?.kind==='call').length,1)
+  await ws2.close()
+  // interrupted process snapshot: no restart of child or command.
+  const pendingId=randomUUID(),childId=randomUUID()
+  await store.begin('c',pendingId,'crash')
+  await store.recordToolTrace('c',pendingId,{activities:[{requestId:pendingId,type:'tool',callId:'delegate',name:'subagent_delegate',summary:'running',state:'running',subagent:{childRunId:childId,conversationId:'direct-model-subagent:'+pendingId+':'+childId,state:'running',modelCalls:[{round:1,usage:null}]}}],modelCalls:[{round:1,usage:null,terminal:'tool_calls'}]})
+  store=await sqliteSubagent(raw);await store.recoverAll()
+  const recovered=(await store.list('c')).at(-1)
+  assert.equal(recovered.status,'interrupted');assert.equal(recovered.toolTrace.activities[0].subagent.state,'interrupted');assert.equal(recovered.toolTrace.activities[0].subagent.modelCalls[0].terminal,'interrupted')
+ }finally{await ws2.close().catch(()=>undefined);raw.close()}
+})
