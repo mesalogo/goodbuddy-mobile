@@ -48,6 +48,7 @@ function peer(options={}){
     }
     default:assert.fail('Unexpected method '+m.method)
    }
+   await options.beforeReply?.(m)
    send({jsonrpc:'2.0',id:options.badId&&tool?'wrong-id':m.id,result})
    if(!(options.omitClose&&tool))send({jsonrpc:'2.0',method:'channel/close',params:{channelId:ch.channelId,channelEpoch:ch.channelEpoch}})
   },
@@ -588,5 +589,43 @@ test('managed connection requires registry evidence and rejects changed registry
   const changed=peer(options)
   await assert.rejects(open(changed,{config:selected,managedHost:expected,assertHostCurrent,registryInspection:{...registryInspection,recheck:async()=>({...registryInspection.initial,registrySha256:'b'.repeat(64)})}}))
   assert.deepEqual(changed.requests.map(r=>r.method),['agent/status']);assert.equal(changed.closeCount,1)
+ }finally{raw.close()}
+})
+
+test('managed Host revision changed during capability discovery blocks workspace validation',async()=>{
+ const {DatabaseSync}=await import('node:sqlite'),{snapshot,hostInput}=await import('../src/probe/managed-host.ts')
+ const raw=new DatabaseSync(':memory:'),store=await sqliteSubagent(raw)
+ const installationId='agent-'+'a'.repeat(64),selected={...config,installationId}
+ const {paths,root,...identity}=selected
+ try{
+   const h=await store.managedHosts.create(randomUUID(),{...identity,name:'Old'})
+   const expected=snapshot(h),assertHostCurrent=()=>store.managedHosts.assertCurrent(expected,selected)
+   const registryInspection=await registryFixture(selected)
+   const p=peer({welcome:{installationId},status:{installationId},beforeReply:async m=>{
+     if(m.method==='agent/capabilities')await store.managedHosts.update(expected,{...hostInput(h),name:'Changed during discovery'})
+   }})
+   await assert.rejects(open(p,{config:selected,managedHost:expected,assertHostCurrent,registryInspection}),/changed/i)
+   assert.deepEqual(p.requests.map(r=>r.method),['agent/status','agent/capabilities'])
+   assert.equal(p.closeCount,1)
+   assert.equal((await store.managedHosts.read(h.id)).revision,2)
+ }finally{raw.close()}
+})
+
+test('managed Host revision changed during workspace validation closes lease without fetching catalog',async()=>{
+ const {DatabaseSync}=await import('node:sqlite'),{snapshot,hostInput}=await import('../src/probe/managed-host.ts')
+ const raw=new DatabaseSync(':memory:'),store=await sqliteSubagent(raw)
+ const installationId='agent-'+'a'.repeat(64),selected={...config,installationId}
+ const {paths,root,...identity}=selected
+ try{
+   const h=await store.managedHosts.create(randomUUID(),{...identity,name:'Old'})
+   const expected=snapshot(h),assertHostCurrent=()=>store.managedHosts.assertCurrent(expected,selected)
+   const registryInspection=await registryFixture(selected)
+   const p=peer({welcome:{installationId},status:{installationId},beforeReply:async m=>{
+     if(m.method==='workspace/validate')await store.managedHosts.update(expected,{...hostInput(h),name:'Changed during validation'})
+   }})
+   await assert.rejects(open(p,{config:selected,managedHost:expected,assertHostCurrent,registryInspection}),/changed/i)
+   assert.deepEqual(p.requests.map(r=>r.method),['agent/status','agent/capabilities','workspace/validate','workspace/close'])
+   assert.equal(p.closeCount,1)
+   assert.equal((await store.managedHosts.read(h.id)).revision,2)
  }finally{raw.close()}
 })

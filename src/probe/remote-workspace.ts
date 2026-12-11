@@ -103,12 +103,18 @@ export async function prepareRemoteReadWorkspace(input:{stream:AgentByteStream;c
    }
    const capabilities=await deadline(control.request('agent/capabilities',{},daemonCapabilitiesSchema))
    if(!capabilities.capabilities.some(c=>c.name===REMOTE_MODEL_TOOLS_CAPABILITY&&c.version===1))throw new Error('Agent has no workspace model tools capability')
+   // Capability discovery may have awaited a remote response while the
+   // saved Host was edited. Do not request a workspace on that old revision.
+   await input.assertHostCurrent?.();checkAbort()
    const opened=await deadline(control.request('workspace/validate',remoteWorkspaceValidateRequestSchema.parse({remoteRootPath:config.root,requestedAccess:access,requiredCapabilities}),remoteWorkspaceValidateResultSchema))
    const h=opened.handle
    handle={host:config.host,port:config.port,hostKey:config.hostKey,installationId:config.installationId,binaryDigest:config.binaryDigest,daemonBootId:status.daemonBootId,workspaceId:h.workspaceId,workspaceIdentity:h.workspaceIdentity,generation:h.generation,...(input.managedHost?{managedHost:input.managedHost,agentVersion:status.agentVersion,architecture:status.architecture,capabilityGeneration:capabilities.generation,observedPlatform:status.platform,...(remoteRegistry?{remoteRegistry}:{}),...(expectation?{installationExpectation:expectation}:{})}:{}),root:h.canonicalDisplayPath,paths:[...config.paths],...(programming.length?{enabledTools:['workspace_read_text',...programming,...(paged?['output_read']:[])],access,outputLifetime:'request' as const}:{})}
    if(h.access!==access||h.canonicalDisplayPath!==config.root||!requiredCapabilities.every(c=>h.capabilities.includes(c)))throw new Error('Workspace root or access differs from the requested scope')
    const ref={workspaceId:h.workspaceId,generation:h.generation}
    const rpc=(action:RemoteModelToolsAction)=>deadline(control!.request('workspace/modelTools',remoteModelToolsRequestSchema.parse({...ref,action}),remoteModelToolsResultSchema))
+   // The returned lease is registered for cleanup above. If the revision
+   // changed while validation was in flight, close it without listing tools.
+   await input.assertHostCurrent?.();checkAbort()
    const catalog=await rpc({kind:'list'})
    if(catalog.kind!=='tools'||!catalog.tools.some(t=>t.name==='workspace_read_text'))throw new Error('Remote read tool unavailable')
    const paths=new Set(config.paths)
