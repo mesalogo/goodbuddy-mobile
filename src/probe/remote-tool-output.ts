@@ -1,18 +1,13 @@
 import {z} from 'zod'
 import {toolOutputReferenceSchema,type ToolOutputReference} from '../model/direct-tool-contract'
 import type {RemoteModelToolsAction,RemoteModelToolsResult} from '../shared/portable/remote-model-tools-contracts'
-const enc=new TextEncoder(),dec=new TextDecoder('utf-8',{fatal:true})
+import {outputPrefix,validateOutputPage,OutputCursorError,type OutputPage} from './conversation-output'
+const enc=new TextEncoder(),dec=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true})
 const byteLength=(s:string)=>enc.encode(s).length
 const MAX_RESULT=17000
 const outputReadInputSchema=z.object({handle:z.string().min(1).max(256),cursor:z.number().int().nonnegative().default(0),limitBytes:z.number().int().min(1).max(32768).default(32768)}).strict()
-type Owner={callId:string;totalBytes:number;local?:Uint8Array}
+type Owner={callId:string;totalBytes:number;local?:Uint8Array;retainedRead?:(cursor:number,limitBytes:number)=>Promise<OutputPage>}
 type Rpc=(action:RemoteModelToolsAction)=>Promise<RemoteModelToolsResult>
-function prefix(bytes:Uint8Array,limit:number){
- let n=Math.min(bytes.length,limit)
- while(n>0&&n<bytes.length&&(bytes[n]!&192)===128)n--
- if(n===0&&bytes.length){n=1;while(n<bytes.length&&(bytes[n]!&192)===128)n++}
- return bytes.slice(0,n)
-}
 const bad=()=>({state:'recoverable' as const,result:JSON.stringify({ok:false,recoverable:true,error:'Output handle or cursor is unavailable in this request',nextAction:'Use a returned handle and nextCursor in the current request. Do not rerun an already executed command just to recover output.'})})
 export class RemoteToolOutput {
  private owners=new Map<string,Owner>()
@@ -53,30 +48,49 @@ export class RemoteToolOutput {
   if(byteLength(encoded)>MAX_RESULT)throw Error('Native tool metadata exceeds result bound')
   return {state:'completed' as const,result:encoded,...(refs.length?{outputReferences:refs}:{})}
  }
+ // Raw page transfer uses the inherited host byte contract, independent of
+ // the smaller model context preview. Only this request's handles are eligible.
+ async page(handle:string,cursor:number,limitBytes=32768):Promise<OutputPage>{
+  const owner=this.owners.get(handle)
+  if(!owner||!Number.isSafeInteger(cursor)||cursor<0||cursor>owner.totalBytes||!Number.isInteger(limitBytes)||limitBytes<1||limitBytes>32768)throw Error('Output handle or cursor unavailable')
+  if(owner.retainedRead){
+   const page=await owner.retainedRead(cursor,limitBytes)
+   validateOutputPage(page,handle,cursor,owner.totalBytes)
+   return page
+  }
+  let bytes:Uint8Array
+  if(owner.local){
+   if(cursor<owner.local.length&&(owner.local[cursor]!&192)===128)throw new OutputCursorError('Invalid output cursor')
+   bytes=owner.local.subarray(cursor)
+  }else{
+   const r=await this.rpc({kind:'read',callId:owner.callId,handle,cursor})
+   if(r.kind==='error')throw new OutputCursorError('Remote output page unavailable')
+   if(r.kind!=='page')throw Error('Unexpected remote output response')
+   bytes=validateOutputPage(r.page,handle,cursor,owner.totalBytes)
+  }
+  const slice=outputPrefix(bytes,limitBytes),nextCursor=cursor+slice.length
+  return {handle,content:dec.decode(slice),cursor,nextCursor,totalBytes:owner.totalBytes,eof:nextCursor===owner.totalBytes}
+ }
+ useRetained(handle:string,reader:(cursor:number,limitBytes:number)=>Promise<OutputPage>){
+  const owner=this.owners.get(handle)
+  if(!owner)throw Error('Output does not belong to request')
+  owner.retainedRead=reader;delete owner.local
+ }
  async read(value:unknown){
   const parsed=outputReadInputSchema.safeParse(value)
   if(!parsed.success)return bad()
   const {handle,cursor,limitBytes}=parsed.data,owner=this.owners.get(handle)
   if(!owner||cursor>owner.totalBytes)return bad()
+  if(owner.local&&cursor<owner.local.length&&(owner.local[cursor]!&192)===128)return bad()
   let bytes:Uint8Array
-  if(owner.local){
-   if(cursor<owner.local.length&&(owner.local[cursor]!&192)===128)return bad()
-   bytes=owner.local.subarray(cursor)
-  }else{
-   const r=await this.rpc({kind:'read',callId:owner.callId,handle,cursor})
-   if(r.kind==='error')return bad()
-   if(r.kind!=='page')throw Error('Unexpected remote page')
-   const p=r.page
-   bytes=enc.encode(p.content)
-   if(p.handle!==handle||p.cursor!==cursor||p.totalBytes!==owner.totalBytes||p.nextCursor!==cursor+bytes.length||p.nextCursor>p.totalBytes||p.eof!==(p.nextCursor===p.totalBytes)||(!bytes.length&&cursor!==p.totalBytes))throw Error('Remote output page identity or byte mismatch')
-  }
+  try{bytes=enc.encode((await this.page(handle,cursor,limitBytes)).content)}catch(error){if(error instanceof OutputCursorError)return bad();throw error}
   // Keep JSON within the existing model result bound, accounting for escaping.
-  let page=prefix(bytes,Math.min(limitBytes,16000))
+  let page=outputPrefix(bytes,Math.min(limitBytes,16000))
   for(;;){
    const nextCursor=cursor+page.length
    const result=JSON.stringify({handle,content:dec.decode(page),cursor,nextCursor,totalBytes:owner.totalBytes,eof:nextCursor===owner.totalBytes})
    if(byteLength(result)<=MAX_RESULT)return {state:'completed' as const,result}
-   page=prefix(page,Math.max(1,Math.floor(page.length/2)))
+   page=outputPrefix(page,Math.max(1,Math.floor(page.length/2)))
   }
  }
  async release(){
