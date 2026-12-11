@@ -3,7 +3,7 @@ import { streamDirectChat, streamDirectToolRound, DirectChatError, type DirectCh
 
 import { prepareMaterialContext,type RequestContext } from './material-context.ts'
 import type { LocalMaterials } from './local-materials.ts'
-import type {RemoteReadWorkspace} from './remote-workspace'
+import {remoteHostConfigSchema,type RemoteHostConfig,type RemoteReadWorkspace} from './remote-workspace'
 import {prepareMaterialWorkspace} from './material-workspace.ts'
 import {maxToolCalls,toolTraceSchema,toolActivitySchema,type ToolTrace,type ToolCall,type ToolExchange} from '../model/direct-tool-contract.ts'
 import { createOpenAIChatCompletionsUrl,createOpenAIResponsesUrl } from '../model/openai-endpoint.ts'
@@ -104,6 +104,8 @@ export async function openChatStore(db: ChatSqlite) {
     await db.execAsync('ALTER TABLE local_projects ADD COLUMN model_profile_id TEXT')
   if(!conversationColumns.some(column=>column.name==='model_profile_id'))
     await db.execAsync('ALTER TABLE direct_chat_conversations ADD COLUMN model_profile_id TEXT')
+  if(!conversationColumns.some(column=>column.name==='remote_host'))
+    await db.execAsync('ALTER TABLE direct_chat_conversations ADD COLUMN remote_host TEXT')
   const requireChange = (result: {changes:number}) => {
     if(result.changes !== 1) throw new Error('Chat turn is absent or no longer active')
   }
@@ -159,6 +161,17 @@ export async function openChatStore(db: ChatSqlite) {
     },
     async finishPostCompression(conversationId:string,id:string,post:PostCompression,state:Exclude<PostCompression['state'],'running'>){
       requireChange(await db.runAsync("UPDATE direct_chat_turns SET post_compression=? WHERE conversation_id=? AND id=? AND status='complete' AND post_compression=?",JSON.stringify(postCompressionSchema.parse({...post,state})),conversationId,id,JSON.stringify(postCompressionSchema.parse(post))))
+    },
+    async remoteHost(conversationId:string):Promise<RemoteHostConfig|null>{
+      const row=(await db.getAllAsync<{remote_host:string|null}>('SELECT remote_host FROM direct_chat_conversations WHERE id=?',conversationId))[0]
+      if(!row)throw Error('Conversation unavailable')
+      return row.remote_host===null?null:remoteHostConfigSchema.parse(JSON.parse(row.remote_host))
+    },
+    async setRemoteHost(conversationId:string,host:RemoteHostConfig|null){
+      const serialized=host===null?null:JSON.stringify(remoteHostConfigSchema.parse(host))
+      requireChange(await db.runAsync('UPDATE direct_chat_conversations SET remote_host=? WHERE id=?',serialized,conversationId))
+      const row=(await db.getAllAsync<{remote_host:string|null}>('SELECT remote_host FROM direct_chat_conversations WHERE id=?',conversationId))[0]
+      if(!row||row.remote_host!==serialized)throw Error('Remote Host write not confirmed')
     },
     async setCompressionSettings(conversationId:string,settings:CompressionSettings){
       requireChange(await db.runAsync(`INSERT INTO conversation_compression_settings(conversation_id,settings)
@@ -349,7 +362,8 @@ export async function runStoredChat(input:{
       const exchanges:ToolExchange[]=[]
       const trace:ToolTrace={activities:[],modelCalls:[]}
       const commit=async()=>{await store.recordToolTrace(conversationId,id,trace);await refresh()}
-      for(let round=1;round<=maxToolCalls+1;round++){
+      const budget=input.remoteWorkspace?.toolScope?.maxCalls??maxToolCalls
+      for(let round=1;round<=budget+1;round++){
         const receipt:ToolTrace['modelCalls'][number]={round,usage:null}
         trace.modelCalls.push(receipt)
         await commit()
@@ -357,7 +371,7 @@ export async function runStoredChat(input:{
         let replay:ToolExchange['replay']
         let text='',reasoning=''
         try{
-          for await(const event of streamDirectToolRound(request,exchanges,fetcher)){
+          for await(const event of streamDirectToolRound(request,exchanges,fetcher,input.remoteWorkspace?.toolScope)){
             if(event.type==='tool-call'){call=event.call;replay=event.replay;receipt.terminal='tool_calls'}
             else if(event.type==='usage'){receipt.usage=event.usage;await commit()}
             else if(event.type==='finish'){
@@ -381,19 +395,20 @@ export async function runStoredChat(input:{
           break
         }
         if(signal.aborted)throw new DirectChatError('cancelled','Workspace read cancelled')
-        if(round>maxToolCalls||exchanges.some(e=>e.call.id===call!.id))throw new DirectChatError('unsupported-output','Tool budget or unique call ID violated')
-        const activity=toolActivitySchema.parse({requestId:id,type:'tool',callId:call.id,name:call.name,state:'running',summary:input.remoteWorkspace?'Read selected remote workspace text':'Read selected workspace text',input:call.arguments})
+        if(round>budget||exchanges.some(e=>e.call.id===call!.id))throw new DirectChatError('unsupported-output','Tool budget or unique call ID violated')
+        const activity=toolActivitySchema.parse({requestId:id,type:'tool',callId:call.id,name:call.name,state:'running',summary:input.remoteWorkspace?(input.remoteWorkspace.toolScope?'Remote workspace '+call.name:'Read selected remote workspace text'):'Read selected workspace text',input:call.arguments})
         trace.activities.push(activity)
         await commit()
         let result:Awaited<ReturnType<typeof workspace.call>>
         try{result=await workspace.call(call,signal)}
         catch(error){
-          Object.assign(activity,{state:'failed',error:'Tool read cancelled or result not confirmed'})
+          Object.assign(activity,{state:'failed',error:'Tool cancelled or result not confirmed; inspect actual state before retrying'})
           await commit()
           throw error
         }
-        Object.assign(activity,{state:result.state,output:result.result})
+        Object.assign(activity,{state:result.state,output:result.result,...('outputReferences' in result&&result.outputReferences?{outputReferences:result.outputReferences}:{})})
         await commit()
+        if('stopAfterFailure' in result&&result.stopAfterFailure)throw new DirectChatError('transport','Host reported tool failure; inspect actual effects before retrying')
         if(signal.aborted)throw new DirectChatError('cancelled','Workspace read cancelled')
         exchanges.push({call,text,reasoning,result:result.result,isError:result.state!=='completed',...(replay?{replay}:{})})
       }

@@ -8,7 +8,7 @@ import { SseDataParser, SseFramingError } from './sse-data.ts'
 import {mergeModelRequestBody} from './model-request-customization.ts'
 import {assertTextModelRequestPolicy} from './model-request-policy.ts'
 import {checkedCustomization,mergedRequestHeaderRecord,type RequestCustomization} from './request-customization.ts'
-import {workspaceReadTextTool,toolCallSchema,toolExchangeSchema,maxToolCalls,type ToolCall,type ToolExchange} from './direct-tool-contract.ts'
+import {workspaceReadTextTool,toolCallSchema,toolExchangeSchema,maxToolCalls,maxRemoteToolCalls,directToolDefinitionSchema,type DirectToolScope,type ToolCall,type ToolExchange} from './direct-tool-contract.ts'
 
 export type ChatMessage =
   | {role:'system'|'assistant'|'user';content:string}
@@ -59,13 +59,15 @@ function protocol(message: string): never {
 }
 
 /** Reject credentials in URLs and prevent an accidental cleartext API key. */
-function prepare(request: DirectChatRequest,exchanges?:readonly ToolExchange[]): { url: URL; headers: Record<string, string>; body: string; anthropic:boolean; responses:boolean } {
+function prepare(request: DirectChatRequest,exchanges?:readonly ToolExchange[],scope?:DirectToolScope): { url: URL; headers: Record<string, string>; body: string; anthropic:boolean; responses:boolean } {
   let url: URL
   let config:ReturnType<typeof checkedProtocolSettings>
   try {config=checkedProtocolSettings(request)}catch{return invalid('Unsupported model protocol or settings')}
   const anthropic=config.protocol==='anthropic-messages'
   const responses=config.protocol==='openai-responses'
-  if(exchanges&&(exchanges.length>maxToolCalls||request.messages.some(m=>typeof m.content!=='string')))invalid('Read-only tools require text input')
+  const maxCalls=scope?.maxCalls??maxToolCalls
+  if(scope&&(!exchanges||!Number.isInteger(maxCalls)||maxCalls<1||maxCalls>maxRemoteToolCalls))invalid('Invalid tool scope')
+  if(exchanges&&(exchanges.length>maxCalls||request.messages.some(m=>typeof m.content!=='string')))invalid('Read-only tools require text input')
   try { url = anthropic?createAnthropicMessagesUrl(request.baseUrl):responses?createOpenAIResponsesUrl(request.baseUrl):createOpenAIChatCompletionsUrl(request.baseUrl) }
   catch { return invalid('Invalid model API base URL') }
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) {
@@ -112,12 +114,13 @@ function prepare(request: DirectChatRequest,exchanges?:readonly ToolExchange[]):
     if(exchanges){
       const prior=exchanges.map(e=>toolExchangeSchema.parse(e))
       if(new Set(prior.map(e=>e.call.id)).size!==prior.length)return invalid('Duplicate tool call ID')
-      const definition=workspaceReadTextTool.function
+      const definitions=scope?scope.definitions.map(d=>directToolDefinitionSchema.parse(d)):[workspaceReadTextTool]
+      if(!definitions.length||definitions.length>5||new Set(definitions.map(d=>d.function.name)).size!==definitions.length||JSON.stringify(definitions).length>32768)return invalid('Invalid tool catalog')
       if(anthropic||responses){
         const expected=anthropic?'anthropic-messages':'openai-responses'
         if(prior.some(e=>e.replay?.protocol!==expected||JSON.stringify(e.replay.items).length>262144||e.replay.items.filter(i=>i.type===(anthropic?'tool_use':'function_call')).length!==1||!e.replay.items.some(i=>anthropic?i.type==='tool_use'&&i.id===e.call.id&&i.name===e.call.name&&JSON.stringify(i.input)===e.call.arguments:i.type==='function_call'&&i.call_id===e.call.id&&i.name===e.call.name&&i.arguments===e.call.arguments)))return invalid('Missing or oversized protocol tool history')
         if(anthropic)Object.assign(runtimeBody,{
-          tools:[{name:definition.name,description:definition.description,input_schema:definition.parameters}],
+          tools:definitions.map(({function:d})=>({name:d.name,description:d.description,input_schema:d.parameters})),
           tool_choice:{type:'auto',disable_parallel_tool_use:true},
           messages:[...anthropicMessages(),...prior.flatMap(e=>[
             {role:'assistant',content:e.replay!.items},
@@ -125,10 +128,10 @@ function prepare(request: DirectChatRequest,exchanges?:readonly ToolExchange[]):
           ])]
         })
         else Object.assign(runtimeBody,{
-          tools:[{type:'function',...definition,strict:false}],tool_choice:'auto',parallel_tool_calls:false,
+          tools:definitions.map(({function:d})=>({type:'function',...d,strict:false})),tool_choice:'auto',parallel_tool_calls:false,
           input:[...responsesInput(),...prior.flatMap(e=>[...e.replay!.items,{type:'function_call_output',call_id:e.call.id,output:[{type:'input_text',text:e.result}]}])]
         })
-      }else Object.assign(runtimeBody,{tools:[workspaceReadTextTool],tool_choice:'auto',parallel_tool_calls:false,messages:[...messages,...prior.flatMap(e=>[
+      }else Object.assign(runtimeBody,{tools:definitions,tool_choice:'auto',parallel_tool_calls:false,messages:[...messages,...prior.flatMap(e=>[
         {role:'assistant',content:e.text||null,...(e.reasoning?{reasoning_content:e.reasoning}:{}),tool_calls:[{id:e.call.id,type:'function',function:{name:e.call.name,arguments:e.call.arguments}}]},
         {role:'tool',tool_call_id:e.call.id,content:e.result}
       ])]})
@@ -386,9 +389,9 @@ class ResponsesTextStream {
  * No retry, durable run ownership, tool execution or persistence is implied.
  */
 async function* streamModelRound(
-  request: DirectChatRequest,fetcher:typeof fetch,exchanges?:readonly ToolExchange[]
+  request: DirectChatRequest,fetcher:typeof fetch,exchanges?:readonly ToolExchange[],scope?:DirectToolScope
 ): AsyncGenerator<DirectToolRoundEvent,void,void>{
-  const {url,headers,body,anthropic,responses}=prepare(request,exchanges)
+  const {url,headers,body,anthropic,responses}=prepare(request,exchanges,scope)
   const tool=exchanges?new ToolDeltaAccumulator():undefined
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
   let response: Response | undefined
@@ -470,6 +473,6 @@ export async function* streamDirectChat(request:DirectChatRequest,fetcher:typeof
     yield event
   }
 }
-export function streamDirectToolRound(request:DirectChatRequest,exchanges:readonly ToolExchange[],fetcher:typeof fetch=globalThis.fetch){
-  return streamModelRound(request,fetcher,exchanges)
+export function streamDirectToolRound(request:DirectChatRequest,exchanges:readonly ToolExchange[],fetcher:typeof fetch=globalThis.fetch,scope?:DirectToolScope){
+  return streamModelRound(request,fetcher,exchanges,scope)
 }
