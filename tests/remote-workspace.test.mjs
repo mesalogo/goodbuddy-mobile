@@ -377,3 +377,45 @@ test('unauthorized delegation never starts child; cancellation propagates and re
   assert.equal(recovered.status,'interrupted');assert.equal(recovered.toolTrace.activities[0].subagent.state,'interrupted');assert.equal(recovered.toolTrace.activities[0].subagent.modelCalls[0].terminal,'interrupted')
  }finally{await ws2.close().catch(()=>undefined);raw.close()}
 })
+
+test('Agent-run compression during a real child tool loop retains parent identity and original output; summary profile isolated',async()=>{
+ const {createHash}=await import('node:crypto');const {DatabaseSync}=await import('node:sqlite');const {runStoredChat}=await import('../src/probe/direct-chat-store.ts')
+ const raw=new DatabaseSync(':memory:'),store=await sqliteSubagent(raw)
+ const settings={enabled:true,agentRunEnabled:true,triggerTokens:8000,recentRawTokens:4000,modelSource:{kind:'profile',profileId:'summary-profile'}}
+ await store.createConversation('c','C');await store.setCompressionSettings('c',settings)
+ const body='CHILD-TOOL-OUTPUT\n'+'界'.repeat(6000),bytes=enc.encode(body),ref={handle:'rg:child',nextCursor:0,totalBytes:bytes.length}
+ let executions=0,hostReads=0
+ const p=peer({action:a=>{
+  if(a.kind==='call'){executions++;return nativeResult({exitCode:0,stdout:'',stderr:'',stdoutTruncated:true,stderrTruncated:false,stdoutReference:ref},[ref])}
+  hostReads++;return {kind:'page',page:{handle:ref.handle,content:body,cursor:0,nextCursor:bytes.length,totalBytes:bytes.length,eof:true}}
+ }})
+ const ws=await open(p,{config:programmingConfig('workspace_rg','subagent_delegate')})
+ const digest=async s=>createHash('sha256').update(s).digest('hex')
+ let round=0,summaryCalls=0
+ try{
+ const rows=await runStoredChat({store,conversationId:'c',id:randomUUID(),prompt:'PARENT-OBJECTIVE',includeHistory:false,remoteWorkspace:ws,connection:subagentConnection,compression:{id:'unused',digest,expectedSettings:settings,resolveSummaryProfile:async id=>{
+    assert.equal(id,'summary-profile');return {...subagentConnection,baseUrl:'https://summary.invalid/v1',model:'summary'}
+ }},fetcher:async(url,init)=>{
+   const b=JSON.parse(init.body),last=b.messages.at(-1);round++
+   if(round===1)return subagentTool('delegate','subagent_delegate',{task:'CHILD-OBJECTIVE'})
+   if(round===2)return subagentTool('search','workspace_rg',{args:['--files']})
+   if(round===3){assert.equal(JSON.parse(last.content).stdoutReference.handle,ref.handle);return subagentTool('page','output_read',{handle:ref.handle,cursor:0,limitBytes:16000},{prompt_tokens:16000,completion_tokens:5,total_tokens:16005})}
+   if(round===4){
+     summaryCalls++;assert.equal(new URL(url).origin,'https://summary.invalid');assert.equal(b.model,'summary');assert.equal(b.tools,undefined)
+     const source=JSON.parse(last.content);assert.equal(source.originalTask,'CHILD-OBJECTIVE');assert.equal(source.earlierRounds.length,2);assert.equal(source.confirmedToolIndex[0].exitCode,0);assert.equal(source.confirmedToolIndex[1].page.handle,ref.handle);assert.equal(source.confirmedToolIndex[1].page.nextCursor,JSON.parse(source.earlierRounds[1].result).nextCursor);assert.match(source.earlierRounds[1].result,/CHILD-TOOL-OUTPUT/);assert.ok(!JSON.stringify(b).includes('PARENT-OBJECTIVE'))
+     return subagentAnswer('Child search completed; long output retained in rg:child.',{prompt_tokens:7000,completion_tokens:20,total_tokens:7020})
+   }
+   if(round===5){
+     assert.equal(b.model,'fixture');assert.ok(JSON.stringify(b).includes('CHILD-OBJECTIVE'));assert.ok(JSON.stringify(b).includes('rg:child'));assert.equal(b.messages.filter(m=>m.role==='tool').length,0)
+     return subagentAnswer('Child finished.')
+   }
+   assert.equal(round,6);assert.equal(JSON.parse(last.content).status,'completed');assert.equal(b.model,'fixture');return subagentAnswer('Parent finished.')
+ }})
+ const t=rows[0];assert.equal(t.status,'complete',JSON.stringify(t.diagnostic));assert.equal(t.answer,'Parent finished.');assert.equal(summaryCalls,1)
+ const c=t.toolTrace.compressions[0],child=t.toolTrace.activities[0].subagent
+ assert.equal(c.state,'complete');assert.equal(c.childRunId,child.childRunId);assert.equal(c.profileId,'summary-profile');assert.equal(c.model,'summary');assert.equal(c.usage.outputTokens,20)
+ assert.deepEqual(c.coveredCallIds,t.toolTrace.activities.slice(1).map(a=>a.callId));assert.equal(child.state,'completed');assert.equal(child.modelCalls.length,3);assert.equal(t.toolTrace.modelCalls.length,2)
+ assert.equal(executions,1);assert.equal(hostReads,1);assert.equal(t.retainedOutputs[0].totalBytes,bytes.length)
+ await ws.close()
+ }finally{await ws.close();raw.close()}
+})

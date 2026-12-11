@@ -14,6 +14,7 @@ import {profileReferenceSchema,type ModelSource} from '../model/model-selection.
 import {modelUsageSchema,reportedContextTokens,type ModelUsage} from '../model/model-usage.ts'
 import {modelDiagnostic,modelDiagnosticSchema,type ModelDiagnostic} from '../model/model-diagnostics.ts'
 import {estimateContextInputTokens,estimateTextTokens,getEffectiveContextTriggerTokens} from '../shared/portable/context-window.ts'
+import {createAgentRunCompression} from '../model/agent-run-compression'
 import {compressionSettingsSchema,defaultCompressionSettings,compressionPlanSchema,compressionResultSchema,compressionAttemptSchema,prepareCompressedHistory,postCompressionSchema,type PostCompression,type CompressionSettings,type CompressionPlan,type CompressionResult,type CompressionAttempt,type Digest,type SummaryProfileResolver} from '../model/context-compression.ts'
 
 export type TurnStatus = 'streaming' | 'complete' | 'failed' | 'cancelled' | 'interrupted' | 'truncated' | 'filtered'
@@ -151,7 +152,7 @@ export async function openChatStore(db: ChatSqlite) {
       const updated:ToolTrace={activities:trace.activities.map(a=>({
         ...a,...(a.state==='running'?{state:'failed' as const,error:'Foreground session ended; tool result not confirmed'}:{}),
         ...(a.subagent?{subagent:{...a.subagent,state:a.subagent.state==='running'?'interrupted' as const:a.subagent.state,modelCalls:a.subagent.modelCalls.map(c=>c.terminal===undefined?{...c,terminal:'interrupted' as const}:c)}}:{})
-      })),modelCalls:trace.modelCalls.map(c=>c.terminal===undefined?{...c,terminal:'interrupted'}:c)}
+      })),modelCalls:trace.modelCalls.map(c=>c.terminal===undefined?{...c,terminal:'interrupted'}:c),...(trace.compressions?{compressions:trace.compressions.map(c=>c.state==='running'?{...c,state:'interrupted' as const,diagnostic:modelDiagnostic('interrupted')}:c)}:{})}
       if(JSON.stringify(trace)!==JSON.stringify(updated))requireChange(await db.runAsync('UPDATE direct_chat_turns SET tool_trace=? WHERE id=? AND conversation_id=? AND tool_trace=?',JSON.stringify(updated),row.id,row.conversationId,row.trace))
     }
   }
@@ -340,6 +341,8 @@ export async function runStoredChat(input:{
   const history=compressed.history
   if(connection.signal?.aborted)throw new Error('Request cancelled before preparation')
   const estimatedInputTokens=typeof selected.prompt==='string'?estimateContextInputTokens({history,prompt:selected.prompt}):undefined
+  const agentSettings=workspace?(await store.compressionState(conversationId)).settings:defaultCompressionSettings
+  if(workspace&&agentSettings.enabled&&agentSettings.agentRunEnabled&&input.compression?.expectedSettings&&JSON.stringify(agentSettings)!==JSON.stringify(input.compression.expectedSettings))throw Error('Context compression settings changed. Review before sending.')
   await store.begin(conversationId,id,prompt,{...(materialWorkspace?{toolScope:{name:'workspace_read_text' as const,paths:materialWorkspace.entries.map(e=>e.path)}}:{}),...(input.remoteWorkspace?{remoteWorkspace:input.remoteWorkspace.receipt}:{}),...('summaryId' in compressed&&compressed.summaryId?{compression:{summaryId:compressed.summaryId,coveredMessageCount:compressed.coveredMessageCount!}}:{}),...(estimatedInputTokens===undefined?{}:{estimatedInputTokens}),...(connection.contextWindowTokens===undefined?{}:{configuredContextWindowTokens:connection.contextWindowTokens}),materials:selected.references,origin:url.origin,model:connection.model.trim(),includeHistory,...(connection.protocol===undefined?{}:{protocol}),...(input.modelSelection?{modelSelection:input.modelSelection}:{})})
   const refresh=async()=>{const rows=await store.list(conversationId);onCommitted?.(rows);return rows}
   let status:Exclude<TurnStatus,'streaming'>='failed'
@@ -367,7 +370,7 @@ export async function runStoredChat(input:{
     }else{
       const signal=connection.signal??new AbortController().signal
       const trace:ToolTrace={activities:[],modelCalls:[]}
-      const commit=async()=>{await store.recordToolTrace(conversationId,id,trace);await refresh()}
+      const commit=async()=>{await store.recordToolTrace(conversationId,id,trace);const rows=await refresh();if(JSON.stringify(rows.find(t=>t.id===id)?.toolTrace)!==JSON.stringify(toolTraceSchema.parse(trace)))throw Error('Tool trace readback differs')}
       const scope=input.remoteWorkspace?.toolScope
       const budget=scope?.maxCalls??maxToolCalls
       const remote=input.remoteWorkspace
@@ -391,19 +394,21 @@ export async function runStoredChat(input:{
       // One protocol loop, reused by the parent and its bounded sequential child.
       // Both spend the original request's tool budget and use the same lease.
       const runLoop=async(loopRequest:typeof request,loopScope:DirectToolScope|undefined,runSignal:AbortSignal,child?:Child):Promise<{output:string;terminal:string}>=>{
-        const exchanges:ToolExchange[]=[]
+        const compression=createAgentRunCompression({request:loopRequest,scope:loopScope,signal:runSignal,settings:agentSettings,profileId:input.modelSelection?.profileId??null,...(child?{childRunId:child.childRunId}:{}),trace,commit,readSettings:async()=>(await store.compressionState(conversationId)).settings,digest:input.compression?.digest,resolveSummaryProfile:input.compression?.resolveSummaryProfile,fetcher})
+        const seenCallIds=new Set<string>()
         const receipts=child?child.modelCalls:trace.modelCalls
         const limit=loopScope?.maxCalls??maxToolCalls
         let output=''
         const childHandles=new Set<string>()
         for(let round=1;round<=limit+1;round++){
           if(runSignal.aborted)throw new DirectChatError('cancelled','Request cancelled')
+          await compression.compact()
           const receipt:ToolTrace['modelCalls'][number]={round,usage:null}
           receipts.push(receipt);await commit()
           let call:ToolCall|undefined,replay:ToolExchange['replay']
           let text='',reasoning=''
           try{
-            for await(const event of streamDirectToolRound({...loopRequest,signal:runSignal},exchanges,fetcher,loopScope)){
+            for await(const event of streamDirectToolRound({...compression.request(),signal:runSignal},compression.exchanges(),fetcher,loopScope)){
               if(event.type==='tool-call'){call=event.call;replay=event.replay;receipt.terminal='tool_calls'}
               else if(event.type==='usage'){receipt.usage=event.usage;await commit()}
               else if(event.type==='finish'){receipt.terminal=event.reason;if(!child)await acceptEvent(event)}
@@ -428,7 +433,8 @@ export async function runStoredChat(input:{
             return {output,terminal:receipt.terminal??'interrupted'}
           }
           if(runSignal.aborted)throw new DirectChatError('cancelled','Workspace request cancelled')
-          if(round>limit||trace.activities.length>=budget||exchanges.some(e=>e.call.id===call!.id))throw new DirectChatError('unsupported-output','Shared tool budget or unique call ID violated')
+          if(round>limit||trace.activities.length>=budget||seenCallIds.has(call.id))throw new DirectChatError('unsupported-output','Shared tool budget or unique call ID violated')
+          seenCallIds.add(call.id)
           const callId=child?'child:'+child.childRunId+':'+round:call.id
           if(trace.activities.some(a=>a.callId===callId))throw new DirectChatError('unsupported-output','Duplicate tool activity identity')
           const activity=toolActivitySchema.parse({requestId:id,type:'tool',callId,name:call.name,state:'running',summary:child?'Child workspace '+call.name:remote?(remote.toolScope?'Remote workspace '+call.name:'Read selected remote workspace text'):'Read selected workspace text',input:call.arguments,...(child?{childRunId:child.childRunId,providerCallId:call.id}:{})})
@@ -480,7 +486,7 @@ export async function runStoredChat(input:{
           await retain(activity,result,runSignal)
           if('stopAfterFailure' in result&&result.stopAfterFailure)throw new DirectChatError('transport','Host reported tool failure; inspect actual effects before retrying')
           if(runSignal.aborted)throw new DirectChatError('cancelled','Workspace request cancelled')
-          exchanges.push({call,text,reasoning,result:result.result,isError:result.state!=='completed',...(replay?{replay}:{})})
+          compression.append({activityId:activity.callId,exchange:{call,text,reasoning,result:result.result,isError:result.state!=='completed',...(replay?{replay}:{})}},receipt.usage,text,reasoning)
         }
         throw new DirectChatError('unsupported-output','Tool round limit reached')
       }
