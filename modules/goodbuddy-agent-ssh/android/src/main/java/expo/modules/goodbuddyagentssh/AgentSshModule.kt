@@ -14,7 +14,7 @@ import java.security.MessageDigest
 /** One ephemeral foreground SSH channel, pinned before user authentication.
  * No shell/forwarding API, credentials on disk, or trust-on-first-use. */
 class AgentSshModule : Module() {
-  private data class Link(val token: String, val session: Session, val channel: ChannelExec?, val input: InputStream?, val output: OutputStream?)
+  private data class Link(val token: String, val session: Session, val installation: String, val channel: ChannelExec?, val input: InputStream?, val output: OutputStream?, val registryReads: Int = 0)
   private val lock = Any()
   @Volatile private var link: Link? = null
   private fun close(token: String? = null) {
@@ -49,7 +49,7 @@ class AgentSshModule : Module() {
           override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
         }
         val session = jsch.getSession(user, host, port)
-        synchronized(lock) { check(link == null) { "Agent SSH link already open" }; link = Link(token,session,null,null,null) }
+        synchronized(lock) { check(link == null) { "Agent SSH link already open" }; link = Link(token,session,installation,null,null,null) }
         try {
           session.setConfig("StrictHostKeyChecking","yes")
           session.setConfig("PreferredAuthentications",if (privateKey.isNotEmpty()) "publickey" else "password")
@@ -60,18 +60,50 @@ class AgentSshModule : Module() {
           } else session.setPassword(password)
           session.timeout = 15000
           session.connect(10000)
+          live(token)
+          true
+        } catch (_: Exception) {
+          close(token); session.disconnect(); throw IllegalStateException("SSH authentication or pinned host failed")
+        } finally { jsch.removeAllIdentity() }
+      }
+    }
+    // Only the Desktop installation registry, never a caller-supplied path.
+    AsyncFunction("readInstallationRegistry") Coroutine { token: String ->
+      withContext(Dispatchers.IO) {
+        val current=synchronized(lock) {
+          val value=live(token)
+          check(value.registryReads < 2) { "Registry read budget exhausted" }
+          check(value.registryReads == (if(value.channel==null) 0 else 1))
+          value.copy(registryReads=value.registryReads+1).also { link=it }
+        }
+        try {
+          val bytes=InstallationRegistryReader.read(current.session)
+          live(token)
+          Base64.encodeToString(bytes,Base64.NO_WRAP)
+        } catch (_: Exception) {
+          close(token); throw IllegalStateException("Installed Agent registry read not confirmed")
+        }
+      }
+    }
+    AsyncFunction("attach") Coroutine { token: String ->
+      withContext(Dispatchers.IO) {
+        val current=live(token)
+        val session=current.session
+        val installation=current.installation
+        try {
+          check(current.channel==null)
           val channel = session.openChannel("exec") as ChannelExec
           channel.setCommand("exec \"\$HOME/.goodbuddy/agent/installations/$installation/goodbuddy-agent\" attach-or-bootstrap --installation-id $installation")
           channel.setPty(false)
           channel.setErrStream(object : OutputStream() { override fun write(b: Int) {} })
           val input = channel.inputStream; val output = channel.outputStream
-          synchronized(lock) { check(link?.token == token); link = Link(token,session,channel,input,output) }
+          synchronized(lock) { check(link?.token == token); link = Link(token,session,installation,channel,input,output,current.registryReads) }
           channel.connect(10000)
           live(token)
           true
         } catch (_: Exception) {
           close(token); session.disconnect(); throw IllegalStateException("SSH authentication, pinned host or Agent attach failed")
-        } finally { jsch.removeAllIdentity() }
+        }
       }
     }
     AsyncFunction("read") Coroutine { token: String, maximum: Int ->

@@ -4,6 +4,7 @@ import { streamDirectChat, streamDirectToolRound, DirectChatError, type DirectCh
 import { prepareMaterialContext,type RequestContext } from './material-context.ts'
 import type { LocalMaterials } from './local-materials.ts'
 import {openConversationOutputs,outputPrefix,type RetainedOutput} from './conversation-output'
+import {openManagedHosts} from './managed-host'
 import {remoteHostConfigSchema,type RemoteHostConfig,type RemoteReadWorkspace} from './remote-workspace'
 import {prepareMaterialWorkspace} from './material-workspace.ts'
 import {maxToolCalls,toolTraceSchema,toolActivitySchema,subagentInputSchema,type DirectToolScope,type ToolActivity,type ToolTrace,type ToolCall,type ToolExchange} from '../model/direct-tool-contract.ts'
@@ -109,6 +110,7 @@ export async function openChatStore(db: ChatSqlite) {
   if(!conversationColumns.some(column=>column.name==='remote_host'))
     await db.execAsync('ALTER TABLE direct_chat_conversations ADD COLUMN remote_host TEXT')
   const outputs=await openConversationOutputs(db)
+  const managedHosts=await openManagedHosts(db)
   const requireChange = (result: {changes:number}) => {
     if(result.changes !== 1) throw new Error('Chat turn is absent or no longer active')
   }
@@ -157,7 +159,7 @@ export async function openChatStore(db: ChatSqlite) {
     }
   }
   return {
-    outputs,
+    outputs,managedHosts,
     compressionState,
     async recordToolTrace(conversationId:string,id:string,trace:ToolTrace){
       requireChange(await db.runAsync("UPDATE direct_chat_turns SET tool_trace=? WHERE conversation_id=? AND id=? AND status='streaming'",JSON.stringify(toolTraceSchema.parse(trace)),conversationId,id))
