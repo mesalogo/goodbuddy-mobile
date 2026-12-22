@@ -27,6 +27,10 @@ export type ServerResourceDetail = z.infer<typeof resourceDetailsSchema>
 export type ServerResourceVersion = z.infer<typeof resourceVersionSchema>
 export type ServerResourcePreview = z.infer<typeof resourcePreviewSchema>
 export type PendingResourceRevision = z.infer<typeof pendingRevisionSchema>
+const officeDocumentSchema = z.object({ id:z.string().regex(/^[a-f0-9]{32}$/), name:z.string(), revision:z.number().int().positive(), size:z.number().int().nonnegative(), digest:z.string().regex(/^[a-f0-9]{64}$/), state:z.string(), owner:z.object({kind:z.string(),id:z.string()}).optional(), permissions:z.object({read:z.boolean(),edit:z.boolean(),manage:z.boolean()}) })
+const officePreviewSchema = z.object({id:z.string(),revision:z.number().int(),digest:z.string(),text:z.string(),truncated:z.boolean()})
+export type ServerOfficeDocument = z.infer<typeof officeDocumentSchema>
+export type ServerOfficePreview = z.infer<typeof officePreviewSchema>
 const assistantSkillSchema = z.object({ versionId: z.string(), name: z.string(), version: z.string() })
 const assistantCatalogSchema = z.object({ models: z.array(z.object({ alias: z.string(), name: z.string(), available: z.boolean() })), defaultModel: z.string().nullable(), modelIssue: z.string().nullable(), skills: z.array(assistantSkillSchema.extend({ description: z.string() })).optional(), tools: z.array(z.object({ name: z.string(), label: z.string().optional(), action: z.enum(['read', 'write', 'execute']) })) })
 const assistantAnswerSchema = z.object({ answer: z.string(), model: z.string(), projectId: z.string().nullable(), sources: z.array(z.object({ id: z.string(), name: z.string(), filename: z.string(), versionId: z.string(), sha256: z.string().optional() })), skillRefs: z.array(assistantSkillSchema).optional(), activity: z.array(z.object({ name: z.string(), status: z.enum(['completed', 'denied', 'failed']) })), requestIds: z.array(z.string()) })
@@ -97,18 +101,18 @@ export class ServerConnectionClient {
     return result
   }
 
-  private async request(connection: ServerConnection, path: string, body?: unknown, timeoutMs = 15_000) {
+  private async request(connection: ServerConnection, path: string, body?: unknown, timeoutMs = 15_000, method = body === undefined ? 'GET' : 'POST') {
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), timeoutMs)
-    try { return await this.requestOnce(connection, path, body, controller.signal) }
+    try { return await this.requestOnce(connection, path, body, controller.signal, method) }
     finally { clearTimeout(timeout) }
   }
 
-  private async requestOnce(connection: ServerConnection, path: string, body: unknown, signal: AbortSignal) {
+  private async requestOnce(connection: ServerConnection, path: string, body: unknown, signal: AbortSignal, method: string) {
     let response: Response
     try {
       response = await this.fetcher(connection.endpoint + '/api/v1/device-sharing/' + path, {
-        method: body === undefined ? 'GET' : 'POST', redirect: 'error', signal,
+        method, redirect: 'error', signal,
         headers: { Authorization: 'Bearer ' + connection.proof, 'X-Device-Id': connection.deviceId, 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body)
       })
@@ -126,7 +130,7 @@ export class ServerConnectionClient {
         PAIRING_INVALID: '接入码无效、已过期或已使用，请先刷新原设备状态。',
         PAIRING_IDENTITY_MISMATCH: '请使用发起配对的成员账号。'
       }
-      throw new ServerConnectionError(response.status, code, Object.hasOwn(messages, code) ? messages[code] : (path.startsWith('member/assistant') || path.startsWith('member/conversations') || path.startsWith('member/resources') || path.startsWith('member/projects')) && typeof error?.message === 'string' ? error.message : 'Server 返回 ' + response.status + '，请检查接入状态。')
+      throw new ServerConnectionError(response.status, code, Object.hasOwn(messages, code) ? messages[code] : (path.startsWith('member/assistant') || path.startsWith('member/conversations') || path.startsWith('member/resources') || path.startsWith('member/projects') || path.startsWith('member/office')) && typeof error?.message === 'string' ? error.message : 'Server 返回 ' + response.status + '，请检查接入状态。')
     }
     try { return await response.json() as unknown } catch { throw new ServerConnectionError(0, 'INVALID_RESPONSE', 'Server 返回无法识别的结果，请刷新设备状态。') }
   }
@@ -227,6 +231,56 @@ export class ServerConnectionClient {
         if (offset !== bytes.length || await digest(bytes) !== version.sha256) throw new Error('文件内容校验失败。')
         return bytes
       } finally { clearTimeout(timeout) }
+    })
+  }
+  officeDocuments(projectId: string | null) {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      const query = projectId === null ? '' : '?projectId=' + encodeURIComponent(projectId)
+      return z.object({enabled:z.boolean(),documents:z.array(officeDocumentSchema)}).parse(await this.request(connection,'member/office'+query))
+    })
+  }
+  attachOfficeDocument(projectId:string,documentId:string) {
+    return this.serialize(async () => {
+      const connection=await this.readyConnection()
+      const row=z.object({projectId:z.string(),documentId:z.string()}).parse(await this.request(connection,'member/projects/'+encodeURIComponent(projectId)+'/office/'+encodeURIComponent(documentId),{}))
+      if(row.projectId!==projectId||row.documentId!==documentId)throw new Error('Office 项目引用不匹配。')
+      return row
+    })
+  }
+  detachOfficeDocument(projectId: string, documentId: string) {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      const path = 'member/projects/' + encodeURIComponent(projectId) + '/office/' + encodeURIComponent(documentId)
+      const row = z.object({projectId:z.string(),documentId:z.string(),included:z.literal(false)}).parse(await this.request(connection,path,undefined,15_000,'DELETE'))
+      if (row.projectId !== projectId || row.documentId !== documentId) throw new Error('Office 项目引用不匹配。')
+      return row
+    })
+  }
+  private officePath(projectId:string|null,document:ServerOfficeDocument,kind:'preview'|'content') {
+    return 'member/office/'+encodeURIComponent(document.id)+'/'+kind+'?'+new URLSearchParams({revision:String(document.revision),...(projectId===null?{}:{projectId})})
+  }
+  officePreview(projectId:string|null,document:ServerOfficeDocument) {
+    return this.serialize(async()=>{
+      const connection=await this.readyConnection(), row=officePreviewSchema.parse(await this.request(connection,this.officePath(projectId,document,'preview'),undefined,60_000))
+      if(row.id!==document.id||row.revision!==document.revision||row.digest!==document.digest)throw new Error('Office 预览版本不匹配。')
+      return row
+    })
+  }
+  officeBytes(projectId:string|null,document:ServerOfficeDocument,digest:(bytes:Uint8Array)=>Promise<string>) {
+    return this.serialize(async()=>{
+      if(document.size>20*1024*1024)throw new Error('手机获取 Office 文稿最大 20 MiB。')
+      const connection=await this.readyConnection(), controller=new AbortController(), timer=setTimeout(()=>controller.abort(),60_000)
+      try {
+        const response=await this.fetcher(connection.endpoint+'/api/v1/device-sharing/'+this.officePath(projectId,document,'content'),{redirect:'error',signal:controller.signal,headers:{Authorization:'Bearer '+connection.proof,'X-Device-Id':connection.deviceId}})
+        if(!response.ok||response.redirected)throw new ServerConnectionError(response.status,'OFFICE_DOWNLOAD_FAILED','Office 文稿获取失败，请核对权限。')
+        if(response.headers.get('x-office-revision')!==String(document.revision)||response.headers.get('x-content-sha256')!==document.digest)throw new Error('Office 文件版本不匹配。')
+        const reader=response.body?.getReader();if(!reader)throw new Error('Server 未返回文稿。')
+        const bytes=new Uint8Array(document.size);let offset=0
+        try { while(true){const {done,value}=await reader.read();if(done)break;if(offset+value.length>bytes.length)throw new Error('文稿大小不匹配。');bytes.set(value,offset);offset+=value.length} } finally {await reader.cancel().catch(()=>undefined)}
+        if(offset!==bytes.length||await digest(bytes)!==document.digest)throw new Error('Office 内容校验失败。')
+        return bytes
+      } finally {clearTimeout(timer)}
     })
   }
   private receivePath(projectId: string | null) {

@@ -238,3 +238,24 @@ test('receives the selected file once, recovers the original receipt and sends v
   assert.equal(writes,1)
   assert.equal((await reopened.startConversationRequest(conversationId,{requestId,revision:0,prompt:'Read material',selectedSources:[{resourceId:operationId,versionId,sha256}]})).requestId,requestId)
 })
+
+
+test('reads and verifies the Office master version within the selected project',async()=>{
+  let saved:ServerConnection|null={endpoint,deviceId,proof:device.proof,username:member.username,memberId:member.id}
+  const bytes=new TextEncoder().encode('Office fixture'),digest=async(value:Uint8Array)=>createHash('sha256').update(value).digest('hex')
+  const document={id:'a'.repeat(32),name:'master.docx',revision:2,size:bytes.length,digest:await digest(bytes),state:'saved',permissions:{read:true,edit:false,manage:false}}
+  const client=new ServerConnectionClient({load:async()=>saved,save:async connection=>{saved=connection}},async()=>device,async(input,init)=>{
+    const path=String(input).split('/api/v1/device-sharing/')[1]
+    if(path==='status')return Response.json(status('approved'))
+    if(path==='member/session')return Response.json({authenticated:true,deviceId,member})
+    if(path==='member/office?projectId=project-a')return Response.json({enabled:true,documents:[document]})
+    if(path==='member/projects/project-a/office/'+document.id){assert.equal(init?.method,'DELETE');return Response.json({projectId:'project-a',documentId:document.id,included:false})}
+    assert.ok(path.startsWith('member/office/'+document.id+'/'));assert.ok(path.includes('revision=2'));assert.ok(path.includes('projectId=project-a'))
+    if(path.includes('/preview?'))return Response.json({id:document.id,revision:2,digest:document.digest,text:'Office text',truncated:false})
+    return new Response(bytes,{headers:{'x-office-revision':'2','x-content-sha256':document.digest}})
+  })
+  assert.deepEqual((await client.officeDocuments('project-a')).documents,[document])
+  assert.equal((await client.officePreview('project-a',document)).text,'Office text')
+  assert.deepEqual(await client.officeBytes('project-a',document,digest),bytes)
+  assert.equal((await client.detachOfficeDocument('project-a',document.id)).included,false)
+})
