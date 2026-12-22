@@ -10,6 +10,8 @@ export type SelectedServerSource = z.infer<typeof selectedSourceSchema>
 export type PendingResourceReceive = z.infer<typeof pendingReceiveSchema>
 const noteScopeSchema = z.string().uuid().nullable()
 const noteIdSchema = z.string().uuid()
+const selectedNoteSchema = z.object({noteId:noteIdSchema,entryId:noteIdSchema,revision:z.number().int().positive()})
+export type SelectedServerNote = z.infer<typeof selectedNoteSchema>
 const noteSourceSelectionSchema = z.object({conversationId:noteIdSchema,requestId:noteIdSchema,part:z.enum(['prompt','answer'])})
 const noteSourceSchema = noteSourceSelectionSchema.extend({conversationTitle:z.string(),capturedAt:z.string()})
 const noteLinkSchema = z.object({noteId:noteIdSchema,entryId:noteIdSchema,title:z.string(),source:noteSourceSchema})
@@ -51,10 +53,10 @@ export type ServerOfficeDocument = z.infer<typeof officeDocumentSchema>
 export type ServerOfficePreview = z.infer<typeof officePreviewSchema>
 const assistantSkillSchema = z.object({ versionId: z.string(), name: z.string(), version: z.string() })
 const assistantCatalogSchema = z.object({ models: z.array(z.object({ alias: z.string(), name: z.string(), available: z.boolean() })), defaultModel: z.string().nullable(), modelIssue: z.string().nullable(), skills: z.array(assistantSkillSchema.extend({ description: z.string() })).optional(), tools: z.array(z.object({ name: z.string(), label: z.string().optional(), action: z.enum(['read', 'write', 'execute']) })) })
-const assistantAnswerSchema = z.object({ answer: z.string(), model: z.string(), projectId: z.string().nullable(), sources: z.array(z.object({ id: z.string(), name: z.string(), filename: z.string(), versionId: z.string(), sha256: z.string().optional() })), skillRefs: z.array(assistantSkillSchema).optional(), activity: z.array(z.object({ name: z.string(), status: z.enum(['completed', 'denied', 'failed']) })), requestIds: z.array(z.string()) })
+const assistantAnswerSchema = z.object({ answer: z.string(), model: z.string(), projectId: z.string().nullable(), sources: z.array(z.object({ id: z.string(), name: z.string(), filename: z.string(), versionId: z.string(), sha256: z.string().optional() })), skillRefs: z.array(assistantSkillSchema).optional(), noteRefs:z.array(selectedNoteSchema).optional(), activity: z.array(z.object({ name: z.string(), status: z.enum(['completed', 'denied', 'failed']) })), requestIds: z.array(z.string()) })
 const conversationSummarySchema = z.object({ id: z.string().uuid(), projectId: z.string().nullable(), title: z.string(), createdAt: z.string(), updatedAt: z.string(), revision: z.number().int().nonnegative() })
 const turnStateSchema = z.enum(['running', 'completed', 'failed', 'cancelled', 'unknown'])
-const conversationDetailSchema = conversationSummarySchema.extend({ turns: z.array(z.object({ requestId: z.string().uuid(), prompt: z.string(), model: z.string().optional(), selectedSources: z.array(selectedSourceSchema).optional(), state: turnStateSchema, createdAt: z.string(), updatedAt: z.string(), result: assistantAnswerSchema.nullable(), error: z.string().nullable() })) })
+const conversationDetailSchema = conversationSummarySchema.extend({ turns: z.array(z.object({ requestId: z.string().uuid(), prompt: z.string(), model: z.string().optional(), selectedSources: z.array(selectedSourceSchema).optional(), selectedNotes:z.array(selectedNoteSchema).optional(), state: turnStateSchema, createdAt: z.string(), updatedAt: z.string(), result: assistantAnswerSchema.nullable(), error: z.string().nullable() })) })
 const requestReceiptSchema = z.object({ requestId: z.string().uuid(), state: turnStateSchema, revision: z.number().optional() })
 export type ServerConversation = z.infer<typeof conversationSummarySchema>
 export type ServerConversationDetail = z.infer<typeof conversationDetailSchema>
@@ -520,7 +522,7 @@ export class ServerConnectionClient {
       return row
     })
   }
-  startConversationRequest(id: string, input: { requestId: string; revision: number; prompt: string; model?: string; selectedSources?: SelectedServerSource[] }) {
+  startConversationRequest(id: string, input: { requestId: string; revision: number; prompt: string; model?: string; selectedSources?: SelectedServerSource[]; selectedNotes?: SelectedServerNote[] }) {
     return this.serialize(async () => {
       const connection = await this.readyConnection()
       const row = requestReceiptSchema.parse(await this.request(connection, 'member/conversations/' + encodeURIComponent(id) + '/requests', input))

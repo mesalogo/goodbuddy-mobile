@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import * as Crypto from 'expo-crypto'
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { nativeServerConnection as client } from './native-connection'
-import { ServerConnectionError, type ServerConversation, type ServerConversationDetail, type ServerAssistantCatalog, type SelectedServerSource, type ServerResource, type ServerNote, type NoteSourceSelection, type NoteLink } from './connection'
+import { ServerConnectionError, type ServerConversation, type ServerConversationDetail, type ServerAssistantCatalog, type SelectedServerSource, type ServerResource, type ServerNote, type NoteSourceSelection, type NoteLink, type SelectedServerNote, type ServerNoteDetail } from './connection'
 
 const issueLabels: Record<string, string> = {
   NO_GATEWAY_CONFIG: '管理员尚未分配模型。', NO_AVAILABLE_MODEL: '当前没有可用模型。',
@@ -20,6 +20,9 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
   const [prompt, setPrompt] = useState('')
   const [sourceRows, setSourceRows] = useState<ServerResource[] | null>(null)
   const [selectedSources, setSelectedSources] = useState<(SelectedServerSource & {name:string; filename:string})[]>([])
+  const [selectedNotes,setSelectedNotes] = useState<(SelectedServerNote & {title:string;preview:string})[]>([])
+  const [availableNotes,setAvailableNotes] = useState<ServerNote[] | null>(null)
+  const [openedNote,setOpenedNote] = useState<ServerNoteDetail | null>(null)
   const [capture, setCapture] = useState<NoteSourceSelection | null>(null)
   const [noteRows, setNoteRows] = useState<ServerNote[]>([])
   const [noteLinks, setNoteLinks] = useState<NoteLink[]>([])
@@ -81,7 +84,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
       if (active.current) setModel(choice)
     })
   }
-  const choose = (id: string) => run(async () => { if (uncertain) return; selected.current = id; setDetail(null); setCapture(null); setNoteLinks([]); setUncertain(null); setPrompt(''); setSelectedSources([]); setSourceRows(null); await loadDetail(id) })
+  const choose = (id: string) => run(async () => { if (uncertain) return; selected.current = id; setDetail(null); setCapture(null); setNoteLinks([]); setUncertain(null); setPrompt(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); await loadDetail(id) })
   const create = () => run(async () => {
     const id = Crypto.randomUUID()
     selected.current = id; setUncertain({ id }); setDetail(null); setCapture(null); setNoteLinks([])
@@ -91,7 +94,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
     catch (error) { if (error instanceof ServerConnectionError && error.status > 0 && error.status < 500) { await client.clearPendingConversation(id); setUncertain(null); selected.current = null } throw error }
     await client.clearPendingConversation(id)
     if (!active.current) return
-    setUncertain(null); setTitle(''); setPrompt(''); setSelectedSources([]); setSourceRows(null); setConversations(rows => [row, ...rows]); await loadDetail(id)
+    setUncertain(null); setTitle(''); setPrompt(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setConversations(rows => [row, ...rows]); await loadDetail(id)
   })
   const send = () => run(async () => {
     if (!detail || running || uncertain || !prompt.trim()) return
@@ -99,10 +102,10 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
     setUncertain({ id, requestId }); setMessage('正在提交请求…')
     await client.rememberConversation(projectId, id, requestId)
     try {
-      await client.startConversationRequest(id, { requestId, revision: detail.revision, prompt: prompt.trim(), ...(model ? { model } : {}), ...(selectedSources.length ? { selectedSources: selectedSources.map(({resourceId,versionId,sha256}) => ({resourceId,versionId,sha256})) } : {}) })
+      await client.startConversationRequest(id, { requestId, revision: detail.revision, prompt: prompt.trim(), ...(model ? { model } : {}), ...(selectedSources.length ? { selectedSources: selectedSources.map(({resourceId,versionId,sha256}) => ({resourceId,versionId,sha256})) } : {}), ...(selectedNotes.length ? {selectedNotes:selectedNotes.map(({noteId,entryId,revision})=>({noteId,entryId,revision}))} : {}) })
       await client.clearPendingConversation(id, requestId)
       if (!active.current) return
-      setPrompt(''); setSelectedSources([]); setSourceRows(null); setUncertain(null); await loadDetail(id)
+      setPrompt(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setUncertain(null); await loadDetail(id)
     } catch (error) {
       if (error instanceof ServerConnectionError && error.status > 0 && error.status < 500) { await client.clearPendingConversation(id, requestId); setUncertain(null) }
       throw error
@@ -132,7 +135,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
       setMessage('Server 尚未找到原请求，请继续核对。'); return
     }
     await client.clearPendingConversation(id, uncertain.requestId)
-    setUncertain(null); setPrompt(''); setSelectedSources([]); setSourceRows(null); setConversations(await client.conversations(projectId))
+    setUncertain(null); setPrompt(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setConversations(await client.conversations(projectId))
   })
   return <View style={styles.panel}>
     <Text style={styles.title}>{scopeName} · 智能助手</Text>
@@ -147,6 +150,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
       {detail.turns.map(turn => <View key={turn.requestId} style={styles.result}>
         <Text selectable style={styles.text}>{turn.prompt}</Text>
         <Text style={styles.text}>{states[turn.state]}</Text>
+        {turn.selectedNotes?.map(ref=><Text key={ref.entryId} selectable style={styles.text}>请求笔记记录 {ref.entryId} · revision {ref.revision}</Text>)}
         {turn.selectedSources?.map(ref => <Text key={ref.resourceId} selectable style={styles.text}>请求资料版本 · {ref.versionId} · {ref.sha256}</Text>)}
         {turn.error && <Text style={styles.text}>{turn.error}</Text>}
         <Pressable accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void chooseCapture({conversationId:detail.id,requestId:turn.requestId,part:'prompt'})}><Text>保存提问到笔记</Text></Pressable>
@@ -173,6 +177,10 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
         {selectedSources.map(ref => <View key={ref.resourceId} style={styles.result}><Text selectable style={styles.text}>{ref.name} · {ref.filename} · 版本 {ref.versionId}</Text><Pressable accessibilityRole="button" disabled={disabled || busy || !!running || !!uncertain} style={styles.secondary} onPress={() => setSelectedSources(rows => rows.filter(row => row.resourceId !== ref.resourceId))}><Text>移除此请求资料</Text></Pressable></View>)}
         <Pressable accessibilityRole="button" disabled={disabled || busy || !!running || !!uncertain} style={styles.secondary} onPress={() => void run(async () => { const rows = await client.projectResources(projectId); if (active.current) setSourceRows(rows.filter(row => row.kind !== 'capability')) })}><Text>选择本次请求资料</Text></Pressable>
         {sourceRows?.map(row => <Pressable key={row.id} accessibilityRole="button" disabled={disabled || busy || !!running || !!uncertain || selectedSources.length >= 4} style={styles.secondary} onPress={() => void selectSource(row)}><Text>{row.name} · v{row.version}</Text></Pressable>)}
+        {selectedNotes.map(ref=><View key={ref.entryId} style={styles.result}><Text selectable>{ref.title} · {ref.preview} · v{ref.revision}</Text><Pressable accessibilityRole="button" disabled={disabled || busy || !!running} style={styles.secondary} onPress={()=>setSelectedNotes(rows=>rows.filter(row=>row.entryId!==ref.entryId))}><Text>移除此笔记记录</Text></Pressable></View>)}
+        <Pressable accessibilityRole="button" disabled={disabled || busy || !!running || !!uncertain} style={styles.secondary} onPress={()=>void run(async()=>{const rows=await client.notes(projectId);if(active.current){setAvailableNotes(rows);setOpenedNote(null)}})}><Text>选择本次请求笔记</Text></Pressable>
+        {availableNotes?.map(row=><Pressable key={row.id} accessibilityRole="button" disabled={disabled || busy || !!running} style={styles.secondary} onPress={()=>void run(async()=>{const value=await client.note(projectId,row.id);if(active.current)setOpenedNote(value)})}><Text>{row.title}</Text></Pressable>)}
+        {openedNote?.entries.map(entry=><Pressable key={entry.id} accessibilityRole="button" disabled={disabled || busy || !!running || selectedNotes.length>=4 || selectedNotes.some(ref=>ref.entryId===entry.id)} style={styles.secondary} onPress={()=>setSelectedNotes(rows=>[...rows,{noteId:openedNote.id,entryId:entry.id,revision:entry.revision,title:openedNote.title,preview:entry.plainText.slice(0,100)}])}><Text>{entry.plainText.slice(0,200)}</Text></Pressable>)}
         <TextInput accessibilityLabel="向组织助手提问" multiline value={prompt} maxLength={8000} editable={!disabled && !busy && !running && !uncertain} onChangeText={setPrompt} placeholder="向组织助手提问" style={styles.input}/>
         <Pressable accessibilityRole="button" disabled={disabled || busy || !!running || !!uncertain || !prompt.trim()} style={styles.button} onPress={() => void send()}><Text style={styles.buttonText}>发送给组织助手</Text></Pressable>
       </>}
