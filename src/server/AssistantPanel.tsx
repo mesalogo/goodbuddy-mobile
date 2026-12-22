@@ -5,6 +5,7 @@ import { File } from 'expo-file-system'
 import { nativeMaterialFiles } from '../probe/native-material-files'
 import { safeFileName } from '../probe/local-materials'
 import type { CapturedMaterial } from './CapturedMaterialPanel'
+import { ServerWorkspacePanel } from './ServerWorkspacePanel'
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { nativeServerConnection as client } from './native-connection'
 import { ServerConnectionError, type ServerConversation, type ServerConversationDetail, type ServerAssistantCatalog, type SelectedServerSource, type ServerResource, type ServerNote, type NoteSourceSelection, type NoteLink, type SelectedServerNote, type ServerNoteDetail, type CurrentRequestMaterial } from './connection'
@@ -164,6 +165,8 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
   })
   return <View style={styles.panel}>
     <Text style={styles.title}>{scopeName} · 智能助手</Text>
+    {detail && <ServerWorkspacePanel key={detail.id} projectId={projectId} conversationId={detail.id} disabled={disabled||busy||!!running||!!uncertain} onRead={()=>loadDetail(detail.id)}/>}
+
     <Text accessibilityLiveRegion="polite" style={styles.text}>{message}</Text>
     <Pressable accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void refresh()}><Text>刷新会话及授权能力</Text></Pressable>
     {conversations.map(row => <Pressable key={row.id} accessibilityRole="button" disabled={disabled || busy || !!uncertain} accessibilityState={{ selected: detail?.id === row.id }} style={styles.secondary} onPress={() => void choose(row.id)}><Text>{row.title}{detail?.id === row.id ? ' ✓' : ''}</Text></Pressable>)}
@@ -189,6 +192,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
           {turn.result.sources.map(source => <Text key={source.id} selectable style={styles.text}>来源 · {source.name}（{source.filename}） · {source.versionId}</Text>)}
         </>}
       </View>)}
+      {detail.workspaceReads?.map(read=><View key={read.requestId} style={styles.result}><Text selectable>工作区 {read.workspace.name} · {read.relativePath} · {read.digest}</Text><Text selectable>{read.content}</Text><Text selectable>读取请求 {read.requestId}</Text></View>)}
       {capture && <View style={styles.result}><Text>选择保存到的笔记（会话摘录仅本人可见）{capture.part === 'answer' ? ' · 回答' : ' · 提问'}</Text>{noteRows.map(row => <Pressable key={row.id} accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void captureTo(row)}><Text>{row.title} · v{row.revision}</Text></Pressable>)}<Pressable accessibilityRole="button" style={styles.secondary} onPress={() => setCapture(null)}><Text>取消保存</Text></Pressable></View>}
       <Pressable accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void run(async () => { const links = await client.noteLinks(detail.id); if (active.current) setNoteLinks(links) })}><Text>读取本会话的笔记引用</Text></Pressable>
       {noteLinks.filter(link => link.source.conversationId === detail.id).map(link => <Pressable key={link.entryId} accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void run(async () => { const value = await client.note(projectId,link.noteId); const entry=value.entries.find(row=>row.id===link.entryId); if(active.current)setMessage(entry ? value.title+' · '+entry.plainText : '原笔记记录不可访问。') })}><Text>{link.title} · {link.source.part === 'answer' ? '回答' : '提问'}</Text></Pressable>)}
