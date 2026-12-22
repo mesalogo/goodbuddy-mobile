@@ -40,6 +40,7 @@ import {RemoteWorkspacePanel,type RemoteWorkspaceSelection} from './RemoteWorksp
 import {openNativeAgentSsh,nativeAgentSsh} from './native-agent-ssh'
 import {prepareRemoteReadWorkspace,remoteHostConfigSchema,type RemoteHostConfig,type RemoteReadWorkspace} from './remote-workspace'
 import { saveNodeObservation,type NodeObservationPort } from './node-observation'
+import { ConnectionPanel } from '../server/ConnectionPanel'
 
 const incomingPort=Platform.OS==='android'?requireOptionalNativeModule<IncomingSharePort>('GoodBuddyIncomingShare'):null
 const voicePort=Platform.OS==='android'?requireOptionalNativeModule<VoicePort>('GoodBuddyVoice'):null
@@ -59,7 +60,7 @@ async function readVoiceCache(uri:string,token:string){
 const fetcher: typeof fetch = (url,init) => expoFetch(String(url),init)
 const digestHistory=(value:string)=>Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256,value)
 
-type Page='remote-workspace'|'context'|'incoming'|'projects'|'matters'|'conversations'|'chat'|'materials'|'models'|'diagnostics'
+type Page='remote-workspace'|'context'|'incoming'|'projects'|'matters'|'conversations'|'chat'|'materials'|'models'|'diagnostics'|'server'
 const pages: {id:Page;label:string}[]=[
   {id:'conversations',label:'Chats'},{id:'chat',label:'Chat'},{id:'materials',label:'Materials'},{id:'models',label:'Models'}
 ]
@@ -938,6 +939,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         <Text style={styles.subtitle} numberOfLines={1}>{currentProject?currentProject.name+' · ':''}{currentTitle}</Text>
       </View>
       <Pressable accessibilityRole="button" accessibilityLabel="Open diagnostics" style={styles.smallButton} onPress={()=>navigate('diagnostics')}><Text style={styles.navText}>Diagnostics</Text></Pressable>
+      <Pressable accessibilityRole="button" accessibilityLabel="连接组织 Server" style={styles.smallButton} onPress={()=>navigate('server')}><Text style={styles.navText}>Server</Text></Pressable>
     </View>
     <View style={[styles.layout,wide&&styles.layoutWide]}>
       <View accessibilityRole="tablist" style={[styles.navigation,wide&&styles.navigationWide]}>
@@ -959,6 +961,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           onScroll={event=>{if(page==='chat'){const {contentOffset,contentSize,layoutMeasurement}=event.nativeEvent;followLatest.current=contentSize.height-layoutMeasurement.height-contentOffset.y<100}}}
           scrollEventThrottle={32}
           onContentSizeChange={()=>{if(page==='chat'&&followLatest.current)scroll.current?.scrollToEnd({animated:false})}}>
+          {page==='server'&&<ConnectionPanel/>}
           {page==='conversations'&&<>
     <Text style={styles.heading}>Conversations</Text>
     <Pressable accessibilityRole="button" accessibilityLabel="Manage projects" style={styles.secondary} onPress={()=>navigate('projects')}><Text>Projects · {projects.length}</Text></Pressable>

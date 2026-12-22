@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { ServerConnectionClient, ServerConnectionError, parseMobilePairing, type ServerConnection } from '../src/server/connection.ts'
+
+const endpoint = 'https://server.example'
+const member = { id: 'member-one', username: 'member-one', displayName: 'Member One' }
+const deviceId = '4066e1d0-3704-4a2d-a29f-78b0c8b7b2c1'
+const device = { deviceId, proof: 'a'.repeat(64), name: 'Phone', platform: 'android', appVersion: 'test' }
+const credentials = { username: member.username, password: 'fixture-only-1234', pairingCode: 'b'.repeat(32) }
+const status = (registrationStatus: string) => ({ id: deviceId, authenticationMode: 'account', member, registrationStatus })
+
+test('preserves device identity before registration, recovers a lost reply and reopens the same member', async () => {
+  let saved: ServerConnection | null = null
+  let calls = 0
+  const storage = { load: async () => saved, save: async (connection: ServerConnection) => { saved = structuredClone(connection) } }
+  const transport: typeof fetch = async (input, init) => {
+    calls++
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer '+device.proof)
+    assert.equal(init?.redirect, 'error')
+    assert.equal(saved?.deviceId, deviceId)
+    if (String(input).endsWith('/devices/register')) {
+      assert.equal(JSON.parse(String(init?.body)).mobileEnrollmentCode, credentials.pairingCode)
+      throw new Error('lost response')
+    }
+    if (String(input).endsWith('/status')) return Response.json(status('approved'))
+    return Response.json({ authenticated: true, deviceId, member })
+  }
+  const client = new ServerConnectionClient(storage, async () => device, transport)
+  await assert.rejects(client.connect(endpoint, credentials, false), (error: unknown) => error instanceof ServerConnectionError && error.code === 'RESULT_UNKNOWN')
+  assert.equal(calls, 1)
+  assert.equal(JSON.stringify(await storage.load()).includes(credentials.password), false)
+  const reopened = new ServerConnectionClient(storage, async () => { throw new Error('unexpected new identity') }, transport)
+  assert.deepEqual(await reopened.refresh(), { state: 'ready', member })
+  assert.equal(calls, 3)
+  assert.equal((await storage.load())?.memberId, member.id)
+  await assert.rejects(reopened.connect('https://different.example', credentials, false))
+  assert.equal(calls, 3)
+})
+
+test('pending status stays distinct from a ready member session, then observes disablement', async () => {
+  let saved: ServerConnection | null = null
+  let current = 'pending'
+  let sessionCalls = 0
+  const storage = { load: async () => saved, save: async (connection: ServerConnection) => { saved = connection } }
+  const client = new ServerConnectionClient(storage, async () => device, async input => {
+    if (String(input).endsWith('/member/session')) {
+      sessionCalls++
+      return Response.json({ authenticated: true, deviceId, member })
+    }
+    return Response.json(status(current))
+  })
+  assert.deepEqual(await client.connect(endpoint, credentials, false), { state: 'pending', member })
+  assert.equal(sessionCalls, 0)
+  current = 'approved'
+  assert.equal((await client.refresh()).state, 'ready')
+  current = 'disabled'
+  assert.equal((await client.refresh()).state, 'disabled')
+  assert.equal(sessionCalls, 1)
+})
+
+test('accepts the server canonical account casing after enrollment and lost-response recovery', async () => {
+  let saved: ServerConnection | null = null
+  let loseReply = true
+  const storage = { load: async () => saved, save: async (connection: ServerConnection) => { saved = structuredClone(connection) } }
+  const client = new ServerConnectionClient(storage, async () => device, async input => {
+    if (String(input).endsWith('/devices/register') && loseReply) throw new Error('lost response')
+    if (String(input).endsWith('/member/session')) return Response.json({ authenticated: true, deviceId, member })
+    return Response.json(status('approved'))
+  })
+  await assert.rejects(client.connect(endpoint, { ...credentials, username: member.username.toUpperCase() }, false))
+  assert.equal((await client.refresh()).member.id, member.id)
+  assert.equal((await storage.load())?.username, member.username)
+  loseReply = false
+  assert.equal((await client.connect(endpoint, { ...credentials, username: member.username.toUpperCase(), pairingCode: undefined }, false)).state, 'ready')
+})
+
+test('requires explicit HTTP address confirmation before sending credentials and rejects invalid pairing payloads', async () => {
+  const client = new ServerConnectionClient({ load: async () => null, save: async () => { throw new Error('unexpected save') } }, async () => device, async () => { throw new Error('unexpected request') })
+  await assert.rejects(client.connect('http://192.168.1.2:8088', credentials, false), /内网地址/)
+  const data = { version: 1, kind: 'goodbuddy-mobile-enrollment', endpoint, code: credentials.pairingCode, expiresAt: new Date(Date.now()+60_000).toISOString() }
+  assert.deepEqual(parseMobilePairing(JSON.stringify(data)), { endpoint, code: credentials.pairingCode })
+  assert.throws(() => parseMobilePairing(JSON.stringify({ ...data, expiresAt: '2020-01-01T00:00:00Z' })))
+  assert.throws(() => parseMobilePairing(JSON.stringify({ ...data, endpoint: 'https://server.example/?secret=1' })))
+})

@@ -1,0 +1,148 @@
+import { z } from 'zod'
+
+const memberSchema = z.object({ id: z.string().min(1), username: z.string().min(1), displayName: z.string() })
+const connectionSchema = z.object({
+  endpoint: z.string(), deviceId: z.string().uuid(), proof: z.string().regex(/^[a-f0-9]{64}$/),
+  username: z.string().min(1), memberId: z.string().min(1).optional()
+}).strict()
+const statusSchema = z.object({
+  id: z.string(), authenticationMode: z.literal('account'), member: memberSchema,
+  registrationStatus: z.enum(['approved', 'pending', 'disabled', 'rejected'])
+})
+const sessionSchema = z.object({ authenticated: z.literal(true), deviceId: z.string(), member: memberSchema })
+
+export type ServerConnection = z.infer<typeof connectionSchema>
+export type ServerMember = z.infer<typeof memberSchema>
+export type ServerReadiness = { state: 'pending' | 'disabled' | 'rejected' | 'ready'; member: ServerMember }
+
+export function serverEndpoint(input: string): string {
+  let url: URL
+  try { url = new URL(input.trim()) } catch { throw new Error('请输入有效的 Server 地址和端口。') }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || url.pathname !== '/') {
+    throw new Error('请输入 Server 的 HTTP(S) 地址和端口，不含路径或账号凭据。')
+  }
+  return url.origin
+}
+
+export function parseMobilePairing(value: string) {
+  let raw: unknown
+  try { raw = JSON.parse(value) } catch { throw new Error('二维码不是有效的 GoodBuddy 接入码。') }
+  const parsed = z.object({ version: z.literal(1), kind: z.literal('goodbuddy-mobile-enrollment'), endpoint: z.string(), code: z.string().regex(/^[a-f0-9]{32}$/), expiresAt: z.string() }).strict().safeParse(raw)
+  if (!parsed.success || !Number.isFinite(Date.parse(parsed.data.expiresAt)) || Date.parse(parsed.data.expiresAt) <= Date.now()) {
+    throw new Error('GoodBuddy 接入码无效或已过期。')
+  }
+  return { endpoint: serverEndpoint(parsed.data.endpoint), code: parsed.data.code }
+}
+
+export function decodeConnection(value: string): ServerConnection {
+  let raw: unknown
+  try { raw = JSON.parse(value) } catch { throw new Error('保存的 Server 接入信息不可用。') }
+  const parsed = connectionSchema.safeParse(raw)
+  if (!parsed.success) throw new Error('保存的 Server 接入信息不可用。')
+  return { ...parsed.data, endpoint: serverEndpoint(parsed.data.endpoint) }
+}
+
+export class ServerConnectionError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) { super(message) }
+}
+
+export interface ServerConnectionStorage {
+  load(): Promise<ServerConnection | null>
+  save(connection: ServerConnection): Promise<void>
+}
+
+type Credentials = { username: string; password: string; pairingCode?: string }
+type DeviceIdentity = { deviceId: string; proof: string; name: string; platform: string; appVersion: string }
+
+export class ServerConnectionClient {
+  private operation: Promise<unknown> = Promise.resolve()
+
+  constructor(private readonly storage: ServerConnectionStorage, private readonly newDevice: () => Promise<DeviceIdentity>, private readonly fetcher: typeof fetch = fetch) {}
+
+  async stored() { await this.operation; return this.storage.load() }
+
+  private serialize<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.operation.then(action)
+    this.operation = result.catch(() => undefined)
+    return result
+  }
+
+  private async request(connection: ServerConnection, path: string, body?: unknown) {
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), 15_000)
+    try { return await this.requestOnce(connection, path, body, controller.signal) }
+    finally { clearTimeout(timeout) }
+  }
+
+  private async requestOnce(connection: ServerConnection, path: string, body: unknown, signal: AbortSignal) {
+    let response: Response
+    try {
+      response = await this.fetcher(connection.endpoint + '/api/v1/device-sharing/' + path, {
+        method: body === undefined ? 'GET' : 'POST', redirect: 'error', signal,
+        headers: { Authorization: 'Bearer ' + connection.proof, 'X-Device-Id': connection.deviceId, 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body)
+      })
+    } catch { throw new ServerConnectionError(0, 'RESULT_UNKNOWN', '连接中断，请先刷新原设备状态。') }
+    if (response.redirected) throw new ServerConnectionError(0, 'REDIRECT', 'Server 地址发生重定向，请重新确认。')
+    if (!response.ok) {
+      const error = await response.json().catch(() => null) as { code?: unknown } | null
+      const code = typeof error?.code === 'string' ? error.code : 'SERVER_ERROR'
+      const messages: Record<string, string> = {
+        ACCOUNT_AUTHENTICATION_FAILED: '成员账号或密码错误，或成员已停用。',
+        DEVICE_PENDING: '等待管理员批准。', DEVICE_DISABLED: '设备已停用。', DEVICE_REJECTED: '设备申请已拒绝。',
+        DEVICE_ACCOUNT_UNAVAILABLE: '成员绑定已改变或停用，请重新确认身份。',
+        DEVICE_ACCOUNT_REQUIRED: '请使用原成员账号重新注册设备。',
+        DEVICE_CREDENTIAL_INVALID: '设备尚未注册或凭据已失效，请重新认证。',
+        PAIRING_INVALID: '接入码无效、已过期或已使用，请先刷新原设备状态。',
+        PAIRING_IDENTITY_MISMATCH: '请使用发起配对的成员账号。'
+      }
+      throw new ServerConnectionError(response.status, code, Object.hasOwn(messages, code) ? messages[code] : 'Server 返回 ' + response.status + '，请检查接入状态。')
+    }
+    try { return await response.json() as unknown } catch { throw new ServerConnectionError(0, 'INVALID_RESPONSE', 'Server 返回无法识别的结果，请刷新设备状态。') }
+  }
+
+  connect(endpointInput: string, credentials: Credentials, confirmHttp: boolean): Promise<ServerReadiness> {
+    return this.serialize(() => this.enroll(endpointInput, credentials, confirmHttp))
+  }
+
+  private async enroll(endpointInput: string, credentials: Credentials, confirmHttp: boolean): Promise<ServerReadiness> {
+    const endpoint = serverEndpoint(endpointInput)
+    if (endpoint.startsWith('http:') && !confirmHttp) throw new Error('请确认当前内网地址的信任方式后再接入。')
+    const previous = await this.storage.load()
+    if (previous && previous.endpoint !== endpoint) throw new Error('已有 Server 接入信息，请先完成原连接的接续。')
+    if (previous && previous.username.toLowerCase() !== credentials.username.toLowerCase()) throw new Error('请使用当前设备原账号接续。')
+    const fresh = await this.newDevice()
+    const connection: ServerConnection = previous ?? { endpoint, deviceId: fresh.deviceId, proof: fresh.proof, username: credentials.username }
+    // Persist the operation identity before sending an enrollment that can succeed remotely.
+    await this.storage.save(connection)
+    const registration = statusSchema.parse(await this.request(connection, 'devices/register', {
+      id: connection.deviceId, name: fresh.name, platform: fresh.platform, appVersion: fresh.appVersion,
+      authentication: { mode: 'account', username: credentials.username, password: credentials.password },
+      ...(credentials.pairingCode ? { mobileEnrollmentCode: credentials.pairingCode } : {})
+    }))
+    if (registration.id !== connection.deviceId || registration.member.username.toLowerCase() !== credentials.username.toLowerCase() || (connection.memberId && connection.memberId !== registration.member.id)) {
+      throw new Error('Server 返回的设备或成员身份不匹配。')
+    }
+    await this.storage.save({ ...connection, username: registration.member.username, memberId: registration.member.id })
+    return this.readStatus()
+  }
+
+  refresh(): Promise<ServerReadiness> {
+    return this.serialize(() => this.readStatus())
+  }
+
+  private async readStatus(): Promise<ServerReadiness> {
+    const connection = await this.storage.load()
+    if (!connection) throw new Error('请先连接 Server。')
+    const status = statusSchema.parse(await this.request(connection, 'status'))
+    if (status.id !== connection.deviceId || status.member.username.toLowerCase() !== connection.username.toLowerCase() || (connection.memberId && status.member.id !== connection.memberId)) throw new Error('Server 成员或设备身份已变化，请重新认证。')
+    if (status.registrationStatus !== 'approved') {
+      await this.storage.save({ ...connection, username: status.member.username, memberId: status.member.id })
+      return { state: status.registrationStatus, member: status.member }
+    }
+    const session = sessionSchema.parse(await this.request(connection, 'member/session'))
+    if (session.deviceId !== connection.deviceId || session.member.id !== status.member.id) throw new Error('Server 成员会话身份不匹配。')
+    await this.storage.save({ ...connection, username: session.member.username, memberId: session.member.id })
+    return { state: 'ready', member: session.member }
+  }
+}
