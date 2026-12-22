@@ -115,7 +115,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
   })
   const send = (asTask=false, continuationId?:string) => run(async () => {
     const text=continuationId ? supplement?.taskId===continuationId ? supplement.text.trim() : '' : prompt.trim()
-    if (!detail || running || uncertain || !text) return
+    if (!detail || running || uncertain || !text || ((asTask||continuationId)&&catalog?.canReceiveTaskArtifact===false)) return
     const requestId = Crypto.randomUUID(), id = detail.id
     const existing=detail.tasks?.find(task=>task.id===continuationId)
     const previous=existing&&detail.turns.find(turn=>turn.requestId===existing.requestId)
@@ -216,7 +216,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
         {(task.status==='running'||task.status==='waiting_approval')&&<Pressable accessibilityRole="button" disabled={disabled||busy} style={styles.secondary} onPress={()=>void run(async()=>{await client.cancelTask(detail.id,task.id,projectId);await loadDetail(detail.id)})}><Text>取消任务</Text></Pressable>}
         {task.status==='waiting_approval'&&detail.turns.some(turn=>turn.requestId===task.requestId&&turn.result&&!turn.materials?.length)&&<>
           <TextInput accessibilityLabel={'补充任务要求 '+task.title} placeholder="补充要求，继续原任务" value={supplement?.taskId===task.id?supplement.text:''} multiline maxLength={8000} editable={!disabled&&!busy&&!running&&!uncertain} onChangeText={text=>setSupplement({taskId:task.id,text})} style={styles.input}/>
-          <Pressable accessibilityRole="button" disabled={disabled||busy||!!running||!!uncertain||supplement?.taskId!==task.id||!supplement.text.trim()} style={styles.secondary} onPress={()=>void send(false,task.id)}><Text>补充并继续原任务</Text></Pressable>
+          <Pressable accessibilityRole="button" disabled={disabled||busy||!!running||!!uncertain||catalog?.canReceiveTaskArtifact===false||supplement?.taskId!==task.id||!supplement.text.trim()} style={styles.secondary} onPress={()=>void send(false,task.id)}><Text>补充并继续原任务</Text></Pressable>
         </>}
         {(task.status==='waiting_approval'||task.status==='interrupted')&&detail.turns.some(turn=>turn.requestId===task.requestId&&turn.result)&&<Pressable accessibilityRole="button" disabled={disabled||busy} style={styles.secondary} onPress={()=>void run(async()=>{await client.acceptTaskArtifact(detail.id,task.id,projectId,task.requestId);await loadDetail(detail.id)})}><Text>确认接收任务正式文稿</Text></Pressable>}
         {task.artifact&&<View style={styles.result}><Text selectable>{task.artifact.filename} · {task.artifact.versionId} · {task.artifact.sha256}</Text><Pressable accessibilityRole="button" disabled={disabled||busy} style={styles.secondary} onPress={()=>void run(async()=>{const artifact=task.artifact!;const bytes=await client.resourceBytes(projectId,artifact.resourceId,{id:artifact.versionId,filename:artifact.filename,size:artifact.size,sha256:artifact.sha256,createdAt:''},nativeMaterialFiles.digest);if(active.current)setMessage(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes))})}><Text>读取任务成果原版本</Text></Pressable></View>}
@@ -244,8 +244,8 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
         {availableNotes?.map(row=><Pressable key={row.id} accessibilityRole="button" disabled={disabled || busy || !!running} style={styles.secondary} onPress={()=>void run(async()=>{const value=await client.note(projectId,row.id);if(active.current)setOpenedNote(value)})}><Text>{row.title}</Text></Pressable>)}
         {openedNote?.entries.map(entry=><Pressable key={entry.id} accessibilityRole="button" disabled={disabled || busy || !!running || selectedNotes.length>=4 || selectedNotes.some(ref=>ref.entryId===entry.id)} style={styles.secondary} onPress={()=>setSelectedNotes(rows=>[...rows,{noteId:openedNote.id,entryId:entry.id,revision:entry.revision,title:openedNote.title,preview:entry.plainText.slice(0,100)}])}><Text>{entry.plainText.slice(0,200)}</Text></Pressable>)}
         <TextInput accessibilityLabel="向组织助手提问" multiline value={prompt} maxLength={8000} editable={!disabled && !busy && !running && !uncertain} onChangeText={setPrompt} placeholder="向组织助手提问" style={styles.input}/>
-        <TextInput accessibilityLabel="任务名称" placeholder="需要持续委托时填写任务名称" value={taskTitle} maxLength={120} editable={!disabled&&!busy&&!running&&!uncertain} onChangeText={setTaskTitle} style={styles.input}/>
-        <Pressable accessibilityRole="button" disabled={disabled||busy||!!running||!!uncertain||!taskTitle.trim()||!prompt.trim()} style={styles.secondary} onPress={()=>void send(true)}><Text>确认委托 Server 文稿任务</Text></Pressable>
+        {catalog.canReceiveTaskArtifact===false&&<Text style={styles.text}>项目尚未授权你接收正式任务成果，请联系项目所有者。</Text>}<TextInput accessibilityLabel="任务名称" placeholder="需要持续委托时填写任务名称" value={taskTitle} maxLength={120} editable={!disabled&&!busy&&!running&&!uncertain} onChangeText={setTaskTitle} style={styles.input}/>
+        <Pressable accessibilityRole="button" disabled={disabled||busy||!!running||!!uncertain||catalog?.canReceiveTaskArtifact===false||!taskTitle.trim()||!prompt.trim()} style={styles.secondary} onPress={()=>void send(true)}><Text>确认委托 Server 文稿任务</Text></Pressable>
         <Pressable accessibilityRole="button" disabled={disabled || busy || !!running || !!uncertain || !prompt.trim()} style={styles.button} onPress={() => void send()}><Text style={styles.buttonText}>发送给组织助手</Text></Pressable>
       </>}
     </>}
