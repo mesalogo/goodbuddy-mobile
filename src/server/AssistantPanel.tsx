@@ -8,7 +8,7 @@ const issueLabels: Record<string, string> = {
   NO_GATEWAY_CONFIG: '管理员尚未分配模型。', NO_AVAILABLE_MODEL: '当前没有可用模型。',
   DEVICE_KEY_NOT_ACTIVE: '设备模型权限已暂停或失效。', DEVICE_KEY_REVOKED: '设备模型权限已撤销。'
 }
-const toolLabels: Record<string, string> = { list_sources: '查找资料', read_source: '读取资料' }
+const toolLabels: Record<string, string> = { list_sources: '查找资料', read_source: '读取资料', load_skill: '加载 Skill' }
 const activityLabels = { completed: '已完成', denied: '未获授权', failed: '失败' }
 const states = { running: 'Server 正在处理…', completed: '已收到回答', failed: '请求失败', cancelled: '已取消', unknown: '原请求结果未确认' }
 
@@ -130,6 +130,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
         {turn.result && <>
           <Text selectable style={styles.text}>{turn.result.answer}</Text>
           <Text style={styles.text}>模型 · {turn.result.model}</Text>
+          {turn.result.skillRefs?.map(skill => <Text key={skill.versionId} style={styles.text}>Skill · {skill.name} {skill.version}</Text>)}
           {turn.result.activity.map((item, index) => <Text key={index} style={styles.text}>{toolLabels[item.name] ?? item.name} · {activityLabels[item.status]}</Text>)}
           {turn.result.sources.map(source => <Text key={source.id} style={styles.text}>来源 · {source.name}（{source.filename}）</Text>)}
         </>}
@@ -138,6 +139,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
       {catalog?.defaultModel && <>
         <Text style={styles.text}>默认模型 · {catalog.defaultModel}</Text>
         <Text style={styles.text}>本设备模型偏好 · {model ?? '自动选择'}</Text>
+        {!!catalog.skills?.length && <Text style={styles.text}>可用 Skill · {catalog.skills.map(skill => skill.name + ' ' + skill.version).join('、')}</Text>}
         <Text style={styles.text}>可用工具 · {catalog.tools.map(tool => (tool.label ?? toolLabels[tool.name] ?? tool.name) + (tool.action === 'read' ? '（读取）' : tool.action === 'write' ? '（写入）' : '（执行）')).join('、')}</Text>
         <Pressable accessibilityRole="button" disabled={disabled || busy || !!running} accessibilityState={{ selected: model === undefined }} style={styles.secondary} onPress={() => void chooseModel(undefined)}><Text>自动选择</Text></Pressable>
         {catalog.models.map(option => <Pressable key={option.alias} accessibilityRole="button" disabled={disabled || busy || !!running || !option.available} accessibilityState={{ selected: model === option.alias }} style={styles.secondary} onPress={() => void chooseModel(option.alias)}><Text>{option.name}{!option.available ? '（不可用）' : model === option.alias ? ' ✓' : ''}</Text></Pressable>)}
