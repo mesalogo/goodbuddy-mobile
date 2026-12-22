@@ -48,7 +48,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
   const visibleAttention = detail ? [
     ...attention.filter(task => task.conversationId !== detail.id),
     ...(detail.tasks ?? [])
-      .filter(task => ['running', 'waiting_approval', 'failed', 'interrupted'].includes(task.status))
+      .filter(task => ['running', 'waiting_user', 'waiting_approval', 'failed', 'interrupted'].includes(task.status))
       .map(task => ({ ...task, artifact: undefined, conversationTitle: detail.title }))
   ] : attention
   const loadDetail = async (id: string) => {
@@ -119,8 +119,8 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
     const requestId = Crypto.randomUUID(), id = detail.id
     const existing=detail.tasks?.find(task=>task.id===continuationId)
     const previous=existing&&detail.turns.find(turn=>turn.requestId===existing.requestId)
-    if(continuationId&&(!existing||existing.status!=='waiting_approval'||!previous?.result||previous.materials?.length))return
-    const task=existing?{id:existing.id,title:existing.title,continue:true as const}:asTask?{id:Crypto.randomUUID(),title:taskTitle.trim()}:undefined
+    if(continuationId&&(!existing||!['waiting_user','waiting_approval'].includes(existing.status)||!previous?.result||previous.materials?.length))return
+    const task=existing?{id:existing.id,title:existing.title,continue:true as const,...(previous?.result?.question?{questionId:previous.result.question.id}:{})}:asTask?{id:Crypto.randomUUID(),title:taskTitle.trim()}:undefined
     if(asTask&&!task?.title)return
     setUncertain({ id, requestId }); setMessage('正在提交请求…')
     await client.rememberConversation(projectId, id, requestId)
@@ -212,13 +212,13 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
           {turn.result.sources.map(source => <Text key={source.id} selectable style={styles.text}>来源 · {source.name}（{source.filename}） · {source.versionId}</Text>)}
         </>}
       </View>)}
-      {detail.tasks?.map(task=><View key={task.id} style={styles.result}><Text style={styles.title}>{task.title}</Text><Text selectable>{task.instructions}</Text><Text>Server任务 · {task.status} · {task.error??''}</Text>
-        {(task.status==='running'||task.status==='waiting_approval')&&<Pressable accessibilityRole="button" disabled={disabled||busy} style={styles.secondary} onPress={()=>void run(async()=>{await client.cancelTask(detail.id,task.id,projectId);await loadDetail(detail.id)})}><Text>取消任务</Text></Pressable>}
-        {task.status==='waiting_approval'&&detail.turns.some(turn=>turn.requestId===task.requestId&&turn.result&&!turn.materials?.length)&&<>
+      {detail.tasks?.map(task=><View key={task.id} style={styles.result}><Text style={styles.title}>{task.title}</Text><Text selectable>{task.instructions}</Text><Text>Server任务 · {task.status==='waiting_user'?'等待你的回复':task.status} · {task.error??''}</Text>
+        {(task.status==='running'||task.status==='waiting_user'||task.status==='waiting_approval')&&<Pressable accessibilityRole="button" disabled={disabled||busy} style={styles.secondary} onPress={()=>void run(async()=>{await client.cancelTask(detail.id,task.id,projectId);await loadDetail(detail.id)})}><Text>取消任务</Text></Pressable>}
+        {(task.status==='waiting_approval'||task.status==='waiting_user')&&detail.turns.some(turn=>turn.requestId===task.requestId&&turn.result&&!turn.materials?.length)&&<>
           <TextInput accessibilityLabel={'补充任务要求 '+task.title} placeholder="补充要求，继续原任务" value={supplement?.taskId===task.id?supplement.text:''} multiline maxLength={8000} editable={!disabled&&!busy&&!running&&!uncertain} onChangeText={text=>setSupplement({taskId:task.id,text})} style={styles.input}/>
-          <Pressable accessibilityRole="button" disabled={disabled||busy||!!running||!!uncertain||catalog?.canReceiveTaskArtifact===false||supplement?.taskId!==task.id||!supplement.text.trim()} style={styles.secondary} onPress={()=>void send(false,task.id)}><Text>补充并继续原任务</Text></Pressable>
+          <Pressable accessibilityRole="button" disabled={disabled||busy||!!running||!!uncertain||catalog?.canReceiveTaskArtifact===false||supplement?.taskId!==task.id||!supplement.text.trim()} style={styles.secondary} onPress={()=>void send(false,task.id)}><Text>{task.status==='waiting_user'?'回复问题并继续原任务':'补充并继续原任务'}</Text></Pressable>
         </>}
-        {(task.status==='waiting_approval'||task.status==='interrupted')&&detail.turns.some(turn=>turn.requestId===task.requestId&&turn.result)&&<Pressable accessibilityRole="button" disabled={disabled||busy} style={styles.secondary} onPress={()=>void run(async()=>{await client.acceptTaskArtifact(detail.id,task.id,projectId,task.requestId);await loadDetail(detail.id)})}><Text>确认接收任务正式文稿</Text></Pressable>}
+        {(task.status==='waiting_approval'||task.status==='interrupted')&&detail.turns.some(turn=>turn.requestId===task.requestId&&turn.result&&!turn.result.question)&&<Pressable accessibilityRole="button" disabled={disabled||busy} style={styles.secondary} onPress={()=>void run(async()=>{await client.acceptTaskArtifact(detail.id,task.id,projectId,task.requestId);await loadDetail(detail.id)})}><Text>确认接收任务正式文稿</Text></Pressable>}
         {task.artifact&&<View style={styles.result}><Text selectable>{task.artifact.filename} · {task.artifact.versionId} · {task.artifact.sha256}</Text><Pressable accessibilityRole="button" disabled={disabled||busy} style={styles.secondary} onPress={()=>void run(async()=>{const artifact=task.artifact!;const bytes=await client.resourceBytes(projectId,artifact.resourceId,{id:artifact.versionId,filename:artifact.filename,size:artifact.size,sha256:artifact.sha256,createdAt:''},nativeMaterialFiles.digest);if(active.current)setMessage(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes))})}><Text>读取任务成果原版本</Text></Pressable></View>}
       </View>)}
       {detail.workspaceReads?.map(read=><View key={read.requestId} style={styles.result}><Text selectable>工作区 {read.workspace.name} · {read.relativePath} · {read.digest}</Text><Text selectable>{read.content}</Text><Text selectable>读取请求 {read.requestId}</Text></View>)}
