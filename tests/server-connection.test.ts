@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash, randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { ServerConnectionClient, ServerConnectionError, parseMobilePairing, type ServerConnection } from '../src/server/connection.ts'
 
@@ -167,4 +168,41 @@ test('remembers a member device model preference and refuses unavailable selecti
   assert.equal((await reopened.assistantCatalog('project-a')).defaultModel, 'configured')
   await reopened.setPreferredModel('project-a', undefined)
   assert.equal(await reopened.preferredModel(), undefined)
+})
+
+
+test('verifies authorized file bytes and recovers a known saved revision after losing the response', async () => {
+  let saved: ServerConnection | null = { endpoint, deviceId, proof: device.proof, username: member.username, memberId: member.id }
+  const storage = { load: async () => saved, save: async (connection: ServerConnection) => { saved = structuredClone(connection) } }
+  const resource = { id: 'resource-a', name: 'Draft', kind: 'document', version: 2, updatedAt: 'fixture' }
+  const hash = async (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex')
+  const version = { id: randomUUID(), filename: 'draft.md', size: 8, sha256: await hash(new TextEncoder().encode('Original')), createdAt: 'fixture' }
+  const operationId = randomUUID(), text = 'Updated', sha256 = await hash(new TextEncoder().encode(text))
+  const receipt = { id: operationId, resourceId: resource.id, filename: 'draft.md', size: 7, sha256 }
+  let sent = 0, corrupt = false
+  const transport: typeof fetch = async (input, init) => {
+    const path = String(input).split('/api/v1/device-sharing/')[1]
+    if (path === 'status') return Response.json(status('approved'))
+    if (path === 'member/session') return Response.json({ authenticated: true, deviceId, member })
+    assert.ok(path.startsWith('member/projects/project-a/resources/' + resource.id + '/'))
+    if (path.endsWith('/details')) return Response.json({ resource, current: version, permissions: ['read','download','edit'] })
+    if (path.includes('/preview?')) return Response.json({ resourceId: resource.id, versionId: version.id, text:'Original',truncated:false,textEditable:true })
+    if (path.includes('/content?')) return new Response(corrupt ? 'Tampered' : 'Original', { headers: { 'x-resource-version':version.id,'x-content-sha256':version.sha256 } })
+    if (path.endsWith('/revise-text')) { sent++; assert.deepEqual(JSON.parse(String(init?.body)), { operationId, baseVersionId:version.id,text }); assert.equal(saved?.pendingRevision?.operationId,operationId); throw new Error('lost receipt') }
+    if (path.includes('/revision-receipt?')) return Response.json(receipt)
+    throw new Error('unexpected path')
+  }
+  const client = new ServerConnectionClient(storage, async () => device, transport)
+  assert.deepEqual((await client.resourceDetails('project-a',resource.id)).current,version)
+  assert.equal((await client.resourcePreview('project-a',resource.id,version.id)).text,'Original')
+  assert.equal(new TextDecoder().decode(await client.resourceBytes('project-a',resource.id,version,hash)),'Original')
+  corrupt = true
+  await assert.rejects(client.resourceBytes('project-a',resource.id,version,hash),/校验失败/)
+  await assert.rejects(client.reviseResource('project-a',resource.id,version.id,operationId,text,sha256), /结果未知/)
+  const reopened = new ServerConnectionClient(storage, async () => device, transport)
+  assert.equal((await reopened.pendingResourceRevision())?.operationId,operationId)
+  await assert.rejects(reopened.reviseResource('project-a',resource.id,version.id,randomUUID(),text,sha256), /核对原文稿/)
+  assert.deepEqual(await reopened.resolveResourceRevision(),receipt)
+  assert.equal(await reopened.pendingResourceRevision(),undefined)
+  assert.equal(sent,1)
 })

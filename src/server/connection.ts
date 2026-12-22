@@ -2,9 +2,10 @@ import { z } from 'zod'
 
 const memberSchema = z.object({ id: z.string().min(1), username: z.string().min(1), displayName: z.string() })
 const pendingConversationSchema = z.object({ id: z.string().uuid(), requestId: z.string().uuid().optional(), projectId: z.string().nullable() })
+const pendingRevisionSchema = z.object({ projectId: z.string().nullable(), resourceId: z.string(), baseVersionId: z.string(), operationId: z.string().uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/) })
 const connectionSchema = z.object({
   endpoint: z.string(), deviceId: z.string().uuid(), proof: z.string().regex(/^[a-f0-9]{64}$/),
-  username: z.string().min(1), memberId: z.string().min(1).optional(), pendingConversations: z.array(pendingConversationSchema).optional(), preferredModel: z.string().min(1).max(200).optional()
+  username: z.string().min(1), memberId: z.string().min(1).optional(), pendingConversations: z.array(pendingConversationSchema).optional(), preferredModel: z.string().min(1).max(200).optional(), pendingRevision: pendingRevisionSchema.optional()
 }).strict()
 const statusSchema = z.object({
   id: z.string(), authenticationMode: z.literal('account'), member: memberSchema,
@@ -13,6 +14,14 @@ const statusSchema = z.object({
 const sessionSchema = z.object({ authenticated: z.literal(true), deviceId: z.string(), member: memberSchema })
 const projectSchema = z.object({ id: z.string().min(1), name: z.string(), description: z.string(), ownerId: z.string(), updatedAt: z.string() })
 const resourceSchema = z.object({ id: z.string().min(1), name: z.string(), kind: z.enum(['document', 'knowledge', 'capability']), version: z.number(), updatedAt: z.string() })
+const resourceVersionSchema = z.object({ id: z.string(), filename: z.string(), size: z.number().int().nonnegative().max(10 * 1024 * 1024), sha256: z.string().regex(/^[a-f0-9]{64}$/), createdAt: z.string() })
+const resourceDetailsSchema = z.object({ resource: resourceSchema, permissions: z.array(z.enum(['discover','read','download','edit','answer'])), current: resourceVersionSchema.nullable() })
+const resourcePreviewSchema = z.object({ resourceId: z.string(), versionId: z.string(), text: z.string(), truncated: z.boolean(), textEditable: z.boolean() })
+const revisionReceiptSchema = resourceVersionSchema.omit({ createdAt: true }).extend({ resourceId: z.string() })
+export type ServerResourceDetail = z.infer<typeof resourceDetailsSchema>
+export type ServerResourceVersion = z.infer<typeof resourceVersionSchema>
+export type ServerResourcePreview = z.infer<typeof resourcePreviewSchema>
+export type PendingResourceRevision = z.infer<typeof pendingRevisionSchema>
 const assistantSkillSchema = z.object({ versionId: z.string(), name: z.string(), version: z.string() })
 const assistantCatalogSchema = z.object({ models: z.array(z.object({ alias: z.string(), name: z.string(), available: z.boolean() })), defaultModel: z.string().nullable(), modelIssue: z.string().nullable(), skills: z.array(assistantSkillSchema.extend({ description: z.string() })).optional(), tools: z.array(z.object({ name: z.string(), label: z.string().optional(), action: z.enum(['read', 'write', 'execute']) })) })
 const assistantAnswerSchema = z.object({ answer: z.string(), model: z.string(), projectId: z.string().nullable(), sources: z.array(z.object({ id: z.string(), name: z.string(), filename: z.string(), versionId: z.string() })), skillRefs: z.array(assistantSkillSchema).optional(), activity: z.array(z.object({ name: z.string(), status: z.enum(['completed', 'denied', 'failed']) })), requestIds: z.array(z.string()) })
@@ -98,7 +107,7 @@ export class ServerConnectionClient {
         headers: { Authorization: 'Bearer ' + connection.proof, 'X-Device-Id': connection.deviceId, 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body)
       })
-    } catch { throw new ServerConnectionError(0, 'RESULT_UNKNOWN', path === 'member/assistant/answer' || path.includes('/requests') ? '请求结果未知，请勿自动重发。' : '连接中断，请先刷新原设备状态。') }
+    } catch { throw new ServerConnectionError(0, 'RESULT_UNKNOWN', path === 'member/assistant/answer' || path.includes('/requests') || path.endsWith('/revise-text') ? '请求结果未知，请勿自动重发。' : '连接中断，请先刷新原设备状态。') }
     if (response.redirected) throw new ServerConnectionError(0, 'REDIRECT', 'Server 地址发生重定向，请重新确认。')
     if (!response.ok) {
       const error = await response.json().catch(() => null) as { code?: unknown; message?: unknown } | null
@@ -112,7 +121,7 @@ export class ServerConnectionClient {
         PAIRING_INVALID: '接入码无效、已过期或已使用，请先刷新原设备状态。',
         PAIRING_IDENTITY_MISMATCH: '请使用发起配对的成员账号。'
       }
-      throw new ServerConnectionError(response.status, code, Object.hasOwn(messages, code) ? messages[code] : (path.startsWith('member/assistant') || path.startsWith('member/conversations')) && typeof error?.message === 'string' ? error.message : 'Server 返回 ' + response.status + '，请检查接入状态。')
+      throw new ServerConnectionError(response.status, code, Object.hasOwn(messages, code) ? messages[code] : (path.startsWith('member/assistant') || path.startsWith('member/conversations') || path.startsWith('member/resources') || path.startsWith('member/projects')) && typeof error?.message === 'string' ? error.message : 'Server 返回 ' + response.status + '，请检查接入状态。')
     }
     try { return await response.json() as unknown } catch { throw new ServerConnectionError(0, 'INVALID_RESPONSE', 'Server 返回无法识别的结果，请刷新设备状态。') }
   }
@@ -170,6 +179,80 @@ export class ServerConnectionClient {
     })
   }
 
+  private resourcePath(projectId: string | null, id: string) {
+    return (projectId === null ? 'member/resources/' : 'member/projects/' + encodeURIComponent(projectId) + '/resources/') + encodeURIComponent(id)
+  }
+  resourceDetails(projectId: string | null, id: string): Promise<ServerResourceDetail> {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      const detail = resourceDetailsSchema.parse(await this.request(connection, this.resourcePath(projectId,id) + '/details'))
+      if (detail.resource.id !== id) throw new Error('Server 资料身份不匹配。')
+      return detail
+    })
+  }
+  resourcePreview(projectId: string | null, id: string, versionId: string): Promise<ServerResourcePreview> {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      const result = resourcePreviewSchema.parse(await this.request(connection, this.resourcePath(projectId,id) + '/preview?version=' + encodeURIComponent(versionId)))
+      if (result.resourceId !== id || result.versionId !== versionId) throw new Error('Server 预览版本不匹配。')
+      return result
+    })
+  }
+  resourceBytes(projectId: string | null, id: string, version: ServerResourceVersion, digest: (bytes: Uint8Array) => Promise<string>): Promise<Uint8Array> {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      const controller = new AbortController()
+      const timeout = setTimeout(() => controller.abort(),60_000)
+      try {
+        const response = await this.fetcher(connection.endpoint + '/api/v1/device-sharing/' + this.resourcePath(projectId,id) + '/content?version=' + encodeURIComponent(version.id), { redirect: 'error', signal: controller.signal, headers: { Authorization: 'Bearer ' + connection.proof, 'X-Device-Id': connection.deviceId } })
+        if (!response.ok || response.redirected) throw new ServerConnectionError(response.status, 'RESOURCE_DOWNLOAD_FAILED', '资料获取失败，请核对下载权限。')
+        if (response.headers.get('x-resource-version') !== version.id || response.headers.get('x-content-sha256') !== version.sha256) throw new Error('Server 文件版本或校验值不匹配。')
+        const reader = response.body?.getReader()
+        if (!reader) throw new Error('Server 未返回文件。')
+        const bytes = new Uint8Array(version.size)
+        let offset = 0
+        try {
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (offset + value.byteLength > bytes.length) throw new Error('文件大小与版本不匹配。')
+            bytes.set(value, offset); offset += value.byteLength
+          }
+        } finally { await reader.cancel().catch(() => undefined) }
+        if (offset !== bytes.length || await digest(bytes) !== version.sha256) throw new Error('文件内容校验失败。')
+        return bytes
+      } finally { clearTimeout(timeout) }
+    })
+  }
+  async pendingResourceRevision() { return (await this.stored())?.pendingRevision }
+  reviseResource(projectId: string | null, id: string, baseVersionId: string, operationId: string, value: string, sha256: string) {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      const pending = pendingRevisionSchema.parse({ projectId, resourceId: id, operationId, baseVersionId, sha256 })
+      if (connection.pendingRevision) throw new Error('请先核对原文稿修改结果。')
+      await this.storage.save({ ...connection, pendingRevision: pending })
+      try {
+        const receipt = revisionReceiptSchema.parse(await this.request(connection, this.resourcePath(projectId,id) + '/revise-text', { operationId, baseVersionId, text: value }))
+        if (receipt.id !== operationId || receipt.resourceId !== id || receipt.sha256 !== sha256) throw new Error('保存回执不匹配，请核对原版本。')
+        await this.storage.save({ ...connection, pendingRevision: undefined })
+        return receipt
+      } catch (error) {
+        if (error instanceof ServerConnectionError && error.status > 0 && error.status < 500) await this.storage.save({ ...connection, pendingRevision: undefined })
+        throw error
+      }
+    })
+  }
+  resolveResourceRevision() {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection(), pending = connection.pendingRevision
+      if (!pending) return undefined
+      const path = this.resourcePath(pending.projectId,pending.resourceId)
+      const result = revisionReceiptSchema.parse(await this.request(connection, path + '/revision-receipt?operationId=' + encodeURIComponent(pending.operationId)))
+      if (result.id !== pending.operationId || result.resourceId !== pending.resourceId || result.sha256 !== pending.sha256) throw new Error('原文稿版本尚未核对。')
+      await this.storage.save({ ...connection, pendingRevision: undefined })
+      return result
+    })
+  }
   private async readAssistantCatalog(connection: ServerConnection, projectId: string | null) {
     const path = 'member/assistant' + (projectId === null ? '' : '?projectId=' + encodeURIComponent(projectId))
     return assistantCatalogSchema.parse(await this.request(connection, path))
