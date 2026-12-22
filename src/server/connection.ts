@@ -4,7 +4,7 @@ const memberSchema = z.object({ id: z.string().min(1), username: z.string().min(
 const pendingConversationSchema = z.object({ id: z.string().uuid(), requestId: z.string().uuid().optional(), projectId: z.string().nullable() })
 const connectionSchema = z.object({
   endpoint: z.string(), deviceId: z.string().uuid(), proof: z.string().regex(/^[a-f0-9]{64}$/),
-  username: z.string().min(1), memberId: z.string().min(1).optional(), pendingConversations: z.array(pendingConversationSchema).optional()
+  username: z.string().min(1), memberId: z.string().min(1).optional(), pendingConversations: z.array(pendingConversationSchema).optional(), preferredModel: z.string().min(1).max(200).optional()
 }).strict()
 const statusSchema = z.object({
   id: z.string(), authenticationMode: z.literal('account'), member: memberSchema,
@@ -169,11 +169,27 @@ export class ServerConnectionClient {
     })
   }
 
+  private async readAssistantCatalog(connection: ServerConnection, projectId: string | null) {
+    const path = 'member/assistant' + (projectId === null ? '' : '?projectId=' + encodeURIComponent(projectId))
+    return assistantCatalogSchema.parse(await this.request(connection, path))
+  }
+
   assistantCatalog(projectId: string | null): Promise<ServerAssistantCatalog> {
+    return this.serialize(async () => this.readAssistantCatalog(await this.readyConnection(), projectId))
+  }
+
+  async preferredModel() {
+    return (await this.stored())?.preferredModel
+  }
+
+  setPreferredModel(projectId: string | null, model: string | undefined) {
     return this.serialize(async () => {
       const connection = await this.readyConnection()
-      const path = 'member/assistant' + (projectId === null ? '' : '?projectId=' + encodeURIComponent(projectId))
-      return assistantCatalogSchema.parse(await this.request(connection, path))
+      if (model) {
+        const catalog = await this.readAssistantCatalog(connection, projectId)
+        if (!catalog.models.some(option => option.alias === model && option.available)) throw new Error('所选模型未获当前授权或不可用。')
+      }
+      await this.storage.save({ ...connection, preferredModel: model })
     })
   }
 

@@ -40,9 +40,10 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
     finally { inFlight.current = false; if (active.current) setBusy(false) }
   }
   const refresh = () => run(async () => {
-    const [next, rows, pending] = await Promise.all([client.assistantCatalog(projectId), client.conversations(projectId), client.pendingConversation(projectId)])
+    const [next, rows, pending, preferred] = await Promise.all([client.assistantCatalog(projectId), client.conversations(projectId), client.pendingConversation(projectId), client.preferredModel()])
     if (!active.current) return
     setCatalog(next); setConversations(rows)
+    setModel(next.models.some(option => option.alias === preferred && option.available) ? preferred : undefined)
     setMessage(next.defaultModel ? '已准备好' : issueLabels[next.modelIssue ?? ''] ?? '当前没有可用模型。')
     const id = pending?.id ?? selected.current ?? rows[0]?.id
     setUncertain(pending ?? null)
@@ -68,6 +69,13 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
     return () => { stopped = true; clearInterval(timer) }
   }, [running?.requestId, detail?.id])
 
+  const chooseModel = async (choice: string | undefined) => {
+    if (inFlight.current) return
+    await run(async () => {
+      await client.setPreferredModel(projectId, choice)
+      if (active.current) setModel(choice)
+    })
+  }
   const choose = (id: string) => run(async () => { if (uncertain) return; selected.current = id; setDetail(null); setUncertain(null); setPrompt(''); await loadDetail(id) })
   const create = () => run(async () => {
     const id = Crypto.randomUUID()
@@ -129,9 +137,10 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
       {running && <Pressable accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void run(async () => { await client.cancelConversationRequest(detail.id, running.requestId); await loadDetail(detail.id) })}><Text>取消当前请求</Text></Pressable>}
       {catalog?.defaultModel && <>
         <Text style={styles.text}>默认模型 · {catalog.defaultModel}</Text>
+        <Text style={styles.text}>本设备模型偏好 · {model ?? '自动选择'}</Text>
         <Text style={styles.text}>可用工具 · {catalog.tools.map(tool => (tool.label ?? toolLabels[tool.name] ?? tool.name) + (tool.action === 'read' ? '（读取）' : tool.action === 'write' ? '（写入）' : '（执行）')).join('、')}</Text>
-        <Pressable accessibilityRole="button" disabled={disabled || busy || !!running} accessibilityState={{ selected: model === undefined }} style={styles.secondary} onPress={() => setModel(undefined)}><Text>自动选择</Text></Pressable>
-        {catalog.models.map(option => <Pressable key={option.alias} accessibilityRole="button" disabled={disabled || busy || !!running || !option.available} accessibilityState={{ selected: model === option.alias }} style={styles.secondary} onPress={() => setModel(option.alias)}><Text>{option.name}{!option.available ? '（不可用）' : model === option.alias ? ' ✓' : ''}</Text></Pressable>)}
+        <Pressable accessibilityRole="button" disabled={disabled || busy || !!running} accessibilityState={{ selected: model === undefined }} style={styles.secondary} onPress={() => void chooseModel(undefined)}><Text>自动选择</Text></Pressable>
+        {catalog.models.map(option => <Pressable key={option.alias} accessibilityRole="button" disabled={disabled || busy || !!running || !option.available} accessibilityState={{ selected: model === option.alias }} style={styles.secondary} onPress={() => void chooseModel(option.alias)}><Text>{option.name}{!option.available ? '（不可用）' : model === option.alias ? ' ✓' : ''}</Text></Pressable>)}
         <TextInput accessibilityLabel="向组织助手提问" multiline value={prompt} maxLength={8000} editable={!disabled && !busy && !running && !uncertain} onChangeText={setPrompt} placeholder="向组织助手提问" style={styles.input}/>
         <Pressable accessibilityRole="button" disabled={disabled || busy || !!running || !!uncertain || !prompt.trim()} style={styles.button} onPress={() => void send()}><Text style={styles.buttonText}>发送给组织助手</Text></Pressable>
       </>}

@@ -144,3 +144,27 @@ test('remembers an original pending shared request through app reopen and isolat
   await reopened.clearPendingConversation(id, requestId)
   assert.equal(await reopened.pendingConversation(null), undefined)
 })
+
+
+test('remembers a member device model preference and refuses unavailable selections on refresh', async () => {
+  let saved: ServerConnection | null = { endpoint, deviceId, proof: device.proof, username: member.username, memberId: member.id }
+  let available = true
+  const storage = { load: async () => saved, save: async (connection: ServerConnection) => { saved = structuredClone(connection) } }
+  const transport: typeof fetch = async input => {
+    const path = String(input).split('/api/v1/device-sharing/')[1]
+    if (path === 'status') return Response.json(status('approved'))
+    if (path === 'member/session') return Response.json({ authenticated: true, deviceId, member })
+    assert.equal(path, 'member/assistant?projectId=project-a')
+    return Response.json({ models: [{ alias: 'configured', name: 'Configured', available: true }, { alias: 'alternate', name: 'Alternate', available }], defaultModel: 'configured', modelIssue: null, tools: [] })
+  }
+  const client = new ServerConnectionClient(storage, async () => device, transport)
+  assert.equal(await client.preferredModel(), undefined)
+  await client.setPreferredModel('project-a', 'alternate')
+  const reopened = new ServerConnectionClient(storage, async () => device, transport)
+  assert.equal(await reopened.preferredModel(), 'alternate')
+  available = false
+  await assert.rejects(reopened.setPreferredModel('project-a', 'alternate'), /未获当前授权/)
+  assert.equal((await reopened.assistantCatalog('project-a')).defaultModel, 'configured')
+  await reopened.setPreferredModel('project-a', undefined)
+  assert.equal(await reopened.preferredModel(), undefined)
+})
