@@ -82,7 +82,7 @@ const assistantCatalogSchema = z.object({ models: z.array(z.object({ alias: z.st
 const assistantAnswerSchema = z.object({ answer: z.string(), model: z.string(), projectId: z.string().nullable(), sources: z.array(z.object({ id: z.string(), name: z.string(), filename: z.string(), versionId: z.string(), sha256: z.string().optional() })), skillRefs: z.array(assistantSkillSchema).optional(), noteRefs:z.array(selectedNoteSchema).optional(),materialRefs:z.array(requestMaterialRefSchema).optional(), activity: z.array(z.object({ name: z.string(), status: z.enum(['completed', 'denied', 'failed']) })), requestIds: z.array(z.string()) })
 const conversationSummarySchema = z.object({ id: z.string().uuid(), projectId: z.string().nullable(), title: z.string(), createdAt: z.string(), updatedAt: z.string(), revision: z.number().int().nonnegative() })
 const turnStateSchema = z.enum(['running', 'completed', 'failed', 'cancelled', 'unknown'])
-const conversationDetailSchema = conversationSummarySchema.extend({ workspaceReads:z.array(workspaceReadSchema).optional(),tasks:z.array(taskSchema).optional(), turns: z.array(z.object({ requestId: z.string().uuid(),taskId:z.string().uuid().optional(), prompt: z.string(), model: z.string().optional(), selectedSources: z.array(selectedSourceSchema).optional(), selectedNotes:z.array(selectedNoteSchema).optional(),materials:z.array(requestMaterialRefSchema).optional(), state: turnStateSchema, createdAt: z.string(), updatedAt: z.string(), result: assistantAnswerSchema.nullable(), error: z.string().nullable() })) })
+const conversationDetailSchema = conversationSummarySchema.extend({ workspaceReads:z.array(workspaceReadSchema).optional(),tasks:z.array(taskSchema).optional(), turns: z.array(z.object({ requestId: z.string().uuid(),taskId:z.string().uuid().optional(),taskRunId:z.string().uuid().optional(),taskContinuation:z.boolean().optional(), prompt: z.string(), model: z.string().optional(), selectedSources: z.array(selectedSourceSchema).optional(), selectedNotes:z.array(selectedNoteSchema).optional(),materials:z.array(requestMaterialRefSchema).optional(), state: turnStateSchema, createdAt: z.string(), updatedAt: z.string(), result: assistantAnswerSchema.nullable(), error: z.string().nullable() })) })
 const requestReceiptSchema = z.object({ requestId: z.string().uuid(), state: turnStateSchema, revision: z.number().optional() })
 export type ServerConversation = z.infer<typeof conversationSummarySchema>
 export type ServerConversationDetail = z.infer<typeof conversationDetailSchema>
@@ -629,7 +629,7 @@ export class ServerConnectionClient {
       return row
     })
   }
-  startConversationRequest(id: string, input: { requestId: string; revision: number; prompt: string; model?: string; selectedSources?: SelectedServerSource[]; selectedNotes?: SelectedServerNote[]; materials?:CurrentRequestMaterial[];task?:{id:string;title:string} }) {
+  startConversationRequest(id: string, input: { requestId: string; revision: number; prompt: string; model?: string; selectedSources?: SelectedServerSource[]; selectedNotes?: SelectedServerNote[]; materials?:CurrentRequestMaterial[];task?:{id:string;title:string;continue?:true} }) {
     return this.serialize(async () => {
       const connection = await this.readyConnection()
       const row = requestReceiptSchema.parse(await this.request(connection, 'member/conversations/' + encodeURIComponent(id) + '/requests', input))
@@ -652,9 +652,9 @@ export class ServerConnectionClient {
       return row
     })
   }
-  acceptTaskArtifact(conversationId:string,taskId:string,projectId:string|null) {
+  acceptTaskArtifact(conversationId:string,taskId:string,projectId:string|null,requestId?:string) {
     return this.serialize(async()=>{
-      const connection=await this.readyConnection(),row=taskSchema.parse(await this.request(connection,'member/conversations/'+encodeURIComponent(conversationId)+'/tasks/'+encodeURIComponent(taskId)+'/accept-artifact',{},60_000))
+      const connection=await this.readyConnection(),row=taskSchema.parse(await this.request(connection,'member/conversations/'+encodeURIComponent(conversationId)+'/tasks/'+encodeURIComponent(taskId)+'/accept-artifact',requestId?{requestId}:{},60_000))
       if(row.id!==taskId||row.conversationId!==conversationId||row.projectId!==projectId)throw new Error('原任务身份不匹配。')
       return row
     })

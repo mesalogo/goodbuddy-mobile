@@ -25,6 +25,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
   const [model, setModel] = useState<string | undefined>()
   const [prompt, setPrompt] = useState('')
   const [taskTitle,setTaskTitle]=useState('')
+  const [supplement,setSupplement]=useState<{taskId:string;text:string}|null>(null)
   const [attention,setAttention]=useState<TaskAttention[]>([])
   const [sourceRows, setSourceRows] = useState<ServerResource[] | null>(null)
   const [selectedSources, setSelectedSources] = useState<(SelectedServerSource & {name:string; filename:string})[]>([])
@@ -99,9 +100,9 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
       if (active.current) setModel(choice)
     })
   }
-  const choose = (id: string) => run(async () => { if (uncertain) return; setAttention(visibleAttention); selected.current = id; setDetail(null); setCapture(null); setNoteLinks([]); setUncertain(null); setPrompt(''); setTaskTitle(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); await loadDetail(id) })
+  const choose = (id: string) => run(async () => { if (uncertain) return; setAttention(visibleAttention); setSupplement(null); selected.current = id; setDetail(null); setCapture(null); setNoteLinks([]); setUncertain(null); setSupplement(null); setPrompt(''); setTaskTitle(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); await loadDetail(id) })
   const create = () => run(async () => {
-    setAttention(visibleAttention)
+    setAttention(visibleAttention); setSupplement(null)
     const id = Crypto.randomUUID()
     selected.current = id; setUncertain({ id }); setDetail(null); setCapture(null); setNoteLinks([])
     await client.rememberConversation(projectId, id)
@@ -112,18 +113,24 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
     if (!active.current) return
     setUncertain(null); setTitle(''); setPrompt(''); setTaskTitle(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); setConversations(rows => [row, ...rows]); await loadDetail(id)
   })
-  const send = (asTask=false) => run(async () => {
-    if (!detail || running || uncertain || !prompt.trim()) return
+  const send = (asTask=false, continuationId?:string) => run(async () => {
+    const text=continuationId ? supplement?.taskId===continuationId ? supplement.text.trim() : '' : prompt.trim()
+    if (!detail || running || uncertain || !text) return
     const requestId = Crypto.randomUUID(), id = detail.id
-    const task=asTask?{id:Crypto.randomUUID(),title:taskTitle.trim()}:undefined
+    const existing=detail.tasks?.find(task=>task.id===continuationId)
+    const previous=existing&&detail.turns.find(turn=>turn.requestId===existing.requestId)
+    if(continuationId&&(!existing||existing.status!=='waiting_approval'||!previous?.result||previous.materials?.length))return
+    const task=existing?{id:existing.id,title:existing.title,continue:true as const}:asTask?{id:Crypto.randomUUID(),title:taskTitle.trim()}:undefined
     if(asTask&&!task?.title)return
     setUncertain({ id, requestId }); setMessage('正在提交请求…')
     await client.rememberConversation(projectId, id, requestId)
     try {
-      await client.startConversationRequest(id, { requestId, revision: detail.revision, prompt: prompt.trim(), ...(model ? { model } : {}), ...(selectedSources.length ? { selectedSources: selectedSources.map(({resourceId,versionId,sha256}) => ({resourceId,versionId,sha256})) } : {}), ...(selectedNotes.length ? {selectedNotes:selectedNotes.map(({noteId,entryId,revision})=>({noteId,entryId,revision}))} : {}),...(materials.length?{materials}:{}),...(task?{task}:{}) })
+      await client.startConversationRequest(id, { requestId, revision: detail.revision, prompt: text, ...(previous ? {model:previous.model,selectedSources:previous.selectedSources,selectedNotes:previous.selectedNotes} : { ...(model ? { model } : {}), ...(selectedSources.length ? { selectedSources: selectedSources.map(({resourceId,versionId,sha256}) => ({resourceId,versionId,sha256})) } : {}), ...(selectedNotes.length ? {selectedNotes:selectedNotes.map(({noteId,entryId,revision})=>({noteId,entryId,revision}))} : {}),...(materials.length?{materials}:{}) }),...(task?{task}:{}) })
       await client.clearPendingConversation(id, requestId)
       if (!active.current) return
-      setPrompt(''); setTaskTitle(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); setUncertain(null); await loadDetail(id)
+      if(existing)setSupplement(null)
+      else {setPrompt(''); setTaskTitle(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([])}
+      setUncertain(null); await loadDetail(id)
     } catch (error) {
       if (error instanceof ServerConnectionError && error.status > 0 && error.status < 500) { await client.clearPendingConversation(id, requestId); setUncertain(null) }
       throw error
@@ -172,7 +179,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
       setMessage('Server 尚未找到原请求，请继续核对。'); return
     }
     await client.clearPendingConversation(id, uncertain.requestId)
-    setUncertain(null); setPrompt(''); setTaskTitle(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); setConversations(await client.conversations(projectId))
+    setUncertain(null); setSupplement(null); setPrompt(''); setTaskTitle(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); setConversations(await client.conversations(projectId))
   })
   return <View style={styles.panel}>
     <Text style={styles.title}>{scopeName} · 智能助手</Text>
@@ -207,7 +214,11 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
       </View>)}
       {detail.tasks?.map(task=><View key={task.id} style={styles.result}><Text style={styles.title}>{task.title}</Text><Text selectable>{task.instructions}</Text><Text>Server任务 · {task.status} · {task.error??''}</Text>
         {(task.status==='running'||task.status==='waiting_approval')&&<Pressable accessibilityRole="button" disabled={disabled||busy} style={styles.secondary} onPress={()=>void run(async()=>{await client.cancelTask(detail.id,task.id,projectId);await loadDetail(detail.id)})}><Text>取消任务</Text></Pressable>}
-        {(task.status==='waiting_approval'||task.status==='interrupted')&&detail.turns.some(turn=>turn.taskId===task.id&&turn.result)&&<Pressable accessibilityRole="button" disabled={disabled||busy} style={styles.secondary} onPress={()=>void run(async()=>{await client.acceptTaskArtifact(detail.id,task.id,projectId);await loadDetail(detail.id)})}><Text>确认接收任务正式文稿</Text></Pressable>}
+        {task.status==='waiting_approval'&&detail.turns.some(turn=>turn.requestId===task.requestId&&turn.result&&!turn.materials?.length)&&<>
+          <TextInput accessibilityLabel={'补充任务要求 '+task.title} placeholder="补充要求，继续原任务" value={supplement?.taskId===task.id?supplement.text:''} multiline maxLength={8000} editable={!disabled&&!busy&&!running&&!uncertain} onChangeText={text=>setSupplement({taskId:task.id,text})} style={styles.input}/>
+          <Pressable accessibilityRole="button" disabled={disabled||busy||!!running||!!uncertain||supplement?.taskId!==task.id||!supplement.text.trim()} style={styles.secondary} onPress={()=>void send(false,task.id)}><Text>补充并继续原任务</Text></Pressable>
+        </>}
+        {(task.status==='waiting_approval'||task.status==='interrupted')&&detail.turns.some(turn=>turn.requestId===task.requestId&&turn.result)&&<Pressable accessibilityRole="button" disabled={disabled||busy} style={styles.secondary} onPress={()=>void run(async()=>{await client.acceptTaskArtifact(detail.id,task.id,projectId,task.requestId);await loadDetail(detail.id)})}><Text>确认接收任务正式文稿</Text></Pressable>}
         {task.artifact&&<View style={styles.result}><Text selectable>{task.artifact.filename} · {task.artifact.versionId} · {task.artifact.sha256}</Text><Pressable accessibilityRole="button" disabled={disabled||busy} style={styles.secondary} onPress={()=>void run(async()=>{const artifact=task.artifact!;const bytes=await client.resourceBytes(projectId,artifact.resourceId,{id:artifact.versionId,filename:artifact.filename,size:artifact.size,sha256:artifact.sha256,createdAt:''},nativeMaterialFiles.digest);if(active.current)setMessage(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes))})}><Text>读取任务成果原版本</Text></Pressable></View>}
       </View>)}
       {detail.workspaceReads?.map(read=><View key={read.requestId} style={styles.result}><Text selectable>工作区 {read.workspace.name} · {read.relativePath} · {read.digest}</Text><Text selectable>{read.content}</Text><Text selectable>读取请求 {read.requestId}</Text></View>)}
