@@ -1,0 +1,70 @@
+import { useEffect, useRef, useState } from 'react'
+import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
+import * as Crypto from 'expo-crypto'
+import { nativeServerConnection as client } from './native-connection'
+import type { PendingNote, ServerNote, ServerNoteDetail } from './connection'
+
+type NoteDraft = {noteId:string | null;title:string;text:string}
+
+export function NotePanel({ projectId, scopeName, disabled, drafts, draftKey }: { projectId: string | null; scopeName: string; disabled: boolean; drafts: Map<string,NoteDraft>; draftKey:string }) {
+  const [rows, setRows] = useState<ServerNote[]>([])
+  const [note, setNote] = useState<ServerNoteDetail | null>(null)
+  const [selectedId, setSelectedId] = useState<string | null>(() => drafts.get(draftKey)?.noteId ?? null)
+  const [query, setQuery] = useState('')
+  const [title, setTitle] = useState(() => drafts.get(draftKey)?.title ?? '')
+  const [draft, setDraft] = useState(() => drafts.get(draftKey)?.text ?? '')
+  const [pending, setPending] = useState<PendingNote | undefined>()
+  const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState('')
+  const active = useRef(true), inFlight = useRef(false)
+  useEffect(() => {
+    active.current = true
+    void client.pendingNote().then(value => {
+      if (!active.current) return
+      setPending(value)
+      if (!value || value.projectId !== projectId) return
+      if (value.kind === 'append') { setSelectedId(value.noteId); setDraft(value.plainText) }
+      else setTitle(value.title)
+    }).catch(error => { if (active.current) setNotice(error instanceof Error ? error.message : '无法读取待核对笔记。') })
+    return () => { active.current = false }
+  }, [])
+  useEffect(() => { drafts.set(draftKey,{noteId:selectedId,title,text:draft}) }, [drafts,draftKey,selectedId,title,draft])
+  const run = async (action: () => Promise<void>) => {
+    if (inFlight.current) return
+    inFlight.current = true; setBusy(true); setNotice('')
+    try { await action() }
+    catch (error) { if (active.current) { setNotice(error instanceof Error ? error.message : '笔记操作失败。'); setPending(await client.pendingNote().catch(() => pending)); setNote(null); setRows([]) } }
+    finally { inFlight.current = false; if (active.current) setBusy(false) }
+  }
+  const refresh = async () => {
+    const list = await client.notes(projectId,query)
+    if (active.current) setRows(list)
+  }
+  const accept = async (operation: PendingNote) => {
+    const value = await client.saveNote(operation)
+    if (active.current) { setPending(undefined); setNote(value); setSelectedId(value.id); if (operation.kind === 'create') setTitle(''); else setDraft(''); setNotice('已保存笔记 · revision '+value.revision); await refresh() }
+  }
+  const locked = disabled || busy
+  return <View style={styles.panel}>
+    <Text style={styles.heading}>魔法笔记 · {scopeName}</Text>
+    <TextInput accessibilityLabel="搜索笔记" style={styles.input} placeholder="搜索名称或记录" maxLength={200} value={query} onChangeText={setQuery}/>
+    <Pressable accessibilityRole="button" disabled={locked} style={styles.row} onPress={() => void run(refresh)}><Text>查找 Server 笔记</Text></Pressable>
+    {rows.map(row => <Pressable key={row.id} accessibilityRole="button" disabled={locked || (!!draft && selectedId !== row.id)} style={styles.row} onPress={() => void run(async () => { const value = await client.note(projectId,row.id); if (active.current) { setNote(value); setSelectedId(value.id) } })}><Text>{row.title} · {row.entryCount} 条 · v{row.revision}</Text><Text>{row.preview}</Text></Pressable>)}
+    <TextInput accessibilityLabel="新笔记名称" style={styles.input} placeholder="新笔记名称" maxLength={120} value={title} onChangeText={setTitle} editable={!locked && !pending}/>
+    <Pressable accessibilityRole="button" disabled={locked || !!pending || !!draft || !title.trim()} style={styles.row} onPress={() => void run(() => accept({kind:'create',projectId,noteId:Crypto.randomUUID(),title:title.trim()}))}><Text>新建 Server 笔记</Text></Pressable>
+    {!note && !!draft && <Text>原笔记尚有未提交记录，重新读取后可继续保存。</Text>}
+    {pending && <View style={styles.panel}><Text>有待核对的原笔记操作{pending.projectId !== projectId ? '（另一空间）' : ''}</Text>
+      <Pressable accessibilityRole="button" disabled={locked} style={styles.row} onPress={() => void run(async () => { const value = await client.resolveNote(); if (active.current) { setPending(undefined); if (value?.projectId === projectId) { setNote(value); setSelectedId(value.id); setDraft(''); setTitle(''); await refresh() } setNotice('原笔记操作已核对。') } })}><Text>核对原保存</Text></Pressable>
+      {pending.projectId === projectId && <Pressable accessibilityRole="button" disabled={locked} style={styles.row} onPress={() => void run(() => accept(pending))}><Text>按原身份接续保存</Text></Pressable>}
+    </View>}
+    {!note && selectedId && <Pressable accessibilityRole="button" disabled={locked} style={styles.row} onPress={() => void run(async () => { const value = await client.note(projectId,selectedId); if (active.current) setNote(value) })}><Text>重新读取原笔记{draft ? '并保留待提交记录' : ''}</Text></Pressable>}
+    {note && <View style={styles.panel}><Text style={styles.heading}>{note.title}</Text><Text>revision {note.revision}</Text>
+      {note.entries.map(entry => <View key={entry.id} style={styles.entry}><Text selectable>{entry.plainText}</Text><Text>{entry.createdAt}</Text></View>)}
+      <TextInput accessibilityLabel="追加笔记记录" style={styles.input} multiline maxLength={4000} placeholder="记录现场思考、链接或文字" value={draft} onChangeText={setDraft} editable={!locked && !pending}/>
+      <Pressable accessibilityRole="button" disabled={locked || !!pending || !draft.trim()} style={styles.row} onPress={() => void run(() => accept({kind:'append',projectId,noteId:note.id,entryId:Crypto.randomUUID(),revision:note.revision,plainText:draft.trim()}))}><Text>追加到 Server 笔记</Text></Pressable>
+      <Pressable accessibilityRole="button" disabled={locked} style={styles.row} onPress={() => void run(async () => { const value = await client.note(projectId,note.id); if (active.current) setNote(value) })}><Text>刷新原笔记版本</Text></Pressable>
+    </View>}
+    {!!notice && <Text accessibilityLiveRegion="polite">{notice}</Text>}
+  </View>
+}
+const styles = StyleSheet.create({ panel:{gap:8,paddingTop:8}, heading:{fontSize:16,fontWeight:'600',color:'#15212b'}, input:{minHeight:44,borderColor:'#c8d1da',borderWidth:1,borderRadius:8,padding:10}, row:{minHeight:44,backgroundColor:'#edf2f6',padding:10,borderRadius:8,justifyContent:'center'}, entry:{padding:10,backgroundColor:'#f6f8fa',gap:6} })

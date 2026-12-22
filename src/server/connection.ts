@@ -8,9 +8,21 @@ const receiveReceiptSchema = z.object({ resourceId: z.string().uuid(), projectId
 const selectedSourceSchema = z.object({ resourceId: z.string(), versionId: z.string(), sha256: z.string().regex(/^[a-f0-9]{64}$/) })
 export type SelectedServerSource = z.infer<typeof selectedSourceSchema>
 export type PendingResourceReceive = z.infer<typeof pendingReceiveSchema>
+const noteScopeSchema = z.string().uuid().nullable()
+const noteIdSchema = z.string().uuid()
+const noteEntrySchema = z.object({ id:noteIdSchema,noteId:noteIdSchema,authorId:z.string(),plainText:z.string(),revision:z.number().int().positive(),createdAt:z.string(),updatedAt:z.string() })
+const noteSummarySchema = z.object({ id:noteIdSchema,ownerId:z.string(),projectId:noteScopeSchema,title:z.string(),revision:z.number().int().nonnegative(),createdAt:z.string(),updatedAt:z.string(),preview:z.string(),entryCount:z.number().int().nonnegative() })
+const noteDetailSchema = noteSummarySchema.extend({ entries:z.array(noteEntrySchema) })
+const pendingNoteSchema = z.discriminatedUnion('kind',[
+  z.object({kind:z.literal('create'),projectId:noteScopeSchema,noteId:noteIdSchema,title:z.string().min(1).max(120)}),
+  z.object({kind:z.literal('append'),projectId:noteScopeSchema,noteId:noteIdSchema,entryId:noteIdSchema,revision:z.number().int().nonnegative(),plainText:z.string().min(1).max(4000)})
+])
+export type ServerNote = z.infer<typeof noteSummarySchema>
+export type ServerNoteDetail = z.infer<typeof noteDetailSchema>
+export type PendingNote = z.infer<typeof pendingNoteSchema>
 const connectionSchema = z.object({
   endpoint: z.string(), deviceId: z.string().uuid(), proof: z.string().regex(/^[a-f0-9]{64}$/),
-  username: z.string().min(1), memberId: z.string().min(1).optional(), pendingConversations: z.array(pendingConversationSchema).optional(), preferredModel: z.string().min(1).max(200).optional(), pendingRevision: pendingRevisionSchema.optional(), pendingReceive: pendingReceiveSchema.optional()
+  username: z.string().min(1), memberId: z.string().min(1).optional(), pendingConversations: z.array(pendingConversationSchema).optional(), preferredModel: z.string().min(1).max(200).optional(), pendingRevision: pendingRevisionSchema.optional(), pendingReceive: pendingReceiveSchema.optional(), pendingNote: pendingNoteSchema.optional()
 }).strict()
 const statusSchema = z.object({
   id: z.string(), authenticationMode: z.literal('account'), member: memberSchema,
@@ -130,7 +142,7 @@ export class ServerConnectionClient {
         PAIRING_INVALID: '接入码无效、已过期或已使用，请先刷新原设备状态。',
         PAIRING_IDENTITY_MISMATCH: '请使用发起配对的成员账号。'
       }
-      throw new ServerConnectionError(response.status, code, Object.hasOwn(messages, code) ? messages[code] : (path.startsWith('member/assistant') || path.startsWith('member/conversations') || path.startsWith('member/resources') || path.startsWith('member/projects') || path.startsWith('member/office')) && typeof error?.message === 'string' ? error.message : 'Server 返回 ' + response.status + '，请检查接入状态。')
+      throw new ServerConnectionError(response.status, code, Object.hasOwn(messages, code) ? messages[code] : (path.startsWith('member/assistant') || path.startsWith('member/conversations') || path.startsWith('member/resources') || path.startsWith('member/projects') || path.startsWith('member/office') || path.startsWith('member/notes')) && typeof error?.message === 'string' ? error.message : 'Server 返回 ' + response.status + '，请检查接入状态。')
     }
     try { return await response.json() as unknown } catch { throw new ServerConnectionError(0, 'INVALID_RESPONSE', 'Server 返回无法识别的结果，请刷新设备状态。') }
   }
@@ -412,6 +424,63 @@ export class ServerConnectionClient {
     })
   }
 
+  private notePath(projectId: string | null, tail = '', search?: string) {
+    const query = new URLSearchParams()
+    if (projectId !== null) query.set('projectId',projectId)
+    if (search) query.set('query',search)
+    return 'member/notes' + tail + (query.toString() ? '?' + query.toString() : '')
+  }
+  private checkedNote(data: unknown, projectId: string | null, noteId: string) {
+    const note = noteDetailSchema.parse(data)
+    if (note.id !== noteId || note.projectId !== projectId || note.entryCount !== note.entries.length || note.entries.some(entry => entry.noteId !== noteId)) throw new Error('Server 笔记身份或范围不匹配。')
+    return note
+  }
+  notes(projectId: string | null, query = '') {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      const rows = z.object({notes:z.array(noteSummarySchema)}).parse(await this.request(connection,this.notePath(projectId,'',query))).notes
+      if (rows.some(row => row.projectId !== projectId)) throw new Error('Server 笔记范围不匹配。')
+      return rows
+    })
+  }
+  note(projectId: string | null, noteId: string) {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      return this.checkedNote(await this.request(connection,this.notePath(projectId,'/'+encodeURIComponent(noteId))),projectId,noteId)
+    })
+  }
+  pendingNote() { return this.serialize(async () => (await this.storage.load())?.pendingNote) }
+  saveNote(input: PendingNote) {
+    return this.serialize(async () => {
+      const operation = pendingNoteSchema.parse(input), connection = await this.readyConnection()
+      if (connection.pendingNote && JSON.stringify(connection.pendingNote) !== JSON.stringify(operation)) throw new Error('请先核对原笔记操作。')
+      const saved = {...connection,pendingNote:operation}
+      await this.storage.save(saved)
+      const tail = operation.kind === 'create' ? '' : '/'+encodeURIComponent(operation.noteId)+'/entries'
+      const body = operation.kind === 'create' ? {id:operation.noteId,title:operation.title} : {id:operation.entryId,revision:operation.revision,plainText:operation.plainText}
+      try {
+        const note = this.checkedNote(await this.request(connection,this.notePath(operation.projectId,tail),body),operation.projectId,operation.noteId)
+        if (operation.kind === 'create' && note.title !== operation.title) throw new Error('原笔记名称不匹配。')
+        if (operation.kind === 'append' && !note.entries.some(entry => entry.id === operation.entryId && entry.plainText === operation.plainText)) throw new Error('原记录尚未确认。')
+        await this.storage.save({...saved,pendingNote:undefined})
+        return note
+      } catch (error) {
+        if (error instanceof ServerConnectionError && error.status >= 400 && error.status < 500 && error.status !== 408) await this.storage.save({...saved,pendingNote:undefined})
+        throw error
+      }
+    })
+  }
+  resolveNote() {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection(), operation = connection.pendingNote
+      if (!operation) return null
+      const note = this.checkedNote(await this.request(connection,this.notePath(operation.projectId,'/'+encodeURIComponent(operation.noteId))),operation.projectId,operation.noteId)
+      if (operation.kind === 'append' && !note.entries.some(entry => entry.id === operation.entryId && entry.plainText === operation.plainText)) throw new Error('Server 尚未找到原记录，请核对后按原身份接续。')
+      if (operation.kind === 'create' && note.title !== operation.title) throw new Error('原笔记名称不匹配。')
+      await this.storage.save({...connection,pendingNote:undefined})
+      return note
+    })
+  }
   conversations(projectId: string | null): Promise<ServerConversation[]> {
     return this.serialize(async () => {
       const connection = await this.readyConnection()
