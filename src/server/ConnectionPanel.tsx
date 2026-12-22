@@ -126,7 +126,7 @@ export function ConnectionPanel({captured,onCapturedDone}:{captured?:CapturedMat
       {captured && <CapturedMaterialPanel key={captured.operationId} material={captured} projectId={scope?.id ?? null} scopeName={scope?.name ?? '个人空间'} canReceive={!scope || scope.ownerId===readiness.member.id} disabled={busy} onDone={()=>{onCapturedDone?.();void browse(scope)}}/>}
       <ResourcePanel key={readiness.member.id + ":resources:" + (scope?.id ?? "personal")} projectId={scope?.id ?? null} scopeName={scope?.name ?? "个人空间"} canReceive={!scope || scope.ownerId === readiness.member.id} resources={resources} disabled={busy} onReceived={() => void browse(scope)}/>
       <NotePanel key={readiness.member.id + ':notes:' + (scope?.id ?? 'personal')} projectId={scope?.id ?? null} scopeName={scope?.name ?? '个人空间'} disabled={busy} drafts={noteDrafts.current} draftKey={readiness.member.id + ':' + (scope?.id ?? 'personal')}/>
-      <AssistantPanel key={readiness.member.id + ':' + (scope?.id ?? 'personal')} projectId={scope?.id ?? null} scopeName={scope?.name ?? '个人空间'} disabled={busy}/>
+      <AssistantPanel key={readiness.member.id + ':' + (scope?.id ?? 'personal')} projectId={scope?.id ?? null} scopeName={scope?.name ?? '个人空间'} disabled={busy} captured={captured} onCapturedDone={onCapturedDone}/>
     </View>}
   </View>
 }

@@ -1,8 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import * as Crypto from 'expo-crypto'
+import * as DocumentPicker from 'expo-document-picker'
+import { File } from 'expo-file-system'
+import { nativeMaterialFiles } from '../probe/native-material-files'
+import { safeFileName } from '../probe/local-materials'
+import type { CapturedMaterial } from './CapturedMaterialPanel'
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { nativeServerConnection as client } from './native-connection'
-import { ServerConnectionError, type ServerConversation, type ServerConversationDetail, type ServerAssistantCatalog, type SelectedServerSource, type ServerResource, type ServerNote, type NoteSourceSelection, type NoteLink, type SelectedServerNote, type ServerNoteDetail } from './connection'
+import { ServerConnectionError, type ServerConversation, type ServerConversationDetail, type ServerAssistantCatalog, type SelectedServerSource, type ServerResource, type ServerNote, type NoteSourceSelection, type NoteLink, type SelectedServerNote, type ServerNoteDetail, type CurrentRequestMaterial } from './connection'
 
 const issueLabels: Record<string, string> = {
   NO_GATEWAY_CONFIG: '管理员尚未分配模型。', NO_AVAILABLE_MODEL: '当前没有可用模型。',
@@ -12,7 +17,7 @@ const toolLabels: Record<string, string> = { list_sources: '查找资料', read_
 const activityLabels = { completed: '已完成', denied: '未获授权', failed: '失败' }
 const states = { running: 'Server 正在处理…', completed: '已收到回答', failed: '请求失败', cancelled: '已取消', unknown: '原请求结果未确认' }
 
-export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: string | null; scopeName: string; disabled: boolean }) {
+export function AssistantPanel({ projectId, scopeName, disabled, captured, onCapturedDone }: { projectId: string | null; scopeName: string; disabled: boolean; captured?:CapturedMaterial|null;onCapturedDone?:()=>void }) {
   const [catalog, setCatalog] = useState<ServerAssistantCatalog | null>(null)
   const [conversations, setConversations] = useState<ServerConversation[]>([])
   const [detail, setDetail] = useState<ServerConversationDetail | null>(null)
@@ -20,6 +25,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
   const [prompt, setPrompt] = useState('')
   const [sourceRows, setSourceRows] = useState<ServerResource[] | null>(null)
   const [selectedSources, setSelectedSources] = useState<(SelectedServerSource & {name:string; filename:string})[]>([])
+  const [materials,setMaterials] = useState<CurrentRequestMaterial[]>([])
   const [selectedNotes,setSelectedNotes] = useState<(SelectedServerNote & {title:string;preview:string})[]>([])
   const [availableNotes,setAvailableNotes] = useState<ServerNote[] | null>(null)
   const [openedNote,setOpenedNote] = useState<ServerNoteDetail | null>(null)
@@ -84,7 +90,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
       if (active.current) setModel(choice)
     })
   }
-  const choose = (id: string) => run(async () => { if (uncertain) return; selected.current = id; setDetail(null); setCapture(null); setNoteLinks([]); setUncertain(null); setPrompt(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); await loadDetail(id) })
+  const choose = (id: string) => run(async () => { if (uncertain) return; selected.current = id; setDetail(null); setCapture(null); setNoteLinks([]); setUncertain(null); setPrompt(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); await loadDetail(id) })
   const create = () => run(async () => {
     const id = Crypto.randomUUID()
     selected.current = id; setUncertain({ id }); setDetail(null); setCapture(null); setNoteLinks([])
@@ -94,7 +100,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
     catch (error) { if (error instanceof ServerConnectionError && error.status > 0 && error.status < 500) { await client.clearPendingConversation(id); setUncertain(null); selected.current = null } throw error }
     await client.clearPendingConversation(id)
     if (!active.current) return
-    setUncertain(null); setTitle(''); setPrompt(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setConversations(rows => [row, ...rows]); await loadDetail(id)
+    setUncertain(null); setTitle(''); setPrompt(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); setConversations(rows => [row, ...rows]); await loadDetail(id)
   })
   const send = () => run(async () => {
     if (!detail || running || uncertain || !prompt.trim()) return
@@ -102,10 +108,10 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
     setUncertain({ id, requestId }); setMessage('正在提交请求…')
     await client.rememberConversation(projectId, id, requestId)
     try {
-      await client.startConversationRequest(id, { requestId, revision: detail.revision, prompt: prompt.trim(), ...(model ? { model } : {}), ...(selectedSources.length ? { selectedSources: selectedSources.map(({resourceId,versionId,sha256}) => ({resourceId,versionId,sha256})) } : {}), ...(selectedNotes.length ? {selectedNotes:selectedNotes.map(({noteId,entryId,revision})=>({noteId,entryId,revision}))} : {}) })
+      await client.startConversationRequest(id, { requestId, revision: detail.revision, prompt: prompt.trim(), ...(model ? { model } : {}), ...(selectedSources.length ? { selectedSources: selectedSources.map(({resourceId,versionId,sha256}) => ({resourceId,versionId,sha256})) } : {}), ...(selectedNotes.length ? {selectedNotes:selectedNotes.map(({noteId,entryId,revision})=>({noteId,entryId,revision}))} : {}),...(materials.length?{materials}:{}) })
       await client.clearPendingConversation(id, requestId)
       if (!active.current) return
-      setPrompt(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setUncertain(null); await loadDetail(id)
+      setPrompt(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); setUncertain(null); await loadDetail(id)
     } catch (error) {
       if (error instanceof ServerConnectionError && error.status > 0 && error.status < 500) { await client.clearPendingConversation(id, requestId); setUncertain(null) }
       throw error
@@ -115,6 +121,25 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
     const entry = await client.resourceDetails(projectId,resource.id)
     if (!entry.permissions.includes('answer') || !entry.current) throw new Error('此资料未获 AI 使用权限或没有文件版本。')
     if (active.current) setSelectedSources(current => [...current.filter(ref => ref.resourceId !== resource.id), {resourceId:resource.id,versionId:entry.current!.id,sha256:entry.current!.sha256,name:entry.resource.name,filename:entry.current!.filename}].slice(0,4))
+  })
+  const pickMaterial=()=>run(async()=>{
+    const result=await DocumentPicker.getDocumentAsync({multiple:false,copyToCacheDirectory:true,type:['text/*','application/octet-stream']})
+    if(result.canceled)return
+    const asset=result.assets[0],file=new File(asset.uri)
+    if(!file.exists||!Number.isSafeInteger(file.size)||file.size<1||file.size>64_000)throw new Error('请选择不超过 64 KB 的 UTF-8 文字材料。')
+    const bytes=await file.bytes(),text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes)
+    if(!text.trim()||text.includes('\u0000')||bytes.length+materials.reduce((sum,row)=>sum+row.size,0)>64_000)throw new Error('文字不可读取或材料超过 64 KB。')
+    const mimeType=asset.mimeType?.startsWith('text/')?asset.mimeType:'text/plain'
+    if(!/^text\/[a-z0-9.+-]{1,80}$/i.test(mimeType))throw new Error('暂不支持所选文件类型。')
+    const material={id:Crypto.randomUUID(),name:safeFileName(asset.name),mimeType,size:bytes.length,sha256:await nativeMaterialFiles.digest(bytes),source:'local-file' as const,scope:'current-request' as const,text}
+    if(active.current)setMaterials(rows=>[...rows,material])
+  })
+  const selectCaptured=()=>run(async()=>{
+    if(!captured||await client.capturedReceive())throw new Error('请先接续已确认的 Server 保存。')
+    if(!captured.mimeType.startsWith('text/')||captured.bytes.length+materials.reduce((sum,row)=>sum+row.size,0)>64_000)throw new Error('当前仅支持合计不超过 64 KB 的当次文字材料。')
+    const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(captured.bytes)
+    if(!text.trim()||text.includes('\u0000')||await nativeMaterialFiles.digest(captured.bytes)!==captured.sha256)throw new Error('原材料不可读取或校验失败。')
+    if(active.current){setMaterials(rows=>[...rows,{id:captured.sourceId,name:captured.filename,mimeType:captured.mimeType,size:captured.bytes.length,sha256:captured.sha256,text,source:'local-file',scope:'current-request'}]);onCapturedDone?.()}
   })
   const chooseCapture = (source: NoteSourceSelection) => run(async () => {
     if (await client.pendingNote()) throw new Error('请先在魔法笔记核对原保存。')
@@ -135,7 +160,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
       setMessage('Server 尚未找到原请求，请继续核对。'); return
     }
     await client.clearPendingConversation(id, uncertain.requestId)
-    setUncertain(null); setPrompt(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setConversations(await client.conversations(projectId))
+    setUncertain(null); setPrompt(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); setConversations(await client.conversations(projectId))
   })
   return <View style={styles.panel}>
     <Text style={styles.title}>{scopeName} · 智能助手</Text>
@@ -150,6 +175,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
       {detail.turns.map(turn => <View key={turn.requestId} style={styles.result}>
         <Text selectable style={styles.text}>{turn.prompt}</Text>
         <Text style={styles.text}>{states[turn.state]}</Text>
+        {turn.materials?.map(ref=><Text key={ref.id} selectable style={styles.text}>当次材料 {ref.name} · {ref.size} B · {ref.sha256}</Text>)}
         {turn.selectedNotes?.map(ref=><Text key={ref.entryId} selectable style={styles.text}>请求笔记记录 {ref.entryId} · revision {ref.revision}</Text>)}
         {turn.selectedSources?.map(ref => <Text key={ref.resourceId} selectable style={styles.text}>请求资料版本 · {ref.versionId} · {ref.sha256}</Text>)}
         {turn.error && <Text style={styles.text}>{turn.error}</Text>}
@@ -177,6 +203,9 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
         {selectedSources.map(ref => <View key={ref.resourceId} style={styles.result}><Text selectable style={styles.text}>{ref.name} · {ref.filename} · 版本 {ref.versionId}</Text><Pressable accessibilityRole="button" disabled={disabled || busy || !!running || !!uncertain} style={styles.secondary} onPress={() => setSelectedSources(rows => rows.filter(row => row.resourceId !== ref.resourceId))}><Text>移除此请求资料</Text></Pressable></View>)}
         <Pressable accessibilityRole="button" disabled={disabled || busy || !!running || !!uncertain} style={styles.secondary} onPress={() => void run(async () => { const rows = await client.projectResources(projectId); if (active.current) setSourceRows(rows.filter(row => row.kind !== 'capability')) })}><Text>选择本次请求资料</Text></Pressable>
         {sourceRows?.map(row => <Pressable key={row.id} accessibilityRole="button" disabled={disabled || busy || !!running || !!uncertain || selectedSources.length >= 4} style={styles.secondary} onPress={() => void selectSource(row)}><Text>{row.name} · v{row.version}</Text></Pressable>)}
+        {captured && <Pressable accessibilityRole="button" disabled={disabled||busy||!!running||!!uncertain||materials.length>=8||materials.some(row=>row.id===captured.sourceId)} style={styles.secondary} onPress={()=>void selectCaptured()}><Text>仅将现场材料 {captured.filename} 用于本次请求</Text></Pressable>}
+        {materials.map(ref=><View key={ref.id} style={styles.result}><Text selectable>{ref.name} · 本地文件 · 当前请求 · 可用 · {ref.size} B</Text><Text selectable>{ref.text.slice(0,200)}</Text><Pressable accessibilityRole="button" disabled={disabled||busy||!!running||!!uncertain} style={styles.secondary} onPress={()=>setMaterials(rows=>rows.filter(row=>row.id!==ref.id))}><Text>移除此临时材料</Text></Pressable></View>)}
+        <Pressable accessibilityRole="button" disabled={disabled||busy||!!running||!!uncertain||materials.length>=8} style={styles.secondary} onPress={()=>void pickMaterial()}><Text>选择当次文字材料</Text></Pressable>
         {selectedNotes.map(ref=><View key={ref.entryId} style={styles.result}><Text selectable>{ref.title} · {ref.preview} · v{ref.revision}</Text><Pressable accessibilityRole="button" disabled={disabled || busy || !!running} style={styles.secondary} onPress={()=>setSelectedNotes(rows=>rows.filter(row=>row.entryId!==ref.entryId))}><Text>移除此笔记记录</Text></Pressable></View>)}
         <Pressable accessibilityRole="button" disabled={disabled || busy || !!running || !!uncertain} style={styles.secondary} onPress={()=>void run(async()=>{const rows=await client.notes(projectId);if(active.current){setAvailableNotes(rows);setOpenedNote(null)}})}><Text>选择本次请求笔记</Text></Pressable>
         {availableNotes?.map(row=><Pressable key={row.id} accessibilityRole="button" disabled={disabled || busy || !!running} style={styles.secondary} onPress={()=>void run(async()=>{const value=await client.note(projectId,row.id);if(active.current)setOpenedNote(value)})}><Text>{row.title}</Text></Pressable>)}
