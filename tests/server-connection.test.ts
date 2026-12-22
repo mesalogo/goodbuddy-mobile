@@ -107,3 +107,26 @@ test('requires explicit HTTP address confirmation before sending credentials and
   assert.throws(() => parseMobilePairing(JSON.stringify({ ...data, expiresAt: '2020-01-01T00:00:00Z' })))
   assert.throws(() => parseMobilePairing(JSON.stringify({ ...data, endpoint: 'https://server.example/?secret=1' })))
 })
+
+
+test('uses the organization model default and validates returned scope without replaying unknown answers', async () => {
+  let saved: ServerConnection | null = { endpoint, deviceId, proof: device.proof, username: member.username, memberId: member.id }
+  const calls: string[] = []
+  let loseAnswer = false
+  const client = new ServerConnectionClient({ load: async () => saved, save: async connection => { saved = connection } }, async () => device, async (input, init) => {
+    const path = String(input).split('/api/v1/device-sharing/')[1]
+    calls.push(path)
+    if (path === 'status') return Response.json(status('approved'))
+    if (path === 'member/session') return Response.json({ authenticated: true, deviceId, member })
+    if (path === 'member/assistant?projectId=project-a') return Response.json({ models: [{ alias: 'configured', name: 'Configured', available: true }], defaultModel: 'configured', modelIssue: null, tools: [{ name: 'read_source', action: 'read' }] })
+    assert.equal(path, 'member/assistant/answer')
+    assert.deepEqual(JSON.parse(String(init?.body)), { projectId: 'project-a', prompt: 'Read my file' })
+    if (loseAnswer) throw new Error('lost response')
+    return Response.json({ answer: 'Actual response', model: 'configured', projectId: 'project-a', sources: [{ id: 'resource', name: 'File', filename: 'file.txt', versionId: 'v1' }], activity: [{ name: 'read_source', status: 'completed' }], requestIds: ['gateway-request'] })
+  })
+  assert.equal((await client.assistantCatalog('project-a')).defaultModel, 'configured')
+  assert.equal((await client.assistantAnswer('project-a', 'Read my file')).sources[0]?.versionId, 'v1')
+  loseAnswer = true
+  await assert.rejects(client.assistantAnswer('project-a', 'Read my file'), (error: unknown) => error instanceof ServerConnectionError && error.code === 'RESULT_UNKNOWN')
+  assert.equal(calls.filter(path => path === 'member/assistant/answer').length, 2)
+})

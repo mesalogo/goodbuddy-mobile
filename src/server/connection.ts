@@ -12,6 +12,10 @@ const statusSchema = z.object({
 const sessionSchema = z.object({ authenticated: z.literal(true), deviceId: z.string(), member: memberSchema })
 const projectSchema = z.object({ id: z.string().min(1), name: z.string(), description: z.string(), ownerId: z.string(), updatedAt: z.string() })
 const resourceSchema = z.object({ id: z.string().min(1), name: z.string(), kind: z.enum(['document', 'knowledge', 'capability']), version: z.number(), updatedAt: z.string() })
+const assistantCatalogSchema = z.object({ models: z.array(z.object({ alias: z.string(), name: z.string(), available: z.boolean() })), defaultModel: z.string().nullable(), modelIssue: z.string().nullable(), tools: z.array(z.object({ name: z.string(), action: z.literal('read') })) })
+const assistantAnswerSchema = z.object({ answer: z.string(), model: z.string(), projectId: z.string().nullable(), sources: z.array(z.object({ id: z.string(), name: z.string(), filename: z.string(), versionId: z.string() })), activity: z.array(z.object({ name: z.string(), status: z.enum(['completed', 'denied', 'failed']) })), requestIds: z.array(z.string()) })
+export type ServerAssistantCatalog = z.infer<typeof assistantCatalogSchema>
+export type ServerAssistantAnswer = z.infer<typeof assistantAnswerSchema>
 export type ServerProject = z.infer<typeof projectSchema>
 export type ServerResource = z.infer<typeof resourceSchema>
 
@@ -71,9 +75,9 @@ export class ServerConnectionClient {
     return result
   }
 
-  private async request(connection: ServerConnection, path: string, body?: unknown) {
+  private async request(connection: ServerConnection, path: string, body?: unknown, timeoutMs = 15_000) {
     const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 15_000)
+    const timeout = setTimeout(() => controller.abort(), timeoutMs)
     try { return await this.requestOnce(connection, path, body, controller.signal) }
     finally { clearTimeout(timeout) }
   }
@@ -86,10 +90,10 @@ export class ServerConnectionClient {
         headers: { Authorization: 'Bearer ' + connection.proof, 'X-Device-Id': connection.deviceId, 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body)
       })
-    } catch { throw new ServerConnectionError(0, 'RESULT_UNKNOWN', '连接中断，请先刷新原设备状态。') }
+    } catch { throw new ServerConnectionError(0, 'RESULT_UNKNOWN', path === 'member/assistant/answer' ? '请求结果未知，请勿自动重发。' : '连接中断，请先刷新原设备状态。') }
     if (response.redirected) throw new ServerConnectionError(0, 'REDIRECT', 'Server 地址发生重定向，请重新确认。')
     if (!response.ok) {
-      const error = await response.json().catch(() => null) as { code?: unknown } | null
+      const error = await response.json().catch(() => null) as { code?: unknown; message?: unknown } | null
       const code = typeof error?.code === 'string' ? error.code : 'SERVER_ERROR'
       const messages: Record<string, string> = {
         ACCOUNT_AUTHENTICATION_FAILED: '成员账号或密码错误，或成员已停用。',
@@ -100,7 +104,7 @@ export class ServerConnectionClient {
         PAIRING_INVALID: '接入码无效、已过期或已使用，请先刷新原设备状态。',
         PAIRING_IDENTITY_MISMATCH: '请使用发起配对的成员账号。'
       }
-      throw new ServerConnectionError(response.status, code, Object.hasOwn(messages, code) ? messages[code] : 'Server 返回 ' + response.status + '，请检查接入状态。')
+      throw new ServerConnectionError(response.status, code, Object.hasOwn(messages, code) ? messages[code] : path.startsWith('member/assistant') && typeof error?.message === 'string' ? error.message : 'Server 返回 ' + response.status + '，请检查接入状态。')
     }
     try { return await response.json() as unknown } catch { throw new ServerConnectionError(0, 'INVALID_RESPONSE', 'Server 返回无法识别的结果，请刷新设备状态。') }
   }
@@ -155,6 +159,23 @@ export class ServerConnectionClient {
       const connection = await this.readyConnection()
       const path = projectId === null ? 'member/resources' : 'member/projects/' + encodeURIComponent(projectId) + '/resources'
       return z.object({ resources: z.array(resourceSchema) }).parse(await this.request(connection, path)).resources
+    })
+  }
+
+  assistantCatalog(projectId: string | null): Promise<ServerAssistantCatalog> {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      const path = 'member/assistant' + (projectId === null ? '' : '?projectId=' + encodeURIComponent(projectId))
+      return assistantCatalogSchema.parse(await this.request(connection, path))
+    })
+  }
+
+  assistantAnswer(projectId: string | null, prompt: string, model?: string): Promise<ServerAssistantAnswer> {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      const result = assistantAnswerSchema.parse(await this.request(connection, 'member/assistant/answer', { projectId, prompt, ...(model ? { model } : {}) }, 300_000))
+      if (result.projectId !== projectId || (model && result.model !== model)) throw new Error('Server 返回的请求范围或模型不匹配。')
+      return result
     })
   }
 

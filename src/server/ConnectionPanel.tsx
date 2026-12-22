@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { CameraView, useCameraPermissions } from 'expo-camera'
 import { nativeServerConnection } from './native-connection'
+import { AssistantPanel } from './AssistantPanel'
 import { parseMobilePairing, ServerConnectionError, type ServerReadiness, type ServerProject, type ServerResource } from './connection'
 
 const readinessLabels = { ready: '成员身份已确认', pending: '等待管理员批准', disabled: '设备已停用', rejected: '设备申请已拒绝' }
@@ -119,6 +120,7 @@ export function ConnectionPanel() {
       {projects.map(project => <Pressable key={project.id} accessibilityRole="button" disabled={busy} accessibilityState={{ selected: scope?.id === project.id }} style={styles.secondary} onPress={() => void browse(project)}><Text>{project.name}</Text></Pressable>)}
       {!!directoryMessage && <Text accessibilityLiveRegion="polite" style={styles.status}>{scope ? scope.name : '个人资料'} · {directoryMessage}</Text>}
       {resources.map(resource => <View key={resource.id} style={styles.resource}><Text style={styles.status}>{resource.name}</Text><Text style={styles.status}>{resource.kind} · v{resource.version}</Text></View>)}
+      <AssistantPanel key={readiness.member.id + ':' + (scope?.id ?? 'personal')} projectId={scope?.id ?? null} scopeName={scope?.name ?? '个人空间'} disabled={busy}/>
     </View>}
   </View>
 }
