@@ -1,9 +1,10 @@
 import { z } from 'zod'
 
 const memberSchema = z.object({ id: z.string().min(1), username: z.string().min(1), displayName: z.string() })
+const pendingConversationSchema = z.object({ id: z.string().uuid(), requestId: z.string().uuid().optional(), projectId: z.string().nullable() })
 const connectionSchema = z.object({
   endpoint: z.string(), deviceId: z.string().uuid(), proof: z.string().regex(/^[a-f0-9]{64}$/),
-  username: z.string().min(1), memberId: z.string().min(1).optional()
+  username: z.string().min(1), memberId: z.string().min(1).optional(), pendingConversations: z.array(pendingConversationSchema).optional()
 }).strict()
 const statusSchema = z.object({
   id: z.string(), authenticationMode: z.literal('account'), member: memberSchema,
@@ -14,6 +15,12 @@ const projectSchema = z.object({ id: z.string().min(1), name: z.string(), descri
 const resourceSchema = z.object({ id: z.string().min(1), name: z.string(), kind: z.enum(['document', 'knowledge', 'capability']), version: z.number(), updatedAt: z.string() })
 const assistantCatalogSchema = z.object({ models: z.array(z.object({ alias: z.string(), name: z.string(), available: z.boolean() })), defaultModel: z.string().nullable(), modelIssue: z.string().nullable(), tools: z.array(z.object({ name: z.string(), action: z.literal('read') })) })
 const assistantAnswerSchema = z.object({ answer: z.string(), model: z.string(), projectId: z.string().nullable(), sources: z.array(z.object({ id: z.string(), name: z.string(), filename: z.string(), versionId: z.string() })), activity: z.array(z.object({ name: z.string(), status: z.enum(['completed', 'denied', 'failed']) })), requestIds: z.array(z.string()) })
+const conversationSummarySchema = z.object({ id: z.string().uuid(), projectId: z.string().nullable(), title: z.string(), createdAt: z.string(), updatedAt: z.string(), revision: z.number().int().nonnegative() })
+const turnStateSchema = z.enum(['running', 'completed', 'failed', 'cancelled', 'unknown'])
+const conversationDetailSchema = conversationSummarySchema.extend({ turns: z.array(z.object({ requestId: z.string().uuid(), prompt: z.string(), model: z.string().optional(), state: turnStateSchema, createdAt: z.string(), updatedAt: z.string(), result: assistantAnswerSchema.nullable(), error: z.string().nullable() })) })
+const requestReceiptSchema = z.object({ requestId: z.string().uuid(), state: turnStateSchema, revision: z.number().optional() })
+export type ServerConversation = z.infer<typeof conversationSummarySchema>
+export type ServerConversationDetail = z.infer<typeof conversationDetailSchema>
 export type ServerAssistantCatalog = z.infer<typeof assistantCatalogSchema>
 export type ServerAssistantAnswer = z.infer<typeof assistantAnswerSchema>
 export type ServerProject = z.infer<typeof projectSchema>
@@ -90,7 +97,7 @@ export class ServerConnectionClient {
         headers: { Authorization: 'Bearer ' + connection.proof, 'X-Device-Id': connection.deviceId, 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body)
       })
-    } catch { throw new ServerConnectionError(0, 'RESULT_UNKNOWN', path === 'member/assistant/answer' ? '请求结果未知，请勿自动重发。' : '连接中断，请先刷新原设备状态。') }
+    } catch { throw new ServerConnectionError(0, 'RESULT_UNKNOWN', path === 'member/assistant/answer' || path.includes('/requests') ? '请求结果未知，请勿自动重发。' : '连接中断，请先刷新原设备状态。') }
     if (response.redirected) throw new ServerConnectionError(0, 'REDIRECT', 'Server 地址发生重定向，请重新确认。')
     if (!response.ok) {
       const error = await response.json().catch(() => null) as { code?: unknown; message?: unknown } | null
@@ -104,7 +111,7 @@ export class ServerConnectionClient {
         PAIRING_INVALID: '接入码无效、已过期或已使用，请先刷新原设备状态。',
         PAIRING_IDENTITY_MISMATCH: '请使用发起配对的成员账号。'
       }
-      throw new ServerConnectionError(response.status, code, Object.hasOwn(messages, code) ? messages[code] : path.startsWith('member/assistant') && typeof error?.message === 'string' ? error.message : 'Server 返回 ' + response.status + '，请检查接入状态。')
+      throw new ServerConnectionError(response.status, code, Object.hasOwn(messages, code) ? messages[code] : (path.startsWith('member/assistant') || path.startsWith('member/conversations')) && typeof error?.message === 'string' ? error.message : 'Server 返回 ' + response.status + '，请检查接入状态。')
     }
     try { return await response.json() as unknown } catch { throw new ServerConnectionError(0, 'INVALID_RESPONSE', 'Server 返回无法识别的结果，请刷新设备状态。') }
   }
@@ -176,6 +183,71 @@ export class ServerConnectionClient {
       const result = assistantAnswerSchema.parse(await this.request(connection, 'member/assistant/answer', { projectId, prompt, ...(model ? { model } : {}) }, 300_000))
       if (result.projectId !== projectId || (model && result.model !== model)) throw new Error('Server 返回的请求范围或模型不匹配。')
       return result
+    })
+  }
+
+  pendingConversation(projectId: string | null) {
+    return this.serialize(async () => {
+      const saved = await this.storage.load()
+      return saved?.pendingConversations?.find(row => row.projectId === projectId)
+    })
+  }
+  rememberConversation(projectId: string | null, id: string, requestId?: string) {
+    return this.serialize(async () => {
+      const saved = await this.storage.load()
+      if (!saved) throw new Error('请先连接 Server。')
+      const existing = saved.pendingConversations?.find(row => row.projectId === projectId)
+      if (existing && (existing.id !== id || existing.requestId !== requestId)) throw new Error('请先核对原请求。')
+      await this.storage.save({ ...saved, pendingConversations: [...(saved.pendingConversations ?? []).filter(row => row.projectId !== projectId), pendingConversationSchema.parse({ projectId, id, requestId })] })
+    })
+  }
+  clearPendingConversation(id: string, requestId?: string) {
+    return this.serialize(async () => {
+      const saved = await this.storage.load()
+      if (!saved?.pendingConversations?.some(row => row.id === id && row.requestId === requestId)) return
+      await this.storage.save({ ...saved, pendingConversations: saved.pendingConversations.filter(row => row.id !== id || row.requestId !== requestId) })
+    })
+  }
+
+  conversations(projectId: string | null): Promise<ServerConversation[]> {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      const path = 'member/conversations' + (projectId === null ? '' : '?projectId=' + encodeURIComponent(projectId))
+      const rows = z.object({ conversations: z.array(conversationSummarySchema) }).parse(await this.request(connection, path)).conversations
+      if (rows.some(row => row.projectId !== projectId)) throw new Error('Server 会话范围不匹配。')
+      return rows
+    })
+  }
+  createConversation(id: string, projectId: string | null, title: string) {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      const row = conversationSummarySchema.parse(await this.request(connection, 'member/conversations', { id, projectId, title }))
+      if (row.id !== id || row.projectId !== projectId) throw new Error('Server 会话身份不匹配。')
+      return row
+    })
+  }
+  conversation(id: string, projectId: string | null): Promise<ServerConversationDetail> {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      const row = conversationDetailSchema.parse(await this.request(connection, 'member/conversations/' + encodeURIComponent(id)))
+      if (row.id !== id || row.projectId !== projectId || row.turns.some(turn => turn.result && turn.result.projectId !== projectId)) throw new Error('Server 会话身份或范围不匹配。')
+      return row
+    })
+  }
+  startConversationRequest(id: string, input: { requestId: string; revision: number; prompt: string; model?: string }) {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      const row = requestReceiptSchema.parse(await this.request(connection, 'member/conversations/' + encodeURIComponent(id) + '/requests', input))
+      if (row.requestId !== input.requestId) throw new Error('Server 请求身份不匹配。')
+      return row
+    })
+  }
+  cancelConversationRequest(id: string, requestId: string) {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      const row = requestReceiptSchema.parse(await this.request(connection, 'member/conversations/' + encodeURIComponent(id) + '/requests/' + encodeURIComponent(requestId) + '/cancel', {}))
+      if (row.requestId !== requestId) throw new Error('Server 请求身份不匹配。')
+      return row
     })
   }
 

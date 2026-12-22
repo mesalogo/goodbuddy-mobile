@@ -130,3 +130,17 @@ test('uses the organization model default and validates returned scope without r
   await assert.rejects(client.assistantAnswer('project-a', 'Read my file'), (error: unknown) => error instanceof ServerConnectionError && error.code === 'RESULT_UNKNOWN')
   assert.equal(calls.filter(path => path === 'member/assistant/answer').length, 2)
 })
+
+test('remembers an original pending shared request through app reopen and isolates pending scope', async () => {
+  let saved: ServerConnection | null = { endpoint, deviceId, proof: device.proof, username: member.username, memberId: member.id }
+  const storage = { load: async () => saved, save: async (connection: ServerConnection) => { saved = structuredClone(connection) } }
+  const id = 'a56ec896-6ed0-40be-b8a7-b965f1185285', requestId = 'cda978cf-8cfe-4f82-94e1-0b1957e47072'
+  const client = new ServerConnectionClient(storage, async () => device, async () => { throw new Error('unexpected network') })
+  await client.rememberConversation(null, id, requestId)
+  const reopened = new ServerConnectionClient(storage, async () => device, async () => { throw new Error('unexpected network') })
+  assert.deepEqual(await reopened.pendingConversation(null), { id, requestId, projectId: null })
+  assert.equal(await reopened.pendingConversation('project'), undefined)
+  await assert.rejects(reopened.rememberConversation(null, id, '2e3b2b60-14c2-48bd-9391-b13114ac3975'))
+  await reopened.clearPendingConversation(id, requestId)
+  assert.equal(await reopened.pendingConversation(null), undefined)
+})
