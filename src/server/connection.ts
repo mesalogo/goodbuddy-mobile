@@ -3,9 +3,14 @@ import { z } from 'zod'
 const memberSchema = z.object({ id: z.string().min(1), username: z.string().min(1), displayName: z.string() })
 const pendingConversationSchema = z.object({ id: z.string().uuid(), requestId: z.string().uuid().optional(), projectId: z.string().nullable() })
 const pendingRevisionSchema = z.object({ projectId: z.string().nullable(), resourceId: z.string(), baseVersionId: z.string(), operationId: z.string().uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/) })
+const pendingReceiveSchema = z.object({ projectId: z.string().nullable(), operationId: z.string().uuid(), filename: z.string(), size: z.number().int().positive().max(10 * 1024 * 1024), sha256: z.string().regex(/^[a-f0-9]{64}$/) })
+const receiveReceiptSchema = z.object({ resourceId: z.string().uuid(), projectId: z.string().nullable(), versionId: z.string(), filename: z.string(), size: z.number(), sha256: z.string() })
+const selectedSourceSchema = z.object({ resourceId: z.string(), versionId: z.string(), sha256: z.string().regex(/^[a-f0-9]{64}$/) })
+export type SelectedServerSource = z.infer<typeof selectedSourceSchema>
+export type PendingResourceReceive = z.infer<typeof pendingReceiveSchema>
 const connectionSchema = z.object({
   endpoint: z.string(), deviceId: z.string().uuid(), proof: z.string().regex(/^[a-f0-9]{64}$/),
-  username: z.string().min(1), memberId: z.string().min(1).optional(), pendingConversations: z.array(pendingConversationSchema).optional(), preferredModel: z.string().min(1).max(200).optional(), pendingRevision: pendingRevisionSchema.optional()
+  username: z.string().min(1), memberId: z.string().min(1).optional(), pendingConversations: z.array(pendingConversationSchema).optional(), preferredModel: z.string().min(1).max(200).optional(), pendingRevision: pendingRevisionSchema.optional(), pendingReceive: pendingReceiveSchema.optional()
 }).strict()
 const statusSchema = z.object({
   id: z.string(), authenticationMode: z.literal('account'), member: memberSchema,
@@ -24,10 +29,10 @@ export type ServerResourcePreview = z.infer<typeof resourcePreviewSchema>
 export type PendingResourceRevision = z.infer<typeof pendingRevisionSchema>
 const assistantSkillSchema = z.object({ versionId: z.string(), name: z.string(), version: z.string() })
 const assistantCatalogSchema = z.object({ models: z.array(z.object({ alias: z.string(), name: z.string(), available: z.boolean() })), defaultModel: z.string().nullable(), modelIssue: z.string().nullable(), skills: z.array(assistantSkillSchema.extend({ description: z.string() })).optional(), tools: z.array(z.object({ name: z.string(), label: z.string().optional(), action: z.enum(['read', 'write', 'execute']) })) })
-const assistantAnswerSchema = z.object({ answer: z.string(), model: z.string(), projectId: z.string().nullable(), sources: z.array(z.object({ id: z.string(), name: z.string(), filename: z.string(), versionId: z.string() })), skillRefs: z.array(assistantSkillSchema).optional(), activity: z.array(z.object({ name: z.string(), status: z.enum(['completed', 'denied', 'failed']) })), requestIds: z.array(z.string()) })
+const assistantAnswerSchema = z.object({ answer: z.string(), model: z.string(), projectId: z.string().nullable(), sources: z.array(z.object({ id: z.string(), name: z.string(), filename: z.string(), versionId: z.string(), sha256: z.string().optional() })), skillRefs: z.array(assistantSkillSchema).optional(), activity: z.array(z.object({ name: z.string(), status: z.enum(['completed', 'denied', 'failed']) })), requestIds: z.array(z.string()) })
 const conversationSummarySchema = z.object({ id: z.string().uuid(), projectId: z.string().nullable(), title: z.string(), createdAt: z.string(), updatedAt: z.string(), revision: z.number().int().nonnegative() })
 const turnStateSchema = z.enum(['running', 'completed', 'failed', 'cancelled', 'unknown'])
-const conversationDetailSchema = conversationSummarySchema.extend({ turns: z.array(z.object({ requestId: z.string().uuid(), prompt: z.string(), model: z.string().optional(), state: turnStateSchema, createdAt: z.string(), updatedAt: z.string(), result: assistantAnswerSchema.nullable(), error: z.string().nullable() })) })
+const conversationDetailSchema = conversationSummarySchema.extend({ turns: z.array(z.object({ requestId: z.string().uuid(), prompt: z.string(), model: z.string().optional(), selectedSources: z.array(selectedSourceSchema).optional(), state: turnStateSchema, createdAt: z.string(), updatedAt: z.string(), result: assistantAnswerSchema.nullable(), error: z.string().nullable() })) })
 const requestReceiptSchema = z.object({ requestId: z.string().uuid(), state: turnStateSchema, revision: z.number().optional() })
 export type ServerConversation = z.infer<typeof conversationSummarySchema>
 export type ServerConversationDetail = z.infer<typeof conversationDetailSchema>
@@ -224,6 +229,50 @@ export class ServerConnectionClient {
       } finally { clearTimeout(timeout) }
     })
   }
+  private receivePath(projectId: string | null) {
+    return (projectId === null ? 'member' : 'member/projects/' + encodeURIComponent(projectId)) + '/receive-resource'
+  }
+  async pendingResourceReceive() { return (await this.stored())?.pendingReceive }
+  private async acceptReceive(connection: ServerConnection, pending: PendingResourceReceive, raw: unknown) {
+    const result = receiveReceiptSchema.parse(raw)
+    if (result.resourceId !== pending.operationId || result.projectId !== pending.projectId || result.filename !== pending.filename || result.size !== pending.size || result.sha256 !== pending.sha256) throw new Error('原资料接收回执不匹配。')
+    await this.storage.save({ ...connection, pendingReceive: undefined })
+    return result
+  }
+  receiveResource(projectId: string | null, operationId: string, filename: string, bytes: Uint8Array, sha256: string) {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      const pending = pendingReceiveSchema.parse({ projectId, operationId, filename, size: bytes.byteLength, sha256 })
+      if (connection.pendingReceive && JSON.stringify(connection.pendingReceive) !== JSON.stringify(pending)) throw new Error('请先核对原资料接收。')
+      const previous = connection.pendingReceive
+      await this.storage.save({ ...connection, pendingReceive: pending })
+      const path = this.receivePath(projectId) + '?' + new URLSearchParams({ operationId, filename, sha256 })
+      const controller = new AbortController()
+      const timeout = setTimeout(() => controller.abort(),60_000)
+      try {
+        let response: Response
+        try {
+          response = await this.fetcher(connection.endpoint + '/api/v1/device-sharing/' + path, { method:'POST', redirect:'error', signal:controller.signal, headers:{ Authorization:'Bearer ' + connection.proof, 'X-Device-Id':connection.deviceId, 'Content-Type':'application/octet-stream' }, body: new Uint8Array(bytes).buffer })
+        } catch { throw new ServerConnectionError(0,'RESULT_UNKNOWN','资料接收结果未知，请核对原操作。') }
+        if (response.redirected) throw new ServerConnectionError(0,'RESULT_UNKNOWN','资料接收地址发生变化，请核对原操作。')
+        if (!response.ok) {
+          const error = await response.json().catch(() => null) as {message?:string}|null
+          if (!previous && response.status < 500) await this.storage.save({ ...connection, pendingReceive: undefined })
+          throw new ServerConnectionError(response.status,'RESOURCE_RECEIVE_FAILED',error?.message ?? '资料接收失败。')
+        }
+        return await this.acceptReceive(connection,pending,await response.json())
+      } finally { clearTimeout(timeout) }
+    })
+  }
+  resolveResourceReceive(resume = false) {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection(), pending = connection.pendingReceive
+      if (!pending) return undefined
+      const path = this.receivePath(pending.projectId) + '/' + encodeURIComponent(pending.operationId)
+      const result = await this.request(connection,resume ? path + '/resume' : path,resume ? {} : undefined)
+      return this.acceptReceive(connection,pending,result)
+    })
+  }
   async pendingResourceRevision() { return (await this.stored())?.pendingRevision }
   reviseResource(projectId: string | null, id: string, baseVersionId: string, operationId: string, value: string, sha256: string) {
     return this.serialize(async () => {
@@ -334,7 +383,7 @@ export class ServerConnectionClient {
       return row
     })
   }
-  startConversationRequest(id: string, input: { requestId: string; revision: number; prompt: string; model?: string }) {
+  startConversationRequest(id: string, input: { requestId: string; revision: number; prompt: string; model?: string; selectedSources?: SelectedServerSource[] }) {
     return this.serialize(async () => {
       const connection = await this.readyConnection()
       const row = requestReceiptSchema.parse(await this.request(connection, 'member/conversations/' + encodeURIComponent(id) + '/requests', input))

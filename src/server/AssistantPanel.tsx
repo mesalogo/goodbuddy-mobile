@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import * as Crypto from 'expo-crypto'
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { nativeServerConnection as client } from './native-connection'
-import { ServerConnectionError, type ServerConversation, type ServerConversationDetail, type ServerAssistantCatalog } from './connection'
+import { ServerConnectionError, type ServerConversation, type ServerConversationDetail, type ServerAssistantCatalog, type SelectedServerSource, type ServerResource } from './connection'
 
 const issueLabels: Record<string, string> = {
   NO_GATEWAY_CONFIG: '管理员尚未分配模型。', NO_AVAILABLE_MODEL: '当前没有可用模型。',
@@ -18,6 +18,8 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
   const [detail, setDetail] = useState<ServerConversationDetail | null>(null)
   const [model, setModel] = useState<string | undefined>()
   const [prompt, setPrompt] = useState('')
+  const [sourceRows, setSourceRows] = useState<ServerResource[] | null>(null)
+  const [selectedSources, setSelectedSources] = useState<(SelectedServerSource & {name:string; filename:string})[]>([])
   const [title, setTitle] = useState('')
   const [message, setMessage] = useState('正在读取已授权能力…')
   const [busy, setBusy] = useState(true)
@@ -76,7 +78,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
       if (active.current) setModel(choice)
     })
   }
-  const choose = (id: string) => run(async () => { if (uncertain) return; selected.current = id; setDetail(null); setUncertain(null); setPrompt(''); await loadDetail(id) })
+  const choose = (id: string) => run(async () => { if (uncertain) return; selected.current = id; setDetail(null); setUncertain(null); setPrompt(''); setSelectedSources([]); setSourceRows(null); await loadDetail(id) })
   const create = () => run(async () => {
     const id = Crypto.randomUUID()
     selected.current = id; setUncertain({ id }); setDetail(null)
@@ -86,7 +88,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
     catch (error) { if (error instanceof ServerConnectionError && error.status > 0 && error.status < 500) { await client.clearPendingConversation(id); setUncertain(null); selected.current = null } throw error }
     await client.clearPendingConversation(id)
     if (!active.current) return
-    setUncertain(null); setTitle(''); setPrompt(''); setConversations(rows => [row, ...rows]); await loadDetail(id)
+    setUncertain(null); setTitle(''); setPrompt(''); setSelectedSources([]); setSourceRows(null); setConversations(rows => [row, ...rows]); await loadDetail(id)
   })
   const send = () => run(async () => {
     if (!detail || running || uncertain || !prompt.trim()) return
@@ -94,14 +96,19 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
     setUncertain({ id, requestId }); setMessage('正在提交请求…')
     await client.rememberConversation(projectId, id, requestId)
     try {
-      await client.startConversationRequest(id, { requestId, revision: detail.revision, prompt: prompt.trim(), ...(model ? { model } : {}) })
+      await client.startConversationRequest(id, { requestId, revision: detail.revision, prompt: prompt.trim(), ...(model ? { model } : {}), ...(selectedSources.length ? { selectedSources: selectedSources.map(({resourceId,versionId,sha256}) => ({resourceId,versionId,sha256})) } : {}) })
       await client.clearPendingConversation(id, requestId)
       if (!active.current) return
-      setPrompt(''); setUncertain(null); await loadDetail(id)
+      setPrompt(''); setSelectedSources([]); setSourceRows(null); setUncertain(null); await loadDetail(id)
     } catch (error) {
       if (error instanceof ServerConnectionError && error.status > 0 && error.status < 500) { await client.clearPendingConversation(id, requestId); setUncertain(null) }
       throw error
     }
+  })
+  const selectSource = (resource: ServerResource) => run(async () => {
+    const entry = await client.resourceDetails(projectId,resource.id)
+    if (!entry.permissions.includes('answer') || !entry.current) throw new Error('此资料未获 AI 使用权限或没有文件版本。')
+    if (active.current) setSelectedSources(current => [...current.filter(ref => ref.resourceId !== resource.id), {resourceId:resource.id,versionId:entry.current!.id,sha256:entry.current!.sha256,name:entry.resource.name,filename:entry.current!.filename}].slice(0,4))
   })
   const recover = () => run(async () => {
     if (!uncertain) return
@@ -111,7 +118,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
       setMessage('Server 尚未找到原请求，请继续核对。'); return
     }
     await client.clearPendingConversation(id, uncertain.requestId)
-    setUncertain(null); setPrompt(''); setConversations(await client.conversations(projectId))
+    setUncertain(null); setPrompt(''); setSelectedSources([]); setSourceRows(null); setConversations(await client.conversations(projectId))
   })
   return <View style={styles.panel}>
     <Text style={styles.title}>{scopeName} · 智能助手</Text>
@@ -126,13 +133,14 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
       {detail.turns.map(turn => <View key={turn.requestId} style={styles.result}>
         <Text selectable style={styles.text}>{turn.prompt}</Text>
         <Text style={styles.text}>{states[turn.state]}</Text>
+        {turn.selectedSources?.map(ref => <Text key={ref.resourceId} selectable style={styles.text}>请求资料版本 · {ref.versionId} · {ref.sha256}</Text>)}
         {turn.error && <Text style={styles.text}>{turn.error}</Text>}
         {turn.result && <>
           <Text selectable style={styles.text}>{turn.result.answer}</Text>
           <Text style={styles.text}>模型 · {turn.result.model}</Text>
           {turn.result.skillRefs?.map(skill => <Text key={skill.versionId} style={styles.text}>Skill · {skill.name} {skill.version}</Text>)}
           {turn.result.activity.map((item, index) => <Text key={index} style={styles.text}>{toolLabels[item.name] ?? item.name} · {activityLabels[item.status]}</Text>)}
-          {turn.result.sources.map(source => <Text key={source.id} style={styles.text}>来源 · {source.name}（{source.filename}）</Text>)}
+          {turn.result.sources.map(source => <Text key={source.id} selectable style={styles.text}>来源 · {source.name}（{source.filename}） · {source.versionId}</Text>)}
         </>}
       </View>)}
       {running && <Pressable accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void run(async () => { await client.cancelConversationRequest(detail.id, running.requestId); await loadDetail(detail.id) })}><Text>取消当前请求</Text></Pressable>}
@@ -143,6 +151,9 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
         <Text style={styles.text}>可用工具 · {catalog.tools.map(tool => (tool.label ?? toolLabels[tool.name] ?? tool.name) + (tool.action === 'read' ? '（读取）' : tool.action === 'write' ? '（写入）' : '（执行）')).join('、')}</Text>
         <Pressable accessibilityRole="button" disabled={disabled || busy || !!running} accessibilityState={{ selected: model === undefined }} style={styles.secondary} onPress={() => void chooseModel(undefined)}><Text>自动选择</Text></Pressable>
         {catalog.models.map(option => <Pressable key={option.alias} accessibilityRole="button" disabled={disabled || busy || !!running || !option.available} accessibilityState={{ selected: model === option.alias }} style={styles.secondary} onPress={() => void chooseModel(option.alias)}><Text>{option.name}{!option.available ? '（不可用）' : model === option.alias ? ' ✓' : ''}</Text></Pressable>)}
+        {selectedSources.map(ref => <View key={ref.resourceId} style={styles.result}><Text selectable style={styles.text}>{ref.name} · {ref.filename} · 版本 {ref.versionId}</Text><Pressable accessibilityRole="button" disabled={disabled || busy || !!running || !!uncertain} style={styles.secondary} onPress={() => setSelectedSources(rows => rows.filter(row => row.resourceId !== ref.resourceId))}><Text>移除此请求资料</Text></Pressable></View>)}
+        <Pressable accessibilityRole="button" disabled={disabled || busy || !!running || !!uncertain} style={styles.secondary} onPress={() => void run(async () => { const rows = await client.projectResources(projectId); if (active.current) setSourceRows(rows.filter(row => row.kind !== 'capability')) })}><Text>选择本次请求资料</Text></Pressable>
+        {sourceRows?.map(row => <Pressable key={row.id} accessibilityRole="button" disabled={disabled || busy || !!running || !!uncertain || selectedSources.length >= 4} style={styles.secondary} onPress={() => void selectSource(row)}><Text>{row.name} · v{row.version}</Text></Pressable>)}
         <TextInput accessibilityLabel="向组织助手提问" multiline value={prompt} maxLength={8000} editable={!disabled && !busy && !running && !uncertain} onChangeText={setPrompt} placeholder="向组织助手提问" style={styles.input}/>
         <Pressable accessibilityRole="button" disabled={disabled || busy || !!running || !!uncertain || !prompt.trim()} style={styles.button} onPress={() => void send()}><Text style={styles.buttonText}>发送给组织助手</Text></Pressable>
       </>}

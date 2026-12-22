@@ -120,7 +120,7 @@ export function ConnectionPanel() {
       <Pressable accessibilityRole="button" disabled={busy} accessibilityState={{ selected: scope === null }} style={styles.secondary} onPress={() => void browse(null)}><Text>个人资料</Text></Pressable>
       {projects.map(project => <Pressable key={project.id} accessibilityRole="button" disabled={busy} accessibilityState={{ selected: scope?.id === project.id }} style={styles.secondary} onPress={() => void browse(project)}><Text>{project.name}</Text></Pressable>)}
       {!!directoryMessage && <Text accessibilityLiveRegion="polite" style={styles.status}>{scope ? scope.name : '个人资料'} · {directoryMessage}</Text>}
-      <ResourcePanel key={readiness.member.id + ":resources:" + (scope?.id ?? "personal")} projectId={scope?.id ?? null} resources={resources} disabled={busy}/>
+      <ResourcePanel key={readiness.member.id + ":resources:" + (scope?.id ?? "personal")} projectId={scope?.id ?? null} scopeName={scope?.name ?? "个人空间"} canReceive={!scope || scope.ownerId === readiness.member.id} resources={resources} disabled={busy} onReceived={() => void browse(scope)}/>
       <AssistantPanel key={readiness.member.id + ':' + (scope?.id ?? 'personal')} projectId={scope?.id ?? null} scopeName={scope?.name ?? '个人空间'} disabled={busy}/>
     </View>}
   </View>

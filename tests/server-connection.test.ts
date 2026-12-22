@@ -206,3 +206,35 @@ test('verifies authorized file bytes and recovers a known saved revision after l
   assert.equal(await reopened.pendingResourceRevision(),undefined)
   assert.equal(sent,1)
 })
+
+
+test('receives the selected file once, recovers the original receipt and sends version references', async () => {
+  let saved: ServerConnection | null = {endpoint,deviceId,proof:device.proof,username:member.username,memberId:member.id}
+  const storage = {load:async()=>saved,save:async(connection:ServerConnection)=>{saved=structuredClone(connection)}}
+  const bytes=new TextEncoder().encode('Original field material'),sha256=createHash('sha256').update(bytes).digest('hex')
+  const projectId='project-a',operationId=randomUUID(),versionId=randomUUID(),requestId=randomUUID(),conversationId=randomUUID()
+  const receipt={resourceId:operationId,projectId,versionId,filename:'field.txt',size:bytes.length,sha256}
+  let writes=0
+  const transport:typeof fetch=async(input,init)=>{
+    const path=String(input).split('/api/v1/device-sharing/')[1]
+    if(path==='status')return Response.json(status('approved'))
+    if(path==='member/session')return Response.json({authenticated:true,deviceId,member})
+    if(path.startsWith('member/projects/project-a/receive-resource?')){
+      writes++;assert.deepEqual(new Uint8Array(init?.body as ArrayBuffer),bytes);assert.equal(saved?.pendingReceive?.operationId,operationId);throw new Error('lost receipt')
+    }
+    if(path==='member/projects/project-a/receive-resource/'+operationId)return Response.json(receipt)
+    if(path==='member/conversations/'+conversationId+'/requests'){
+      assert.deepEqual(JSON.parse(String(init?.body)).selectedSources,[{resourceId:operationId,versionId,sha256}]);return Response.json({requestId,state:'running',revision:1})
+    }
+    throw new Error('unexpected path '+path)
+  }
+  const client=new ServerConnectionClient(storage,async()=>device,transport)
+  await assert.rejects(client.receiveResource(projectId,operationId,'field.txt',bytes,sha256),/结果未知/)
+  const reopened=new ServerConnectionClient(storage,async()=>device,transport)
+  assert.equal((await reopened.pendingResourceReceive())?.operationId,operationId)
+  await assert.rejects(reopened.receiveResource(projectId,randomUUID(),'field.txt',bytes,sha256),/核对原资料/)
+  assert.deepEqual(await reopened.resolveResourceReceive(),receipt)
+  assert.equal(await reopened.pendingResourceReceive(),undefined)
+  assert.equal(writes,1)
+  assert.equal((await reopened.startConversationRequest(conversationId,{requestId,revision:0,prompt:'Read material',selectedSources:[{resourceId:operationId,versionId,sha256}]})).requestId,requestId)
+})

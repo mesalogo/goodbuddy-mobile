@@ -3,18 +3,21 @@ import { Image, Pressable, StyleSheet, Text, TextInput, View } from 'react-nativ
 import { Directory, File, Paths } from 'expo-file-system'
 import * as Crypto from 'expo-crypto'
 import * as Sharing from 'expo-sharing'
+import * as DocumentPicker from 'expo-document-picker'
 import { nativeServerConnection as client } from './native-connection'
 import { nativeMaterialFiles } from '../probe/native-material-files'
 import { safeFileName } from '../probe/local-materials'
-import type { ServerResource, ServerResourceDetail, ServerResourcePreview, PendingResourceRevision } from './connection'
+import type { ServerResource, ServerResourceDetail, ServerResourcePreview, PendingResourceRevision, PendingResourceReceive } from './connection'
 
-export function ResourcePanel({ projectId, resources, disabled }: { projectId: string | null; resources: ServerResource[]; disabled: boolean }) {
+export function ResourcePanel({ projectId, scopeName, canReceive, resources, disabled, onReceived }: { projectId: string | null; scopeName: string; canReceive: boolean; resources: ServerResource[]; disabled: boolean; onReceived: () => void }) {
   const [query, setQuery] = useState('')
   const [detail, setDetail] = useState<ServerResourceDetail | null>(null)
   const [preview, setPreview] = useState<ServerResourcePreview | null>(null)
   const [image, setImage] = useState<string | null>(null)
   const [draft, setDraft] = useState<string | null>(null)
   const [pending, setPending] = useState<PendingResourceRevision | undefined>()
+  const [pendingReceive, setPendingReceive] = useState<PendingResourceReceive | undefined>()
+  const [upload, setUpload] = useState<{filename:string; bytes:Uint8Array; sha256:string; operationId:string} | null>(null)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const active = useRef(true)
@@ -22,13 +25,14 @@ export function ResourcePanel({ projectId, resources, disabled }: { projectId: s
   useEffect(() => {
     active.current = true
     void client.pendingResourceRevision().then(value => { if (active.current) setPending(value) }).catch(() => undefined)
+    void client.pendingResourceReceive().then(value => { if (active.current) setPendingReceive(value) }).catch(() => undefined)
     return () => { active.current = false }
   }, [])
   const run = async (action: () => Promise<void>) => {
     if (inFlight.current) return
     inFlight.current = true; setBusy(true); setNotice('')
     try { await action() }
-    catch (error) { if (active.current) { setNotice(error instanceof Error ? error.message : '资料操作失败。'); setPending(await client.pendingResourceRevision().catch(() => pending)); setImage(null); if (draft === null) { setPreview(null); setDetail(null) } } }
+    catch (error) { if (active.current) { setNotice(error instanceof Error ? error.message : '资料操作失败。'); setPending(await client.pendingResourceRevision().catch(() => pending)); setPendingReceive(await client.pendingResourceReceive().catch(() => pendingReceive)); setImage(null); if (draft === null) { setPreview(null); setDetail(null) } } }
     finally { inFlight.current = false; if (active.current) setBusy(false) }
   }
   const open = async (id: string) => {
@@ -64,10 +68,34 @@ export function ResourcePanel({ projectId, resources, disabled }: { projectId: s
     const receipt = await client.reviseResource(projectId,detail.resource.id,detail.current.id,Crypto.randomUUID(),draft,await nativeMaterialFiles.digest(bytes))
     if (active.current) { await open(detail.resource.id); setNotice('已保存 Server 版本 ' + receipt.id) }
   })
+  const pick = () => run(async () => {
+    const result = await DocumentPicker.getDocumentAsync({ multiple:false, copyToCacheDirectory:true })
+    if (result.canceled) return
+    const asset = result.assets[0]
+    const file = new File(asset.uri)
+    if (!file.exists || !Number.isSafeInteger(file.size) || file.size <= 0 || file.size > 10 * 1024 * 1024) throw new Error('请选择不超过 10 MiB 的文件。')
+    const bytes = await file.bytes()
+    if (!bytes.length || bytes.length > 10 * 1024 * 1024) throw new Error('文件大小无效。')
+    const filename = safeFileName(asset.name), sha256 = await nativeMaterialFiles.digest(bytes)
+    if (pendingReceive && (pendingReceive.projectId !== projectId || pendingReceive.filename !== filename || pendingReceive.sha256 !== sha256 || pendingReceive.size !== bytes.length)) throw new Error('请选择原接收操作的同一文件。')
+    if (active.current) setUpload({ filename, bytes, sha256, operationId:pendingReceive?.operationId ?? Crypto.randomUUID() })
+  })
+  const receive = () => run(async () => {
+    if (!upload) return
+    const receipt = await client.receiveResource(projectId,upload.operationId,upload.filename,upload.bytes,upload.sha256)
+    if (active.current) { setUpload(null); setPendingReceive(undefined); await open(receipt.resourceId); setNotice('已接收 Server 原版本 ' + receipt.versionId); onReceived() }
+  })
+  const resolveReceive = (resume = false) => run(async () => {
+    const receipt = await client.resolveResourceReceive(resume)
+    if (active.current) { setPendingReceive(undefined); setUpload(null); if (receipt?.projectId === projectId) { await open(receipt.resourceId); onReceived() } setNotice(receipt ? '原文件接收已核对 · ' + receipt.filename : '没有待核对接收') }
+  })
   const shown = resources.filter(resource => resource.kind !== 'capability' && resource.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))
   const blocked = disabled || busy
   return <View style={styles.panel}>
     <Text style={styles.heading}>授权资料</Text>
+    {canReceive && !upload && (!pendingReceive || pendingReceive.projectId === projectId) && <Pressable accessibilityRole="button" disabled={blocked || draft !== null} style={styles.row} onPress={() => void pick()}><Text>{pendingReceive ? '重新选择原文件' : '选择要接收的文件'}</Text></Pressable>}
+    {upload && <View style={styles.panel}><Text>接收至 {scopeName} · {upload.filename} · {upload.bytes.length} B</Text><Text selectable>SHA-256 {upload.sha256}</Text><Pressable accessibilityRole="button" disabled={blocked} style={styles.row} onPress={() => void receive()}><Text>{pendingReceive ? '按原操作身份接续接收' : '确认接收到 Server'}</Text></Pressable><Pressable accessibilityRole="button" disabled={blocked} style={styles.row} onPress={() => setUpload(null)}><Text>取消选择</Text></Pressable></View>}
+    {pendingReceive && <><Text>待核对接收 · {pendingReceive.filename}</Text><Pressable accessibilityRole="button" disabled={blocked} style={styles.row} onPress={() => void resolveReceive()}><Text>核对原文件接收结果</Text></Pressable>{pendingReceive.projectId !== null && <Pressable accessibilityRole="button" disabled={blocked} style={styles.row} onPress={() => void resolveReceive(true)}><Text>接续原项目接收</Text></Pressable>}</>}
     <TextInput accessibilityLabel="搜索资料" value={query} onChangeText={setQuery} placeholder="按资料名称搜索" style={styles.input}/>
     {shown.map(resource => <Pressable key={resource.id} accessibilityRole="button" disabled={blocked || draft !== null} onPress={() => void run(() => open(resource.id))} style={styles.row}><Text>{resource.name} · v{resource.version}</Text></Pressable>)}
     {!!notice && <Text accessibilityLiveRegion="polite">{notice}</Text>}
