@@ -41,6 +41,8 @@ import {openNativeAgentSsh,nativeAgentSsh} from './native-agent-ssh'
 import {prepareRemoteReadWorkspace,remoteHostConfigSchema,type RemoteHostConfig,type RemoteReadWorkspace} from './remote-workspace'
 import { saveNodeObservation,type NodeObservationPort } from './node-observation'
 import { ConnectionPanel } from '../server/ConnectionPanel'
+import type { CapturedMaterial } from '../server/CapturedMaterialPanel'
+import { nativeServerConnection } from '../server/native-connection'
 
 const incomingPort=Platform.OS==='android'?requireOptionalNativeModule<IncomingSharePort>('GoodBuddyIncomingShare'):null
 const voicePort=Platform.OS==='android'?requireOptionalNativeModule<VoicePort>('GoodBuddyVoice'):null
@@ -71,6 +73,7 @@ function NavigationButton({label,selected,onPress,wide}:{label:string;selected:b
 }
 export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const [page,setPage]=useState<Page>('chat')
+  const [capturedMaterial,setCapturedMaterial]=useState<CapturedMaterial|null>(null)
   const [scopeExpanded,setScopeExpanded]=useState(false)
   const scroll=useRef<ScrollView>(null)
   const followLatest=useRef(true)
@@ -679,6 +682,18 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     pending.current=run
   }
 
+  const receiveCapturedMaterial = async (row: MaterialRow) => {
+    if (!materialStore || !conversationId || row.conversationId!==conversationId || busy || active.current || reopening.current) return
+    if (capturedMaterial) { navigate('server'); return }
+    try {
+      const verified=await materialStore.verify(conversationId,row.id)
+      const saved=await nativeServerConnection.capturedReceive()
+      if(saved&&saved.sourceId!==row.id)throw new Error('请先接续原现场材料：'+saved.filename)
+      if (!mounted.current) return
+      setCapturedMaterial({operationId:saved?.operationId??Crypto.randomUUID(),sourceId:row.id,filename:verified.row.name,mimeType:verified.row.mimeType,sha256:verified.row.sha256,bytes:verified.bytes})
+      navigate('server')
+    } catch (error) { setMaterialStatus(error instanceof Error ? error.message : 'Original material is unavailable.') }
+  }
   const materialAction=(action:'pick'|'camera'|'observe-node'|'note'|'answer'|'preview'|'share'|'remove'|'play',id?:string)=>{
     if(!materialStore||!conversationId||busy||active.current||reopening.current)return
     reopening.current=true
@@ -961,7 +976,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           onScroll={event=>{if(page==='chat'){const {contentOffset,contentSize,layoutMeasurement}=event.nativeEvent;followLatest.current=contentSize.height-layoutMeasurement.height-contentOffset.y<100}}}
           scrollEventThrottle={32}
           onContentSizeChange={()=>{if(page==='chat'&&followLatest.current)scroll.current?.scrollToEnd({animated:false})}}>
-          {page==='server'&&<ConnectionPanel/>}
+          {page==='server'&&<ConnectionPanel captured={capturedMaterial} onCapturedDone={()=>setCapturedMaterial(null)}/>}
           {page==='conversations'&&<>
     <Text style={styles.heading}>Conversations</Text>
     <Pressable accessibilityRole="button" accessibilityLabel="Manage projects" style={styles.secondary} onPress={()=>navigate('projects')}><Text>Projects · {projects.length}</Text></Pressable>
@@ -1118,6 +1133,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           <Pressable accessibilityRole="button" disabled={busy||!transcribeEndpoint.trim()||!transcribeModel.trim()} style={styles.secondary} onPress={()=>confirmTranscription(row)}><Text>Review and transcribe</Text></Pressable>
           <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>{setTranscribeId(null);setTranscribeKey('')}}><Text>Close transcription setup</Text></Pressable>
         </View>}
+        <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={()=>void receiveCapturedMaterial(row)}><Text>{capturedMaterial ? '继续原 Server 接收' : '接收至 Server 资料或笔记'}</Text></Pressable>
         <Pressable accessibilityRole="button" accessibilityLabel={'Share '+row.name} disabled={busy} style={styles.secondary} onPress={()=>materialAction('share',row.id)}><Text>Share saved file</Text></Pressable>
       </>}
       {preview?.id===row.id&&<>

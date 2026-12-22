@@ -5,11 +5,12 @@ import { nativeServerConnection } from './native-connection'
 import { AssistantPanel } from './AssistantPanel'
 import { ResourcePanel } from './ResourcePanel'
 import { NotePanel } from './NotePanel'
+import { CapturedMaterialPanel, type CapturedMaterial } from './CapturedMaterialPanel'
 import { parseMobilePairing, ServerConnectionError, type ServerReadiness, type ServerProject, type ServerResource } from './connection'
 
 const readinessLabels = { ready: '成员身份已确认', pending: '等待管理员批准', disabled: '设备已停用', rejected: '设备申请已拒绝' }
 
-export function ConnectionPanel() {
+export function ConnectionPanel({captured,onCapturedDone}:{captured?:CapturedMaterial|null;onCapturedDone?:()=>void} = {}) {
   const [endpoint, setEndpoint] = useState('')
   const [username, setUsername] = useState('')
   const [secret, setSecret] = useState('')
@@ -122,6 +123,7 @@ export function ConnectionPanel() {
       <Pressable accessibilityRole="button" disabled={busy} accessibilityState={{ selected: scope === null }} style={styles.secondary} onPress={() => void browse(null)}><Text>个人资料</Text></Pressable>
       {projects.map(project => <Pressable key={project.id} accessibilityRole="button" disabled={busy} accessibilityState={{ selected: scope?.id === project.id }} style={styles.secondary} onPress={() => void browse(project)}><Text>{project.name}</Text></Pressable>)}
       {!!directoryMessage && <Text accessibilityLiveRegion="polite" style={styles.status}>{scope ? scope.name : '个人资料'} · {directoryMessage}</Text>}
+      {captured && <CapturedMaterialPanel key={captured.operationId} material={captured} projectId={scope?.id ?? null} scopeName={scope?.name ?? '个人空间'} canReceive={!scope || scope.ownerId===readiness.member.id} disabled={busy} onDone={()=>{onCapturedDone?.();void browse(scope)}}/>}
       <ResourcePanel key={readiness.member.id + ":resources:" + (scope?.id ?? "personal")} projectId={scope?.id ?? null} scopeName={scope?.name ?? "个人空间"} canReceive={!scope || scope.ownerId === readiness.member.id} resources={resources} disabled={busy} onReceived={() => void browse(scope)}/>
       <NotePanel key={readiness.member.id + ':notes:' + (scope?.id ?? 'personal')} projectId={scope?.id ?? null} scopeName={scope?.name ?? '个人空间'} disabled={busy} drafts={noteDrafts.current} draftKey={readiness.member.id + ':' + (scope?.id ?? 'personal')}/>
       <AssistantPanel key={readiness.member.id + ':' + (scope?.id ?? 'personal')} projectId={scope?.id ?? null} scopeName={scope?.name ?? '个人空间'} disabled={busy}/>

@@ -5,6 +5,8 @@ const pendingConversationSchema = z.object({ id: z.string().uuid(), requestId: z
 const pendingRevisionSchema = z.object({ projectId: z.string().nullable(), resourceId: z.string(), baseVersionId: z.string(), operationId: z.string().uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/) })
 const pendingReceiveSchema = z.object({ projectId: z.string().nullable(), operationId: z.string().uuid(), filename: z.string(), size: z.number().int().positive().max(10 * 1024 * 1024), sha256: z.string().regex(/^[a-f0-9]{64}$/) })
 const receiveReceiptSchema = z.object({ resourceId: z.string().uuid(), projectId: z.string().nullable(), versionId: z.string(), filename: z.string(), size: z.number(), sha256: z.string() })
+const capturedReceiveSchema = z.object({sourceId:z.string().uuid(),operationId:z.string().uuid(),projectId:z.string().nullable(),filename:z.string(),size:z.number().int().positive(),sha256:z.string().regex(/^[a-f0-9]{64}$/),target:z.enum(['resource','note']),receipt:receiveReceiptSchema.optional(),noteOperation:z.object({noteId:z.string().uuid(),entryId:z.string().uuid(),revision:z.number().int().nonnegative(),plainText:z.string().min(1).max(4000)}).optional()})
+export type CapturedReceive = z.infer<typeof capturedReceiveSchema>
 const selectedSourceSchema = z.object({ resourceId: z.string(), versionId: z.string(), sha256: z.string().regex(/^[a-f0-9]{64}$/) })
 export type SelectedServerSource = z.infer<typeof selectedSourceSchema>
 export type PendingResourceReceive = z.infer<typeof pendingReceiveSchema>
@@ -41,7 +43,7 @@ function matchesNoteOperation(note: ServerNoteDetail, operation: PendingNote) {
 }
 const connectionSchema = z.object({
   endpoint: z.string(), deviceId: z.string().uuid(), proof: z.string().regex(/^[a-f0-9]{64}$/),
-  username: z.string().min(1), memberId: z.string().min(1).optional(), pendingConversations: z.array(pendingConversationSchema).optional(), preferredModel: z.string().min(1).max(200).optional(), pendingRevision: pendingRevisionSchema.optional(), pendingReceive: pendingReceiveSchema.optional(), pendingNote: pendingNoteSchema.optional()
+  username: z.string().min(1), memberId: z.string().min(1).optional(), pendingConversations: z.array(pendingConversationSchema).optional(), preferredModel: z.string().min(1).max(200).optional(), pendingRevision: pendingRevisionSchema.optional(), pendingReceive: pendingReceiveSchema.optional(), pendingNote: pendingNoteSchema.optional(), capturedReceive:capturedReceiveSchema.optional()
 }).strict()
 const statusSchema = z.object({
   id: z.string(), authenticationMode: z.literal('account'), member: memberSchema,
@@ -317,11 +319,71 @@ export class ServerConnectionClient {
   private receivePath(projectId: string | null) {
     return (projectId === null ? 'member' : 'member/projects/' + encodeURIComponent(projectId)) + '/receive-resource'
   }
+  clearUnacceptedCapturedReceive(operationId:string) {
+    return this.serialize(async () => {
+      const connection=await this.readyConnection(), value=connection.capturedReceive
+      if(!value || value.operationId!==operationId || value.receipt || connection.pendingReceive?.operationId===operationId)throw new Error('原文件接收结果尚未确认。')
+      await this.storage.save({...connection,capturedReceive:undefined})
+    })
+  }
+  async capturedReceive() { return (await this.stored())?.capturedReceive }
+  rememberCapturedReceive(input: CapturedReceive) {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection(), value = capturedReceiveSchema.parse(input)
+      const existing = connection.capturedReceive
+      if (existing && JSON.stringify(existing)!==JSON.stringify(value)) throw new Error('请先接续原现场材料。')
+      await this.storage.save({...connection,capturedReceive:value})
+    })
+  }
+  rememberCapturedNote(operationId:string, noteOperation:NonNullable<CapturedReceive['noteOperation']>) {
+    return this.serialize(async () => {
+      const connection=await this.readyConnection(), value=connection.capturedReceive
+      if(!value || value.operationId!==operationId || !value.receipt)throw new Error('原文件接收未确认。')
+      if(value.noteOperation && JSON.stringify(value.noteOperation)!==JSON.stringify(noteOperation))throw new Error('请先核对原笔记操作。')
+      await this.storage.save({...connection,capturedReceive:capturedReceiveSchema.parse({...value,noteOperation})})
+    })
+  }
+  clearUnacceptedCapturedNote(operationId:string,entryId:string) {
+    return this.serialize(async () => {
+      const connection=await this.readyConnection(), value=connection.capturedReceive
+      if(!value || value.operationId!==operationId || value.noteOperation?.entryId!==entryId || connection.pendingNote)throw new Error('原记录结果尚未确认。')
+      await this.storage.save({...connection,capturedReceive:{...value,noteOperation:undefined}})
+    })
+  }
+  resolveCapturedNote() {
+    return this.serialize(async () => {
+      const connection=await this.readyConnection(), value=connection.capturedReceive
+      if(!value?.noteOperation || !value.receipt)throw new Error('暂无待核对笔记。')
+      const op=value.noteOperation
+      const note=this.checkedNote(await this.request(connection,this.notePath(value.projectId,'/'+encodeURIComponent(op.noteId))),value.projectId,op.noteId)
+      const selection={kind:'append' as const,projectId:value.projectId,noteId:op.noteId,entryId:op.entryId,revision:op.revision,plainText:op.plainText,attachment:{resourceId:value.receipt.resourceId,versionId:value.receipt.versionId,sha256:value.receipt.sha256}}
+      if(!matchesNoteOperation(note,selection))throw new Error('原记录尚未确认，请按原身份接续。')
+      await this.storage.save({...connection,capturedReceive:undefined,...(connection.pendingNote?.kind==='append'&&connection.pendingNote.entryId===op.entryId?{pendingNote:undefined}:{})})
+      return note
+    })
+  }
+  finishCapturedReceive(operationId: string) {
+    return this.serialize(async () => {
+      const connection=await this.readyConnection(), existing=connection.capturedReceive
+      if (!existing || existing.operationId!==operationId || !existing.receipt || existing.noteOperation) throw new Error('请先核对原现场材料接收。')
+      await this.storage.save({...connection,capturedReceive:undefined})
+    })
+  }
+  readCapturedReceipt(projectId:string|null,operationId:string) {
+    return this.serialize(async () => {
+      const connection=await this.readyConnection(), value=connection.capturedReceive
+      if (!value || value.projectId!==projectId || value.operationId!==operationId) throw new Error('原现场材料操作不匹配。')
+      const result=receiveReceiptSchema.parse(await this.request(connection,this.receivePath(projectId)+'/'+encodeURIComponent(operationId)))
+      if(result.resourceId!==operationId||result.sha256!==value.sha256||result.filename!==value.filename||result.size!==value.size||result.projectId!==projectId)throw new Error('原现场材料接收回执不匹配。')
+      await this.storage.save({...connection,capturedReceive:{...value,receipt:result},...(connection.pendingReceive?.operationId===operationId?{pendingReceive:undefined}:{})})
+      return result
+    })
+  }
   async pendingResourceReceive() { return (await this.stored())?.pendingReceive }
   private async acceptReceive(connection: ServerConnection, pending: PendingResourceReceive, raw: unknown) {
     const result = receiveReceiptSchema.parse(raw)
     if (result.resourceId !== pending.operationId || result.projectId !== pending.projectId || result.filename !== pending.filename || result.size !== pending.size || result.sha256 !== pending.sha256) throw new Error('原资料接收回执不匹配。')
-    await this.storage.save({ ...connection, pendingReceive: undefined })
+    await this.storage.save({ ...connection, pendingReceive: undefined, ...(connection.capturedReceive?.operationId===pending.operationId?{capturedReceive:{...connection.capturedReceive,receipt:result}}:{}) })
     return result
   }
   receiveResource(projectId: string | null, operationId: string, filename: string, bytes: Uint8Array, sha256: string) {
@@ -483,7 +545,7 @@ export class ServerConnectionClient {
         await this.storage.save({...saved,pendingNote:undefined})
         return note
       } catch (error) {
-        if (error instanceof ServerConnectionError && error.status >= 400 && error.status < 500 && error.status !== 408) await this.storage.save({...saved,pendingNote:undefined})
+        if (!connection.pendingNote && error instanceof ServerConnectionError && error.status >= 400 && error.status < 500 && error.status !== 408) await this.storage.save({...saved,pendingNote:undefined})
         throw error
       }
     })
