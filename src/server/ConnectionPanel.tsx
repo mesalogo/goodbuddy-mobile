@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { CameraView, useCameraPermissions } from 'expo-camera'
 import { nativeServerConnection } from './native-connection'
-import { parseMobilePairing, ServerConnectionError, type ServerReadiness } from './connection'
+import { parseMobilePairing, ServerConnectionError, type ServerReadiness, type ServerProject, type ServerResource } from './connection'
 
 const readinessLabels = { ready: '成员身份已确认', pending: '等待管理员批准', disabled: '设备已停用', rejected: '设备申请已拒绝' }
 
@@ -17,13 +17,17 @@ export function ConnectionPanel() {
   const scanned = useRef(false)
   const [saved, setSaved] = useState(false)
   const [readiness, setReadiness] = useState<ServerReadiness | null>(null)
+  const [projects, setProjects] = useState<ServerProject[]>([])
+  const [resources, setResources] = useState<ServerResource[]>([])
+  const [scope, setScope] = useState<ServerProject | null>(null)
+  const [directoryMessage, setDirectoryMessage] = useState('')
   const [busy, setBusy] = useState(true)
   const [message, setMessage] = useState('正在读取接入信息…')
   const inFlight = useRef(true)
   const mounted = useRef(true)
 
   const apply = (result: ServerReadiness) => {
-    if (mounted.current) { setReadiness(result); setMessage(readinessLabels[result.state]) }
+    if (mounted.current) { setReadiness(result); setMessage(readinessLabels[result.state]); setProjects([]); setResources([]); setScope(null); setDirectoryMessage('') }
   }
   const errorMessage = (error: unknown) => error instanceof ServerConnectionError ? error.message : '接入未确认，请核对地址、账号及当前设备状态。'
   useEffect(() => {
@@ -42,7 +46,7 @@ export function ConnectionPanel() {
 
   const run = async (register: boolean) => {
     if (inFlight.current) return
-    inFlight.current = true; setBusy(true); setReadiness(null); setMessage('正在核对 Server…')
+    inFlight.current = true; setBusy(true); setReadiness(null); setProjects([]); setResources([]); setScope(null); setDirectoryMessage(''); setMessage('正在核对 Server…')
     try {
       apply(register
         ? await nativeServerConnection.connect(endpoint, { username: username.trim(), password: secret, pairingCode: pairingCode.trim() || undefined }, confirmHttp)
@@ -57,6 +61,24 @@ export function ConnectionPanel() {
       inFlight.current = false
       if (mounted.current) { setSecret(''); setBusy(false) }
     }
+  }
+
+  const browse = async (project: ServerProject | null, refreshProjects = false) => {
+    if (inFlight.current) return
+    inFlight.current = true; setBusy(true); setResources([]); setScope(project); setDirectoryMessage('正在读取授权范围…')
+    if (refreshProjects) setProjects([])
+    try {
+      if (refreshProjects) {
+        const rows = await nativeServerConnection.projects()
+        if (mounted.current) setProjects(rows)
+      }
+      const rows = await nativeServerConnection.projectResources(project?.id ?? null)
+      if (mounted.current) { setResources(rows); setDirectoryMessage(rows.length ? '已读取授权资料' : '此范围暂无可访问资料') }
+    } catch (error) {
+      if (mounted.current) {
+        setProjects([]); setResources([]); setScope(null); setReadiness(null); setDirectoryMessage(''); setMessage(errorMessage(error) + ' 请刷新原设备状态。')
+      }
+    } finally { inFlight.current = false; if (mounted.current) setBusy(false) }
   }
 
   return <View style={styles.panel}>
@@ -86,10 +108,18 @@ export function ConnectionPanel() {
     <TextInput accessibilityLabel="Server 地址" value={endpoint} onChangeText={value => { setEndpoint(value); setConfirmHttp(false) }} editable={!busy && !saved} autoCapitalize="none" autoCorrect={false} keyboardType="url" maxLength={300} placeholder="https://server.example" style={styles.input}/>
     <TextInput accessibilityLabel="成员账号" value={username} onChangeText={setUsername} editable={!busy && !saved} autoCapitalize="none" autoCorrect={false} maxLength={64} placeholder="成员账号" style={styles.input}/>
     <TextInput accessibilityLabel="成员密码" value={secret} onChangeText={setSecret} editable={!busy} secureTextEntry autoCapitalize="none" maxLength={1024} placeholder="成员密码" style={styles.input}/>
-      <TextInput accessibilityLabel="手机接入码" value={pairingCode} onChangeText={setPairingCode} editable={!busy} secureTextEntry autoCapitalize="none" autoCorrect={false} maxLength={32} placeholder="手机接入码（可选）" style={styles.input}/>
+    <TextInput accessibilityLabel="手机接入码" value={pairingCode} onChangeText={setPairingCode} editable={!busy} secureTextEntry autoCapitalize="none" autoCorrect={false} maxLength={32} placeholder="手机接入码（可选）" style={styles.input}/>
     {endpoint.trim().startsWith('http:') && <Pressable accessibilityRole="checkbox" accessibilityState={{checked: confirmHttp}} disabled={busy} onPress={() => setConfirmHttp(!confirmHttp)} style={styles.secondary}><Text>{confirmHttp ? '☑' : '☐'} 我确认此内网 HTTP 地址，凭据将通过未加密连接发送</Text></Pressable>}
     <Pressable accessibilityRole="button" disabled={busy || scanning || !endpoint.trim() || !username.trim() || !secret || (endpoint.trim().startsWith('http:') && !confirmHttp)} style={[styles.button, busy && styles.disabled]} onPress={() => void run(true)}><Text style={styles.buttonText}>认证并连接</Text></Pressable>
     {saved && <Pressable accessibilityRole="button" disabled={busy} onPress={() => void run(false)} style={styles.secondary}><Text>刷新原设备状态</Text></Pressable>}
+    {readiness?.state === 'ready' && <View style={styles.directory}>
+      <Text style={styles.heading}>组织工作空间</Text>
+      <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={() => void browse(null, true)}><Text>读取已授权项目</Text></Pressable>
+      <Pressable accessibilityRole="button" disabled={busy} accessibilityState={{ selected: scope === null }} style={styles.secondary} onPress={() => void browse(null)}><Text>个人资料</Text></Pressable>
+      {projects.map(project => <Pressable key={project.id} accessibilityRole="button" disabled={busy} accessibilityState={{ selected: scope?.id === project.id }} style={styles.secondary} onPress={() => void browse(project)}><Text>{project.name}</Text></Pressable>)}
+      {!!directoryMessage && <Text accessibilityLiveRegion="polite" style={styles.status}>{scope ? scope.name : '个人资料'} · {directoryMessage}</Text>}
+      {resources.map(resource => <View key={resource.id} style={styles.resource}><Text style={styles.status}>{resource.name}</Text><Text style={styles.status}>{resource.kind} · v{resource.version}</Text></View>)}
+    </View>}
   </View>
 }
 
@@ -101,5 +131,7 @@ const styles = StyleSheet.create({
   button: { minHeight: 48, padding: 12, borderRadius: 8, backgroundColor: '#1f5f8b', alignItems: 'center', justifyContent: 'center' },
   buttonText: { fontWeight: '600', color: '#fff' },
   secondary: { minHeight: 48, padding: 12, borderRadius: 8, backgroundColor: '#edf2f6', justifyContent: 'center' },
-  disabled: { opacity: 0.6 }
+  disabled: { opacity: 0.6 },
+  directory: { gap: 8, paddingTop: 16, borderTopWidth: 1, borderTopColor: '#dce2e8' },
+  resource: { padding: 8, gap: 4, backgroundColor: '#f4f6f8', borderRadius: 6 }
 })

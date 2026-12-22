@@ -74,6 +74,31 @@ test('accepts the server canonical account casing after enrollment and lost-resp
   assert.equal((await client.connect(endpoint, { ...credentials, username: member.username.toUpperCase(), pairingCode: undefined }, false)).state, 'ready')
 })
 
+test('reads project resources through the selected scope and rechecks device approval', async () => {
+  let saved: ServerConnection | null = { endpoint, deviceId, proof: device.proof, username: member.username, memberId: member.id }
+  const project = { id: 'project-a', name: 'Project A', description: '', ownerId: member.id, updatedAt: 'fixture' }
+  const resource = { id: 'file-a', name: 'File A', kind: 'document', version: 1, updatedAt: 'fixture' }
+  const calls: string[] = []
+  let approved = true
+  const client = new ServerConnectionClient({ load: async () => saved, save: async connection => { saved = connection } }, async () => device, async input => {
+    const path = String(input).split('/api/v1/device-sharing/')[1]
+    calls.push(path)
+    if (path === 'status') return Response.json(status(approved ? 'approved' : 'disabled'))
+    if (path === 'member/session') return Response.json({ authenticated: true, deviceId, member })
+    if (path === 'member/projects') return Response.json({ projects: [project] })
+    if (path === 'member/projects/project-a/resources') return Response.json({ resources: [resource] })
+    if (path === 'member/resources') return Response.json({ resources: [] })
+    throw new Error('unexpected path')
+  })
+  assert.deepEqual(await client.projects(), [project])
+  assert.deepEqual(await client.projectResources(project.id), [resource])
+  assert.deepEqual(await client.projectResources(null), [])
+  assert.deepEqual(calls, ['status', 'member/session', 'member/projects', 'status', 'member/session', 'member/projects/project-a/resources', 'status', 'member/session', 'member/resources'])
+  approved = false
+  await assert.rejects(client.projectResources(project.id), /批准/)
+  assert.equal(calls.at(-1), 'status')
+})
+
 test('requires explicit HTTP address confirmation before sending credentials and rejects invalid pairing payloads', async () => {
   const client = new ServerConnectionClient({ load: async () => null, save: async () => { throw new Error('unexpected save') } }, async () => device, async () => { throw new Error('unexpected request') })
   await assert.rejects(client.connect('http://192.168.1.2:8088', credentials, false), /内网地址/)

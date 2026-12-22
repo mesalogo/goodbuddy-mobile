@@ -10,6 +10,10 @@ const statusSchema = z.object({
   registrationStatus: z.enum(['approved', 'pending', 'disabled', 'rejected'])
 })
 const sessionSchema = z.object({ authenticated: z.literal(true), deviceId: z.string(), member: memberSchema })
+const projectSchema = z.object({ id: z.string().min(1), name: z.string(), description: z.string(), ownerId: z.string(), updatedAt: z.string() })
+const resourceSchema = z.object({ id: z.string().min(1), name: z.string(), kind: z.enum(['document', 'knowledge', 'capability']), version: z.number(), updatedAt: z.string() })
+export type ServerProject = z.infer<typeof projectSchema>
+export type ServerResource = z.infer<typeof resourceSchema>
 
 export type ServerConnection = z.infer<typeof connectionSchema>
 export type ServerMember = z.infer<typeof memberSchema>
@@ -129,6 +133,29 @@ export class ServerConnectionClient {
 
   refresh(): Promise<ServerReadiness> {
     return this.serialize(() => this.readStatus())
+  }
+
+  private async readyConnection() {
+    const readiness = await this.readStatus()
+    if (readiness.state !== 'ready') throw new Error('需要已获批准的成员身份。')
+    const connection = await this.storage.load()
+    if (!connection || connection.memberId !== readiness.member.id) throw new Error('Server 成员身份不匹配。')
+    return connection
+  }
+
+  projects(): Promise<ServerProject[]> {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      return z.object({ projects: z.array(projectSchema) }).parse(await this.request(connection, 'member/projects')).projects
+    })
+  }
+
+  projectResources(projectId: string | null): Promise<ServerResource[]> {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      const path = projectId === null ? 'member/resources' : 'member/projects/' + encodeURIComponent(projectId) + '/resources'
+      return z.object({ resources: z.array(resourceSchema) }).parse(await this.request(connection, path)).resources
+    })
   }
 
   private async readStatus(): Promise<ServerReadiness> {
