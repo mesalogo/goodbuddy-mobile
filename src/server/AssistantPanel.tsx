@@ -44,6 +44,12 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
   const selected = useRef<string | null>(null)
   const describe = (error: unknown) => error instanceof Error ? error.message : 'Server 助手暂不可用。'
   const running = detail?.turns.find(turn => turn.state === 'running')
+  const visibleAttention = detail ? [
+    ...attention.filter(task => task.conversationId !== detail.id),
+    ...(detail.tasks ?? [])
+      .filter(task => ['running', 'waiting_approval', 'failed', 'interrupted'].includes(task.status))
+      .map(task => ({ ...task, artifact: undefined, conversationTitle: detail.title }))
+  ] : attention
   const loadDetail = async (id: string) => {
     const next = await client.conversation(id, projectId)
     if (active.current && selected.current === id) { setDetail(value => value && value.id === id && value.revision > next.revision ? value : next); setMessage(next.turns.length ? states[next.turns.at(-1)!.state] : '会话已就绪') }
@@ -57,9 +63,9 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
     finally { inFlight.current = false; if (active.current) setBusy(false) }
   }
   const refresh = () => run(async () => {
-    const [next, rows, pending, preferred] = await Promise.all([client.assistantCatalog(projectId), client.conversations(projectId), client.pendingConversation(projectId), client.preferredModel()])
+    const [next, rows, pending, preferred, tasks] = await Promise.all([client.assistantCatalog(projectId), client.conversations(projectId), client.pendingConversation(projectId), client.preferredModel(), client.attentionTasks(projectId)])
     if (!active.current) return
-    setCatalog(next); setConversations(rows)
+    setCatalog(next); setConversations(rows); setAttention(tasks)
     setModel(next.models.some(option => option.alias === preferred && option.available) ? preferred : undefined)
     setMessage(next.defaultModel ? '已准备好' : issueLabels[next.modelIssue ?? ''] ?? '当前没有可用模型。')
     const id = pending?.id ?? selected.current ?? rows[0]?.id
@@ -93,8 +99,9 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
       if (active.current) setModel(choice)
     })
   }
-  const choose = (id: string) => run(async () => { if (uncertain) return; selected.current = id; setDetail(null); setCapture(null); setNoteLinks([]); setUncertain(null); setPrompt(''); setTaskTitle(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); await loadDetail(id) })
+  const choose = (id: string) => run(async () => { if (uncertain) return; setAttention(visibleAttention); selected.current = id; setDetail(null); setCapture(null); setNoteLinks([]); setUncertain(null); setPrompt(''); setTaskTitle(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); await loadDetail(id) })
   const create = () => run(async () => {
+    setAttention(visibleAttention)
     const id = Crypto.randomUUID()
     selected.current = id; setUncertain({ id }); setDetail(null); setCapture(null); setNoteLinks([])
     await client.rememberConversation(projectId, id)
@@ -174,7 +181,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
     <Text accessibilityLiveRegion="polite" style={styles.text}>{message}</Text>
     <Pressable accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void refresh()}><Text>刷新会话及授权能力</Text></Pressable>
     <Pressable accessibilityRole="button" disabled={disabled||busy||!!uncertain} style={styles.secondary} onPress={()=>void run(async()=>{const rows=await client.attentionTasks(projectId);if(active.current)setAttention(rows)})}><Text>查看需关注的任务</Text></Pressable>
-    {attention.map(task=><Pressable accessibilityRole="button" key={task.id} disabled={disabled||busy||!!uncertain} style={styles.secondary} onPress={()=>void choose(task.conversationId)}><Text>{task.title} · {task.status} · {task.conversationTitle}</Text></Pressable>)}
+    {visibleAttention.map(task=><Pressable accessibilityRole="button" key={task.id} disabled={disabled||busy||!!uncertain} style={styles.secondary} onPress={()=>void choose(task.conversationId)}><Text>{task.title} · {task.status} · {task.conversationTitle}</Text></Pressable>)}
     {conversations.map(row => <Pressable key={row.id} accessibilityRole="button" disabled={disabled || busy || !!uncertain} accessibilityState={{ selected: detail?.id === row.id }} style={styles.secondary} onPress={() => void choose(row.id)}><Text>{row.title}{detail?.id === row.id ? ' ✓' : ''}</Text></Pressable>)}
     <TextInput accessibilityLabel="新会话名称" value={title} onChangeText={setTitle} editable={!disabled && !busy} maxLength={120} placeholder="新会话名称（可选）" style={styles.input}/>
     <Pressable accessibilityRole="button" disabled={disabled || busy || !!uncertain} style={styles.secondary} onPress={() => void create()}><Text>新建共享会话</Text></Pressable>
