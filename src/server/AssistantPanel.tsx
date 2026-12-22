@@ -129,6 +129,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
       {running && <Pressable accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void run(async () => { await client.cancelConversationRequest(detail.id, running.requestId); await loadDetail(detail.id) })}><Text>取消当前请求</Text></Pressable>}
       {catalog?.defaultModel && <>
         <Text style={styles.text}>默认模型 · {catalog.defaultModel}</Text>
+        <Text style={styles.text}>可用工具 · {catalog.tools.map(tool => (tool.label ?? toolLabels[tool.name] ?? tool.name) + (tool.action === 'read' ? '（读取）' : tool.action === 'write' ? '（写入）' : '（执行）')).join('、')}</Text>
         <Pressable accessibilityRole="button" disabled={disabled || busy || !!running} accessibilityState={{ selected: model === undefined }} style={styles.secondary} onPress={() => setModel(undefined)}><Text>自动选择</Text></Pressable>
         {catalog.models.map(option => <Pressable key={option.alias} accessibilityRole="button" disabled={disabled || busy || !!running || !option.available} accessibilityState={{ selected: model === option.alias }} style={styles.secondary} onPress={() => setModel(option.alias)}><Text>{option.name}{!option.available ? '（不可用）' : model === option.alias ? ' ✓' : ''}</Text></Pressable>)}
         <TextInput accessibilityLabel="向组织助手提问" multiline value={prompt} maxLength={8000} editable={!disabled && !busy && !running && !uncertain} onChangeText={setPrompt} placeholder="向组织助手提问" style={styles.input}/>
