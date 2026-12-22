@@ -17,17 +17,28 @@ const noteSourceSchema = noteSourceSelectionSchema.extend({conversationTitle:z.s
 const noteLinkSchema = z.object({noteId:noteIdSchema,entryId:noteIdSchema,title:z.string(),source:noteSourceSchema})
 export type NoteSourceSelection = z.infer<typeof noteSourceSelectionSchema>
 export type NoteLink = z.infer<typeof noteLinkSchema>
-const noteEntrySchema = z.object({ id:noteIdSchema,noteId:noteIdSchema,authorId:z.string(),plainText:z.string(),source:noteSourceSchema.optional(),revision:z.number().int().positive(),createdAt:z.string(),updatedAt:z.string() })
+const noteAttachmentSchema = z.discriminatedUnion('state',[z.object({state:z.literal('unavailable')}),selectedSourceSchema.extend({state:z.literal('ready'),version:z.object({resourceId:z.string(),id:z.string(),filename:z.string(),size:z.number().int().nonnegative().max(10*1024*1024),sha256:z.string(),createdAt:z.string(),download:z.boolean()})})])
+const noteEntrySchema = z.object({ id:noteIdSchema,noteId:noteIdSchema,authorId:z.string(),plainText:z.string(),source:noteSourceSchema.optional(),attachment:noteAttachmentSchema.optional(),revision:z.number().int().positive(),createdAt:z.string(),updatedAt:z.string() })
 const noteSummarySchema = z.object({ id:noteIdSchema,ownerId:z.string(),projectId:noteScopeSchema,title:z.string(),revision:z.number().int().nonnegative(),createdAt:z.string(),updatedAt:z.string(),preview:z.string(),entryCount:z.number().int().nonnegative() })
 const noteDetailSchema = noteSummarySchema.extend({ entries:z.array(noteEntrySchema) })
 const pendingNoteSchema = z.discriminatedUnion('kind',[
   z.object({kind:z.literal('create'),projectId:noteScopeSchema,noteId:noteIdSchema,title:z.string().min(1).max(120)}),
-  z.object({kind:z.literal('append'),projectId:noteScopeSchema,noteId:noteIdSchema,entryId:noteIdSchema,revision:z.number().int().nonnegative(),plainText:z.string().min(1).max(4000)}),
+  z.object({kind:z.literal('append'),projectId:noteScopeSchema,noteId:noteIdSchema,entryId:noteIdSchema,revision:z.number().int().nonnegative(),plainText:z.string().min(1).max(4000),attachment:selectedSourceSchema.optional()}),
   z.object({kind:z.literal('capture'),projectId:noteScopeSchema,noteId:noteIdSchema,entryId:noteIdSchema,revision:z.number().int().nonnegative(),source:noteSourceSelectionSchema})
 ])
 export type ServerNote = z.infer<typeof noteSummarySchema>
 export type ServerNoteDetail = z.infer<typeof noteDetailSchema>
 export type PendingNote = z.infer<typeof pendingNoteSchema>
+function matchesNoteOperation(note: ServerNoteDetail, operation: PendingNote) {
+  if (operation.kind === 'create') return note.title === operation.title
+  const entry = note.entries.find(row => row.id === operation.entryId)
+  if (!entry) return false
+  if (operation.kind === 'capture') return entry.source?.conversationId === operation.source.conversationId && entry.source.requestId === operation.source.requestId && entry.source.part === operation.source.part
+  if (entry.plainText !== operation.plainText) return false
+  if (!operation.attachment) return !entry.attachment
+  const ref = entry.attachment
+  return ref?.state === 'unavailable' || (ref?.state === 'ready' && ref.resourceId === operation.attachment.resourceId && ref.versionId === operation.attachment.versionId && ref.sha256 === operation.attachment.sha256)
+}
 const connectionSchema = z.object({
   endpoint: z.string(), deviceId: z.string().uuid(), proof: z.string().regex(/^[a-f0-9]{64}$/),
   username: z.string().min(1), memberId: z.string().min(1).optional(), pendingConversations: z.array(pendingConversationSchema).optional(), preferredModel: z.string().min(1).max(200).optional(), pendingRevision: pendingRevisionSchema.optional(), pendingReceive: pendingReceiveSchema.optional(), pendingNote: pendingNoteSchema.optional()
@@ -465,11 +476,10 @@ export class ServerConnectionClient {
       const saved = {...connection,pendingNote:operation}
       await this.storage.save(saved)
       const tail = operation.kind === 'create' ? '' : '/'+encodeURIComponent(operation.noteId)+'/entries'
-      const body = operation.kind === 'create' ? {id:operation.noteId,title:operation.title} : {id:operation.entryId,revision:operation.revision,...(operation.kind === 'capture' ? {source:operation.source} : {plainText:operation.plainText})}
+      const body = operation.kind === 'create' ? {id:operation.noteId,title:operation.title} : {id:operation.entryId,revision:operation.revision,...(operation.kind === 'capture' ? {source:operation.source} : {plainText:operation.plainText,...(operation.attachment?{attachment:operation.attachment}:{})})}
       try {
         const note = this.checkedNote(await this.request(connection,this.notePath(operation.projectId,tail),body),operation.projectId,operation.noteId)
-        if (operation.kind === 'create' && note.title !== operation.title) throw new Error('原笔记名称不匹配。')
-        if (operation.kind !== 'create' && !note.entries.some(entry => entry.id === operation.entryId && (operation.kind === 'append' ? entry.plainText === operation.plainText : entry.source?.conversationId === operation.source.conversationId && entry.source.requestId === operation.source.requestId && entry.source.part === operation.source.part))) throw new Error('原记录尚未确认。')
+        if (!matchesNoteOperation(note,operation)) throw new Error('原笔记操作尚未确认，请核对后按原身份接续。')
         await this.storage.save({...saved,pendingNote:undefined})
         return note
       } catch (error) {
@@ -483,8 +493,7 @@ export class ServerConnectionClient {
       const connection = await this.readyConnection(), operation = connection.pendingNote
       if (!operation) return null
       const note = this.checkedNote(await this.request(connection,this.notePath(operation.projectId,'/'+encodeURIComponent(operation.noteId))),operation.projectId,operation.noteId)
-      if (operation.kind !== 'create' && !note.entries.some(entry => entry.id === operation.entryId && (operation.kind === 'append' ? entry.plainText === operation.plainText : entry.source?.conversationId === operation.source.conversationId && entry.source.requestId === operation.source.requestId && entry.source.part === operation.source.part))) throw new Error('Server 尚未找到原记录，请核对后按原身份接续。')
-      if (operation.kind === 'create' && note.title !== operation.title) throw new Error('原笔记名称不匹配。')
+      if (!matchesNoteOperation(note,operation)) throw new Error('原笔记操作尚未确认，请核对后按原身份接续。')
       await this.storage.save({...connection,pendingNote:undefined})
       return note
     })
