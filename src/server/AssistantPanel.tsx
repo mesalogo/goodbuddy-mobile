@@ -8,7 +8,7 @@ import type { CapturedMaterial } from './CapturedMaterialPanel'
 import { ServerWorkspacePanel } from './ServerWorkspacePanel'
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { nativeServerConnection as client } from './native-connection'
-import { ServerConnectionError, type ServerConversation, type ServerConversationDetail, type ServerAssistantCatalog, type SelectedServerSource, type ServerResource, type ServerNote, type NoteSourceSelection, type NoteLink, type SelectedServerNote, type ServerNoteDetail, type CurrentRequestMaterial } from './connection'
+import { ServerConnectionError, type ServerConversation, type ServerConversationDetail, type ServerAssistantCatalog, type SelectedServerSource, type ServerResource, type ServerNote, type NoteSourceSelection, type NoteLink, type SelectedServerNote, type ServerNoteDetail, type CurrentRequestMaterial, type TaskAttention } from './connection'
 
 const issueLabels: Record<string, string> = {
   NO_GATEWAY_CONFIG: '管理员尚未分配模型。', NO_AVAILABLE_MODEL: '当前没有可用模型。',
@@ -24,6 +24,8 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
   const [detail, setDetail] = useState<ServerConversationDetail | null>(null)
   const [model, setModel] = useState<string | undefined>()
   const [prompt, setPrompt] = useState('')
+  const [taskTitle,setTaskTitle]=useState('')
+  const [attention,setAttention]=useState<TaskAttention[]>([])
   const [sourceRows, setSourceRows] = useState<ServerResource[] | null>(null)
   const [selectedSources, setSelectedSources] = useState<(SelectedServerSource & {name:string; filename:string})[]>([])
   const [materials,setMaterials] = useState<CurrentRequestMaterial[]>([])
@@ -91,7 +93,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
       if (active.current) setModel(choice)
     })
   }
-  const choose = (id: string) => run(async () => { if (uncertain) return; selected.current = id; setDetail(null); setCapture(null); setNoteLinks([]); setUncertain(null); setPrompt(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); await loadDetail(id) })
+  const choose = (id: string) => run(async () => { if (uncertain) return; selected.current = id; setDetail(null); setCapture(null); setNoteLinks([]); setUncertain(null); setPrompt(''); setTaskTitle(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); await loadDetail(id) })
   const create = () => run(async () => {
     const id = Crypto.randomUUID()
     selected.current = id; setUncertain({ id }); setDetail(null); setCapture(null); setNoteLinks([])
@@ -101,18 +103,20 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
     catch (error) { if (error instanceof ServerConnectionError && error.status > 0 && error.status < 500) { await client.clearPendingConversation(id); setUncertain(null); selected.current = null } throw error }
     await client.clearPendingConversation(id)
     if (!active.current) return
-    setUncertain(null); setTitle(''); setPrompt(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); setConversations(rows => [row, ...rows]); await loadDetail(id)
+    setUncertain(null); setTitle(''); setPrompt(''); setTaskTitle(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); setConversations(rows => [row, ...rows]); await loadDetail(id)
   })
-  const send = () => run(async () => {
+  const send = (asTask=false) => run(async () => {
     if (!detail || running || uncertain || !prompt.trim()) return
     const requestId = Crypto.randomUUID(), id = detail.id
+    const task=asTask?{id:Crypto.randomUUID(),title:taskTitle.trim()}:undefined
+    if(asTask&&!task?.title)return
     setUncertain({ id, requestId }); setMessage('正在提交请求…')
     await client.rememberConversation(projectId, id, requestId)
     try {
-      await client.startConversationRequest(id, { requestId, revision: detail.revision, prompt: prompt.trim(), ...(model ? { model } : {}), ...(selectedSources.length ? { selectedSources: selectedSources.map(({resourceId,versionId,sha256}) => ({resourceId,versionId,sha256})) } : {}), ...(selectedNotes.length ? {selectedNotes:selectedNotes.map(({noteId,entryId,revision})=>({noteId,entryId,revision}))} : {}),...(materials.length?{materials}:{}) })
+      await client.startConversationRequest(id, { requestId, revision: detail.revision, prompt: prompt.trim(), ...(model ? { model } : {}), ...(selectedSources.length ? { selectedSources: selectedSources.map(({resourceId,versionId,sha256}) => ({resourceId,versionId,sha256})) } : {}), ...(selectedNotes.length ? {selectedNotes:selectedNotes.map(({noteId,entryId,revision})=>({noteId,entryId,revision}))} : {}),...(materials.length?{materials}:{}),...(task?{task}:{}) })
       await client.clearPendingConversation(id, requestId)
       if (!active.current) return
-      setPrompt(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); setUncertain(null); await loadDetail(id)
+      setPrompt(''); setTaskTitle(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); setUncertain(null); await loadDetail(id)
     } catch (error) {
       if (error instanceof ServerConnectionError && error.status > 0 && error.status < 500) { await client.clearPendingConversation(id, requestId); setUncertain(null) }
       throw error
@@ -161,7 +165,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
       setMessage('Server 尚未找到原请求，请继续核对。'); return
     }
     await client.clearPendingConversation(id, uncertain.requestId)
-    setUncertain(null); setPrompt(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); setConversations(await client.conversations(projectId))
+    setUncertain(null); setPrompt(''); setTaskTitle(''); setSelectedSources([]); setSourceRows(null); setSelectedNotes([]); setAvailableNotes(null); setOpenedNote(null); setMaterials([]); setConversations(await client.conversations(projectId))
   })
   return <View style={styles.panel}>
     <Text style={styles.title}>{scopeName} · 智能助手</Text>
@@ -169,6 +173,8 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
 
     <Text accessibilityLiveRegion="polite" style={styles.text}>{message}</Text>
     <Pressable accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void refresh()}><Text>刷新会话及授权能力</Text></Pressable>
+    <Pressable accessibilityRole="button" disabled={disabled||busy||!!uncertain} style={styles.secondary} onPress={()=>void run(async()=>{const rows=await client.attentionTasks(projectId);if(active.current)setAttention(rows)})}><Text>查看需关注的任务</Text></Pressable>
+    {attention.map(task=><Pressable accessibilityRole="button" key={task.id} disabled={disabled||busy||!!uncertain} style={styles.secondary} onPress={()=>void choose(task.conversationId)}><Text>{task.title} · {task.status} · {task.conversationTitle}</Text></Pressable>)}
     {conversations.map(row => <Pressable key={row.id} accessibilityRole="button" disabled={disabled || busy || !!uncertain} accessibilityState={{ selected: detail?.id === row.id }} style={styles.secondary} onPress={() => void choose(row.id)}><Text>{row.title}{detail?.id === row.id ? ' ✓' : ''}</Text></Pressable>)}
     <TextInput accessibilityLabel="新会话名称" value={title} onChangeText={setTitle} editable={!disabled && !busy} maxLength={120} placeholder="新会话名称（可选）" style={styles.input}/>
     <Pressable accessibilityRole="button" disabled={disabled || busy || !!uncertain} style={styles.secondary} onPress={() => void create()}><Text>新建共享会话</Text></Pressable>
@@ -191,6 +197,11 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
           {turn.result.activity.map((item, index) => <Text key={index} style={styles.text}>{toolLabels[item.name] ?? item.name} · {activityLabels[item.status]}</Text>)}
           {turn.result.sources.map(source => <Text key={source.id} selectable style={styles.text}>来源 · {source.name}（{source.filename}） · {source.versionId}</Text>)}
         </>}
+      </View>)}
+      {detail.tasks?.map(task=><View key={task.id} style={styles.result}><Text style={styles.title}>{task.title}</Text><Text selectable>{task.instructions}</Text><Text>Server任务 · {task.status} · {task.error??''}</Text>
+        {(task.status==='running'||task.status==='waiting_approval')&&<Pressable accessibilityRole="button" disabled={disabled||busy} style={styles.secondary} onPress={()=>void run(async()=>{await client.cancelTask(detail.id,task.id,projectId);await loadDetail(detail.id)})}><Text>取消任务</Text></Pressable>}
+        {(task.status==='waiting_approval'||task.status==='interrupted')&&detail.turns.some(turn=>turn.taskId===task.id&&turn.result)&&<Pressable accessibilityRole="button" disabled={disabled||busy} style={styles.secondary} onPress={()=>void run(async()=>{await client.acceptTaskArtifact(detail.id,task.id,projectId);await loadDetail(detail.id)})}><Text>确认接收任务正式文稿</Text></Pressable>}
+        {task.artifact&&<View style={styles.result}><Text selectable>{task.artifact.filename} · {task.artifact.versionId} · {task.artifact.sha256}</Text><Pressable accessibilityRole="button" disabled={disabled||busy} style={styles.secondary} onPress={()=>void run(async()=>{const artifact=task.artifact!;const bytes=await client.resourceBytes(projectId,artifact.resourceId,{id:artifact.versionId,filename:artifact.filename,size:artifact.size,sha256:artifact.sha256,createdAt:''},nativeMaterialFiles.digest);if(active.current)setMessage(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes))})}><Text>读取任务成果原版本</Text></Pressable></View>}
       </View>)}
       {detail.workspaceReads?.map(read=><View key={read.requestId} style={styles.result}><Text selectable>工作区 {read.workspace.name} · {read.relativePath} · {read.digest}</Text><Text selectable>{read.content}</Text><Text selectable>读取请求 {read.requestId}</Text></View>)}
       {capture && <View style={styles.result}><Text>选择保存到的笔记（会话摘录仅本人可见）{capture.part === 'answer' ? ' · 回答' : ' · 提问'}</Text>{noteRows.map(row => <Pressable key={row.id} accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void captureTo(row)}><Text>{row.title} · v{row.revision}</Text></Pressable>)}<Pressable accessibilityRole="button" style={styles.secondary} onPress={() => setCapture(null)}><Text>取消保存</Text></Pressable></View>}
@@ -215,6 +226,8 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
         {availableNotes?.map(row=><Pressable key={row.id} accessibilityRole="button" disabled={disabled || busy || !!running} style={styles.secondary} onPress={()=>void run(async()=>{const value=await client.note(projectId,row.id);if(active.current)setOpenedNote(value)})}><Text>{row.title}</Text></Pressable>)}
         {openedNote?.entries.map(entry=><Pressable key={entry.id} accessibilityRole="button" disabled={disabled || busy || !!running || selectedNotes.length>=4 || selectedNotes.some(ref=>ref.entryId===entry.id)} style={styles.secondary} onPress={()=>setSelectedNotes(rows=>[...rows,{noteId:openedNote.id,entryId:entry.id,revision:entry.revision,title:openedNote.title,preview:entry.plainText.slice(0,100)}])}><Text>{entry.plainText.slice(0,200)}</Text></Pressable>)}
         <TextInput accessibilityLabel="向组织助手提问" multiline value={prompt} maxLength={8000} editable={!disabled && !busy && !running && !uncertain} onChangeText={setPrompt} placeholder="向组织助手提问" style={styles.input}/>
+        <TextInput accessibilityLabel="任务名称" placeholder="需要持续委托时填写任务名称" value={taskTitle} maxLength={120} editable={!disabled&&!busy&&!running&&!uncertain} onChangeText={setTaskTitle} style={styles.input}/>
+        <Pressable accessibilityRole="button" disabled={disabled||busy||!!running||!!uncertain||!taskTitle.trim()||!prompt.trim()} style={styles.secondary} onPress={()=>void send(true)}><Text>确认委托 Server 文稿任务</Text></Pressable>
         <Pressable accessibilityRole="button" disabled={disabled || busy || !!running || !!uncertain || !prompt.trim()} style={styles.button} onPress={() => void send()}><Text style={styles.buttonText}>发送给组织助手</Text></Pressable>
       </>}
     </>}

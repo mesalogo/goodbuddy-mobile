@@ -15,6 +15,11 @@ const workspaceReadSchema=z.object({requestId:z.string(),providerId:z.string(),w
 export type WorkspaceProvider=z.infer<typeof workspaceProviderSchema>
 export type ServerWorkspace=z.infer<typeof workspaceDescriptorSchema>
 export type WorkspaceRead=z.infer<typeof workspaceReadSchema>
+const taskArtifactSchema=z.object({resourceId:z.string(),versionId:z.string(),sha256:z.string(),filename:z.string(),size:z.number().int().nonnegative()})
+const taskSchema=z.object({id:z.string().uuid(),conversationId:z.string().uuid(),projectId:z.string().nullable(),title:z.string(),instructions:z.string(),origin:z.literal('user'),provider:z.literal('server-assistant'),requestId:z.string().uuid(),jobId:z.string().uuid(),runId:z.string().uuid(),status:z.enum(['running','waiting_approval','completed','failed','cancelled','interrupted']),createdAt:z.string(),updatedAt:z.string(),artifactOperationId:z.string().uuid(),artifact:taskArtifactSchema.optional(),error:z.string().nullable()})
+export type ServerTask=z.infer<typeof taskSchema>
+const taskAttentionSchema=taskSchema.extend({conversationTitle:z.string()})
+export type TaskAttention=z.infer<typeof taskAttentionSchema>
 const selectedSourceSchema = z.object({ resourceId: z.string(), versionId: z.string(), sha256: z.string().regex(/^[a-f0-9]{64}$/) })
 export type SelectedServerSource = z.infer<typeof selectedSourceSchema>
 export type PendingResourceReceive = z.infer<typeof pendingReceiveSchema>
@@ -77,7 +82,7 @@ const assistantCatalogSchema = z.object({ models: z.array(z.object({ alias: z.st
 const assistantAnswerSchema = z.object({ answer: z.string(), model: z.string(), projectId: z.string().nullable(), sources: z.array(z.object({ id: z.string(), name: z.string(), filename: z.string(), versionId: z.string(), sha256: z.string().optional() })), skillRefs: z.array(assistantSkillSchema).optional(), noteRefs:z.array(selectedNoteSchema).optional(),materialRefs:z.array(requestMaterialRefSchema).optional(), activity: z.array(z.object({ name: z.string(), status: z.enum(['completed', 'denied', 'failed']) })), requestIds: z.array(z.string()) })
 const conversationSummarySchema = z.object({ id: z.string().uuid(), projectId: z.string().nullable(), title: z.string(), createdAt: z.string(), updatedAt: z.string(), revision: z.number().int().nonnegative() })
 const turnStateSchema = z.enum(['running', 'completed', 'failed', 'cancelled', 'unknown'])
-const conversationDetailSchema = conversationSummarySchema.extend({ workspaceReads:z.array(workspaceReadSchema).optional(), turns: z.array(z.object({ requestId: z.string().uuid(), prompt: z.string(), model: z.string().optional(), selectedSources: z.array(selectedSourceSchema).optional(), selectedNotes:z.array(selectedNoteSchema).optional(),materials:z.array(requestMaterialRefSchema).optional(), state: turnStateSchema, createdAt: z.string(), updatedAt: z.string(), result: assistantAnswerSchema.nullable(), error: z.string().nullable() })) })
+const conversationDetailSchema = conversationSummarySchema.extend({ workspaceReads:z.array(workspaceReadSchema).optional(),tasks:z.array(taskSchema).optional(), turns: z.array(z.object({ requestId: z.string().uuid(),taskId:z.string().uuid().optional(), prompt: z.string(), model: z.string().optional(), selectedSources: z.array(selectedSourceSchema).optional(), selectedNotes:z.array(selectedNoteSchema).optional(),materials:z.array(requestMaterialRefSchema).optional(), state: turnStateSchema, createdAt: z.string(), updatedAt: z.string(), result: assistantAnswerSchema.nullable(), error: z.string().nullable() })) })
 const requestReceiptSchema = z.object({ requestId: z.string().uuid(), state: turnStateSchema, revision: z.number().optional() })
 export type ServerConversation = z.infer<typeof conversationSummarySchema>
 export type ServerConversationDetail = z.infer<typeof conversationDetailSchema>
@@ -171,7 +176,7 @@ export class ServerConnectionClient {
         PAIRING_INVALID: '接入码无效、已过期或已使用，请先刷新原设备状态。',
         PAIRING_IDENTITY_MISMATCH: '请使用发起配对的成员账号。'
       }
-      throw new ServerConnectionError(response.status, code, Object.hasOwn(messages, code) ? messages[code] : (path.startsWith('member/assistant') || path.startsWith('member/conversations') || path.startsWith('member/resources') || path.startsWith('member/projects') || path.startsWith('member/office') || path.startsWith('member/notes') || path.startsWith('member/workspaces')) && typeof error?.message === 'string' ? error.message : 'Server 返回 ' + response.status + '，请检查接入状态。')
+      throw new ServerConnectionError(response.status, code, Object.hasOwn(messages, code) ? messages[code] : (path.startsWith('member/assistant') || path.startsWith('member/conversations') || path.startsWith('member/resources') || path.startsWith('member/projects') || path.startsWith('member/office') || path.startsWith('member/notes') || path.startsWith('member/workspaces') || path.startsWith('member/tasks')) && typeof error?.message === 'string' ? error.message : 'Server 返回 ' + response.status + '，请检查接入状态。')
     }
     try { return await response.json() as unknown } catch { throw new ServerConnectionError(0, 'INVALID_RESPONSE', 'Server 返回无法识别的结果，请刷新设备状态。') }
   }
@@ -624,11 +629,33 @@ export class ServerConnectionClient {
       return row
     })
   }
-  startConversationRequest(id: string, input: { requestId: string; revision: number; prompt: string; model?: string; selectedSources?: SelectedServerSource[]; selectedNotes?: SelectedServerNote[]; materials?:CurrentRequestMaterial[] }) {
+  startConversationRequest(id: string, input: { requestId: string; revision: number; prompt: string; model?: string; selectedSources?: SelectedServerSource[]; selectedNotes?: SelectedServerNote[]; materials?:CurrentRequestMaterial[];task?:{id:string;title:string} }) {
     return this.serialize(async () => {
       const connection = await this.readyConnection()
       const row = requestReceiptSchema.parse(await this.request(connection, 'member/conversations/' + encodeURIComponent(id) + '/requests', input))
       if (row.requestId !== input.requestId) throw new Error('Server 请求身份不匹配。')
+      return row
+    })
+  }
+  attentionTasks(projectId:string|null) {
+    return this.serialize(async()=>{
+      const connection=await this.readyConnection(),query=projectId===null?'':'?projectId='+encodeURIComponent(projectId)
+      const rows=z.object({tasks:z.array(taskAttentionSchema)}).parse(await this.request(connection,'member/tasks/attention'+query)).tasks
+      if(rows.some(row=>row.projectId!==projectId))throw new Error('任务空间不匹配。')
+      return rows
+    })
+  }
+  cancelTask(conversationId:string,taskId:string,projectId:string|null) {
+    return this.serialize(async()=>{
+      const connection=await this.readyConnection(),row=taskSchema.parse(await this.request(connection,'member/conversations/'+encodeURIComponent(conversationId)+'/tasks/'+encodeURIComponent(taskId)+'/cancel',{}))
+      if(row.id!==taskId||row.conversationId!==conversationId||row.projectId!==projectId)throw new Error('原任务身份不匹配。')
+      return row
+    })
+  }
+  acceptTaskArtifact(conversationId:string,taskId:string,projectId:string|null) {
+    return this.serialize(async()=>{
+      const connection=await this.readyConnection(),row=taskSchema.parse(await this.request(connection,'member/conversations/'+encodeURIComponent(conversationId)+'/tasks/'+encodeURIComponent(taskId)+'/accept-artifact',{},60_000))
+      if(row.id!==taskId||row.conversationId!==conversationId||row.projectId!==projectId)throw new Error('原任务身份不匹配。')
       return row
     })
   }
