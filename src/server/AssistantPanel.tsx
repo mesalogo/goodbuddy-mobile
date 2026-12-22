@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import * as Crypto from 'expo-crypto'
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { nativeServerConnection as client } from './native-connection'
-import { ServerConnectionError, type ServerConversation, type ServerConversationDetail, type ServerAssistantCatalog, type SelectedServerSource, type ServerResource } from './connection'
+import { ServerConnectionError, type ServerConversation, type ServerConversationDetail, type ServerAssistantCatalog, type SelectedServerSource, type ServerResource, type ServerNote, type NoteSourceSelection, type NoteLink } from './connection'
 
 const issueLabels: Record<string, string> = {
   NO_GATEWAY_CONFIG: '管理员尚未分配模型。', NO_AVAILABLE_MODEL: '当前没有可用模型。',
@@ -20,6 +20,9 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
   const [prompt, setPrompt] = useState('')
   const [sourceRows, setSourceRows] = useState<ServerResource[] | null>(null)
   const [selectedSources, setSelectedSources] = useState<(SelectedServerSource & {name:string; filename:string})[]>([])
+  const [capture, setCapture] = useState<NoteSourceSelection | null>(null)
+  const [noteRows, setNoteRows] = useState<ServerNote[]>([])
+  const [noteLinks, setNoteLinks] = useState<NoteLink[]>([])
   const [title, setTitle] = useState('')
   const [message, setMessage] = useState('正在读取已授权能力…')
   const [busy, setBusy] = useState(true)
@@ -38,7 +41,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
     if (inFlight.current) return
     inFlight.current = true; setBusy(true)
     try { await action() }
-    catch (error) { if (active.current) { setMessage(describe(error)); setDetail(null) } }
+    catch (error) { if (active.current) { setMessage(describe(error)); setDetail(null); setCapture(null) } }
     finally { inFlight.current = false; if (active.current) setBusy(false) }
   }
   const refresh = () => run(async () => {
@@ -66,7 +69,7 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
     const timer = setInterval(() => {
       if (stopped || pending || inFlight.current || selected.current !== id) return
       pending = true
-      void loadDetail(id).catch(error => { if (!stopped && active.current) { setMessage(describe(error)); setDetail(null) } }).finally(() => { pending = false })
+      void loadDetail(id).catch(error => { if (!stopped && active.current) { setMessage(describe(error)); setDetail(null); setCapture(null) } }).finally(() => { pending = false })
     }, 750)
     return () => { stopped = true; clearInterval(timer) }
   }, [running?.requestId, detail?.id])
@@ -78,10 +81,10 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
       if (active.current) setModel(choice)
     })
   }
-  const choose = (id: string) => run(async () => { if (uncertain) return; selected.current = id; setDetail(null); setUncertain(null); setPrompt(''); setSelectedSources([]); setSourceRows(null); await loadDetail(id) })
+  const choose = (id: string) => run(async () => { if (uncertain) return; selected.current = id; setDetail(null); setCapture(null); setNoteLinks([]); setUncertain(null); setPrompt(''); setSelectedSources([]); setSourceRows(null); await loadDetail(id) })
   const create = () => run(async () => {
     const id = Crypto.randomUUID()
-    selected.current = id; setUncertain({ id }); setDetail(null)
+    selected.current = id; setUncertain({ id }); setDetail(null); setCapture(null); setNoteLinks([])
     await client.rememberConversation(projectId, id)
     let row: ServerConversation
     try { row = await client.createConversation(id, projectId, title.trim() || '新会话') }
@@ -110,6 +113,17 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
     if (!entry.permissions.includes('answer') || !entry.current) throw new Error('此资料未获 AI 使用权限或没有文件版本。')
     if (active.current) setSelectedSources(current => [...current.filter(ref => ref.resourceId !== resource.id), {resourceId:resource.id,versionId:entry.current!.id,sha256:entry.current!.sha256,name:entry.resource.name,filename:entry.current!.filename}].slice(0,4))
   })
+  const chooseCapture = (source: NoteSourceSelection) => run(async () => {
+    if (await client.pendingNote()) throw new Error('请先在魔法笔记核对原保存。')
+    const list = await client.notes(projectId)
+    if (active.current) { setCapture(source); setNoteRows(list); setMessage(list.length ? '请选择同一空间的笔记。会话摘录仅本人可见。' : '请先在此空间新建魔法笔记。') }
+  })
+  const captureTo = (row: ServerNote) => run(async () => {
+    if (!capture || capture.conversationId !== detail?.id) return
+    if (await client.pendingNote()) throw new Error('请先在魔法笔记核对原保存。')
+    const result = await client.saveNote({kind:'capture',projectId,noteId:row.id,entryId:Crypto.randomUUID(),revision:row.revision,source:capture})
+    if (active.current) { setCapture(null);setNoteRows([]);setNoteLinks(await client.noteLinks(capture.conversationId));setMessage('已保存到 '+result.title+' · revision '+result.revision) }
+  })
   const recover = () => run(async () => {
     if (!uncertain) return
     const id = uncertain.id
@@ -135,6 +149,8 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
         <Text style={styles.text}>{states[turn.state]}</Text>
         {turn.selectedSources?.map(ref => <Text key={ref.resourceId} selectable style={styles.text}>请求资料版本 · {ref.versionId} · {ref.sha256}</Text>)}
         {turn.error && <Text style={styles.text}>{turn.error}</Text>}
+        <Pressable accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void chooseCapture({conversationId:detail.id,requestId:turn.requestId,part:'prompt'})}><Text>保存提问到笔记</Text></Pressable>
+        {turn.result && <Pressable accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void chooseCapture({conversationId:detail.id,requestId:turn.requestId,part:'answer'})}><Text>保存回答到笔记</Text></Pressable>}
         {turn.result && <>
           <Text selectable style={styles.text}>{turn.result.answer}</Text>
           <Text style={styles.text}>模型 · {turn.result.model}</Text>
@@ -143,6 +159,9 @@ export function AssistantPanel({ projectId, scopeName, disabled }: { projectId: 
           {turn.result.sources.map(source => <Text key={source.id} selectable style={styles.text}>来源 · {source.name}（{source.filename}） · {source.versionId}</Text>)}
         </>}
       </View>)}
+      {capture && <View style={styles.result}><Text>选择保存到的笔记（会话摘录仅本人可见）{capture.part === 'answer' ? ' · 回答' : ' · 提问'}</Text>{noteRows.map(row => <Pressable key={row.id} accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void captureTo(row)}><Text>{row.title} · v{row.revision}</Text></Pressable>)}<Pressable accessibilityRole="button" style={styles.secondary} onPress={() => setCapture(null)}><Text>取消保存</Text></Pressable></View>}
+      <Pressable accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void run(async () => { const links = await client.noteLinks(detail.id); if (active.current) setNoteLinks(links) })}><Text>读取本会话的笔记引用</Text></Pressable>
+      {noteLinks.filter(link => link.source.conversationId === detail.id).map(link => <Pressable key={link.entryId} accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void run(async () => { const value = await client.note(projectId,link.noteId); const entry=value.entries.find(row=>row.id===link.entryId); if(active.current)setMessage(entry ? value.title+' · '+entry.plainText : '原笔记记录不可访问。') })}><Text>{link.title} · {link.source.part === 'answer' ? '回答' : '提问'}</Text></Pressable>)}
       {running && <Pressable accessibilityRole="button" disabled={disabled || busy} style={styles.secondary} onPress={() => void run(async () => { await client.cancelConversationRequest(detail.id, running.requestId); await loadDetail(detail.id) })}><Text>取消当前请求</Text></Pressable>}
       {catalog?.defaultModel && <>
         <Text style={styles.text}>默认模型 · {catalog.defaultModel}</Text>
