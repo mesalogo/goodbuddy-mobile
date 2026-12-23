@@ -9,6 +9,11 @@ if [[ "${1:-}" == --release ]]; then
   task=assembleRelease
   shift
   set -- -PreactNativeDevServerIp=localhost "$@"
+  : "${GOODBUDDY_ANDROID_KEYSTORE:?Set the path to the authorized Android release keystore}"
+  : "${GOODBUDDY_ANDROID_STORE_PASSWORD:?Set the release keystore password}"
+  : "${GOODBUDDY_ANDROID_KEY_ALIAS:?Set the release key alias}"
+  : "${GOODBUDDY_ANDROID_KEY_PASSWORD:?Set the release key password}"
+  [[ -f "$GOODBUDDY_ANDROID_KEYSTORE" ]] || { echo 'Release keystore not found.' >&2; exit 1; }
 fi
 
 # The SDK and JDK are caller-owned. Never auto-install or upgrade them here.

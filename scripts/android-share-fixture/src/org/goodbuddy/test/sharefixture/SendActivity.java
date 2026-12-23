@@ -17,7 +17,7 @@ public final class SendActivity extends Activity {
         }
         Uri uri = Uri.parse("content://org.goodbuddy.test.sharefixture.files/" + mode);
         Intent send = new Intent(Intent.ACTION_SEND);
-        send.setPackage("com.anonymous.goodbuddymobileprobe");
+        send.setPackage("live.digiman.goodbuddy.mobile");
         send.setType(mode.equals("large") || mode.equals("declared-large") ? "application/octet-stream" : "image/png");
         send.putExtra(Intent.EXTRA_STREAM, uri);
         send.setClipData(ClipData.newRawUri("Synthetic fixture", uri));
