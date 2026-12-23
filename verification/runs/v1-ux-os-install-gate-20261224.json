@@ -1,0 +1,16 @@
+{
+  "kind": "mobile-v1-ux-os-gate",
+  "version": 1,
+  "device": "vivo S16 Pro",
+  "package": "live.digiman.goodbuddy.mobile",
+  "observed": {
+    "installer": "Android PackageInstallerActivity",
+    "application": "GoodBuddy Mobile",
+    "version": "1.0.0",
+    "prompt": "来自未知来源 / 安全守护提示您 / 未经安全检测 / 继续安装",
+    "screenshotSha256": "5ac9790a151da0b556ac6a7eee0d1766b14e336710067dbd27b35ea04b7a9818"
+  },
+  "classification": "human-os-gate",
+  "policy": "No automated approval, security bypass, or installation confirmation was performed.",
+  "impact": "The current signed APK is built and verified; the revised navigation cannot be independently read back on the physical device until the authorized device user confirms the system installer prompt."
+}
