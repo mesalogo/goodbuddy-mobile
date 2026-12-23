@@ -129,6 +129,7 @@ export class ServerConnectionError extends Error {
 export interface ServerConnectionStorage {
   load(): Promise<ServerConnection | null>
   save(connection: ServerConnection): Promise<void>
+  clear?(): Promise<void>
 }
 
 type Credentials = { username: string; password: string; pairingCode?: string }
@@ -140,6 +141,18 @@ export class ServerConnectionClient {
   constructor(private readonly storage: ServerConnectionStorage, private readonly newDevice: () => Promise<DeviceIdentity>, private readonly fetcher: typeof fetch = fetch) {}
 
   async stored() { await this.operation; return this.storage.load() }
+
+  forgetConnection(): Promise<void> {
+    return this.serialize(async () => {
+      const saved = await this.storage.load()
+      if (!saved) return
+      if (saved.pendingConversations?.length || saved.pendingRevision || saved.pendingReceive || saved.pendingNote || saved.capturedReceive) {
+        throw new Error('请先核对原 Server 尚未确认的操作结果。')
+      }
+      if (!this.storage.clear) throw new Error('设备安全存储不支持移除接入信息。')
+      await this.storage.clear()
+    })
+  }
 
   private serialize<T>(action: () => Promise<T>): Promise<T> {
     const result = this.operation.then(action)

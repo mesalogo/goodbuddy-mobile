@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
+import { Alert, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { CameraView, useCameraPermissions } from 'expo-camera'
 import { nativeServerConnection } from './native-connection'
 import { AssistantPanel } from './AssistantPanel'
@@ -86,6 +86,20 @@ export function ConnectionPanel({captured,onCapturedDone}:{captured?:CapturedMat
     } finally { inFlight.current = false; if (mounted.current) setBusy(false) }
   }
 
+  const forget = async () => {
+    if (inFlight.current) return
+    inFlight.current = true; setBusy(true)
+    try {
+      await nativeServerConnection.forgetConnection()
+      if (!mounted.current) return
+      setSaved(false); setEndpoint(''); setUsername(''); setSecret(''); setPairingCode(''); setConfirmHttp(false)
+      setReadiness(null); setScope(null); setProjects([]); setResources([]); setDirectoryMessage(''); noteDrafts.current.clear()
+      setMessage('已移除本机接入信息，可以连接其他 Server。')
+    } catch (error) {
+      if (mounted.current) setMessage(error instanceof Error ? error.message : '无法移除本机接入信息。')
+    } finally { inFlight.current = false; if (mounted.current) setBusy(false) }
+  }
+
   return <View style={styles.panel}>
     <Text style={styles.heading}>连接组织</Text>
     <Text accessibilityLiveRegion="polite" style={styles.status}>{message}</Text>
@@ -117,6 +131,7 @@ export function ConnectionPanel({captured,onCapturedDone}:{captured?:CapturedMat
     {endpoint.trim().startsWith('http:') && <Pressable accessibilityRole="checkbox" accessibilityState={{checked: confirmHttp}} disabled={busy} onPress={() => setConfirmHttp(!confirmHttp)} style={styles.secondary}><Text>{confirmHttp ? '☑' : '☐'} 我确认此内网 HTTP 地址，凭据将通过未加密连接发送</Text></Pressable>}
     <Pressable accessibilityRole="button" disabled={busy || scanning || !endpoint.trim() || !username.trim() || !secret || (endpoint.trim().startsWith('http:') && !confirmHttp)} style={[styles.button, busy && styles.disabled]} onPress={() => void run(true)}><Text style={styles.buttonText}>认证并连接</Text></Pressable>
     {saved && <Pressable accessibilityRole="button" disabled={busy} onPress={() => void run(false)} style={styles.secondary}><Text>刷新原设备状态</Text></Pressable>}
+    {saved && <Pressable accessibilityRole="button" disabled={busy || scanning} onPress={() => Alert.alert('移除此设备接入信息', '将移除本机保存的 Server 地址及设备凭据，保留本地材料和 Server 原有数据。若需撤销原设备授权，请在 Server 管理端处理。', [{text:'取消',style:'cancel'},{text:'移除',style:'destructive',onPress:()=>void forget()}])} style={styles.secondary}><Text>移除此设备接入信息</Text></Pressable>}
     {readiness?.state === 'ready' && <View style={styles.directory}>
       <Text style={styles.heading}>组织工作空间</Text>
       <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={() => void browse(null, true)}><Text>读取已授权项目</Text></Pressable>

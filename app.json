@@ -2,7 +2,7 @@
   "expo": {
     "name": "GoodBuddy Mobile Probe",
     "slug": "goodbuddy-mobile-probe",
-    "version": "0.1.0",
+    "version": "0.1.2",
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -10,6 +10,7 @@
       "supportsTablet": true
     },
     "android": {
+      "versionCode": 3,
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -27,6 +28,7 @@
       "favicon": "./assets/favicon.png"
     },
     "plugins": [
+      "./plugins/with-android-http",
       "expo-sqlite",
       [
         "expo-sharing",

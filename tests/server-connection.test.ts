@@ -10,6 +10,19 @@ const device = { deviceId, proof: 'a'.repeat(64), name: 'Phone', platform: 'andr
 const credentials = { username: member.username, password: 'fixture-only-1234', pairingCode: 'b'.repeat(32) }
 const status = (registrationStatus: string) => ({ id: deviceId, authenticationMode: 'account', member, registrationStatus })
 
+test('removes only the saved connection and preserves unconfirmed operation identities', async () => {
+  const original: ServerConnection = { endpoint, deviceId, proof: device.proof, username: member.username, memberId: member.id }
+  let saved: ServerConnection | null = { ...original, pendingConversations: [{ id: randomUUID(), requestId: randomUUID(), projectId: null }] }
+  const client = new ServerConnectionClient({ load: async () => saved, save: async connection => { saved = connection }, clear: async () => { saved = null } }, async () => device, async () => { throw new Error('forget must not call the Server') })
+  const pending = structuredClone(saved)
+  await assert.rejects(client.forgetConnection(), /尚未确认/)
+  assert.deepEqual(saved, pending)
+  saved = original
+  await client.forgetConnection()
+  assert.equal(await client.stored(), null)
+  await client.forgetConnection()
+})
+
 test('preserves device identity before registration, recovers a lost reply and reopens the same member', async () => {
   let saved: ServerConnection | null = null
   let calls = 0

@@ -19,6 +19,10 @@ const storage: ServerConnectionStorage = {
   async save(connection) {
     if (!await SecureStore.isAvailableAsync()) throw new Error('设备安全存储不可用。')
     await SecureStore.setItemAsync(key, JSON.stringify(connection), options)
+  },
+  async clear() {
+    if (!await SecureStore.isAvailableAsync()) throw new Error('设备安全存储不可用。')
+    await SecureStore.deleteItemAsync(key, options)
   }
 }
 
