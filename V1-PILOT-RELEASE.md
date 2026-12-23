@@ -6,12 +6,12 @@
 
 | 组成 | 发布值 |
 |---|---|
-| Mobile 源码 | `work/mobile-v1` @ `54471a9f5551d40fdecbc79ba5bc31f2e02dc6e6` |
+| Mobile 源码 | `work/mobile-v1` @ `f0862cd722a09055e52bdcfc517c6a568e719e4c` |
 | Mobile 应用标识 | `live.digiman.goodbuddy.mobile` |
-| Mobile 版本 | `1.0.0` / versionCode `5` |
-| Mobile APK SHA-256 | `d85f9ffd9be4fe701ddc17cc09365a9366b634a8552c4723b08c7ef9bf3e582b` |
-| ShareServer 源码 | `work/mobile-v1-shareserver` @ `a910a74852fe09a8224c62a843b2c47321c5f08f` |
-| ShareServer API 镜像 | `sha256:e0bcfaf6714594a79024ede2b17937052221ef7b31d1d69303f672a90592c7e1` |
+| Mobile 版本 | `1.0.0` / versionCode `6` |
+| Mobile APK SHA-256 | `6487a9f48eecd05d4c5791d7b1f5a951b2ad6c36e75e72ef528d3d04e5553771` |
+| ShareServer 源码 | `work/mobile-v1-shareserver` @ `65b9ab5521763b20c95104331e8e51a463946b62` |
+| ShareServer API 镜像 | `sha256:be41e1c2e5797b89632a58f75d7c18be63b0608e89cb487c73d7860af7dd3707` |
 | ShareServer Web 镜像 | `sha256:e33d68f49225f4be0d4ad1184ecfbce8bfd6428f85bd83b79a986781f5223e48` |
 | 数据库镜像 | `postgres:16-alpine` |
 | Office 镜像 | `onlyoffice/documentserver@sha256:ca17889f10b11141cc6441836aebdd2835cf3e1b49681b2fd6e155c94b7850b3` |
@@ -21,14 +21,17 @@ API 镜像由 `work/mobile-v1-shareserver` 的干净 Git 导出构建，并仅�
 
 ## 已核验
 
-- Mobile `npm run typecheck`、`npm test`：245/245 通过。
+- Mobile `npm run typecheck`、`npm test`：278/278 通过。
 - ShareServer `npm run typecheck`、`npm test -- --maxWorkers=2`：126 个测试文件、796/796 通过。
 - Desktop 设备共享相关回归：15/15 通过。
 - APK 签名、应用标识、版本号和 ARM64 构建产物 SHA-256 已核验。
 - vivo S16 Pro 已安装正式应用身份包，冷启动后显示 GoodBuddy、Server、Chats、Materials、Models。
 - ShareServer API、Web、Postgres、OnlyOffice 均为运行状态；健康接口返回 `ok`，就绪接口返回 `productionReady: true`。
 - 已执行一次不重建的 API/Web 重启恢复；重启后的完整验证再次通过。Postgres 逻辑备份已保存至本机施工空间，SHA-256 为 `8f6ebddbe1c5fde05cc8686201ae14f3bbb0d976c0f43a73e92d38b628f4e8f8`（不进入仓库）。
-- 内网真实流程已验证：设备注册/认证、个人与项目资料、笔记、共享会话流式输出、任务问询与回复、成果接收、授权撤销与恢复、Server 重启恢复、Desktop 独立读回、代表性 PNG/PDF/DOCX 获取。
+- 内网真实流程已验证：V2 Desktop 一次性二维码登录、设备注册/认证、个人与项目资料、简洁共享会话、真实免费模型、授权 OCR 工具调用、V1-08 当次文字材料、项目笔记、远端任务及成果接收、授权撤销与恢复、Server 重启恢复、Desktop 独立读回、V1-09 M5 README 只读工作区及原会话读回、代表性 PNG/PDF/DOCX 获取。
+- 真实 OCR 验收：移动端 → ShareServer → 免费模型 → 授权 OCR MCP → Apple Vision；工具执行一次，回答 SHA-256 `bbdc5de89967152708b69d2eea2b7dd9ce23b54729a40439372eb1351171d7e0`，费用 `$0.000000`。隔离证据和测试 fixture 在本机施工空间，未写入生产数据。
+- V1-09 Android 原会话读回：README.md 102 B，SHA-256 `2cd9b7adf5d8ecfddbb3b92223239aad54f2343c7ef676fda294990229fb9678`，真实 Agent 读取一次、Server 原会话读取记录一条、连接 `closed=true`。测试提供端、MCP grant、QR 和临时登录资料已退出。
+- V2 QR 交付：Mobile、ShareServer、Desktop 分别接收了独立 refs；V1 旧 QR 仍保留原账号确认语义，V2 只允许已批准 Desktop 显式签发的一次性 `sign-in` QR。正式内网服务已使用接收后的 ShareServer 镜像并回读 ready。
 
 ## 操作入口
 
