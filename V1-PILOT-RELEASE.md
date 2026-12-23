@@ -27,6 +27,7 @@ API 镜像由 `work/mobile-v1-shareserver` 的干净 Git 导出构建，并仅�
 - APK 签名、应用标识、版本号和 ARM64 构建产物 SHA-256 已核验。
 - vivo S16 Pro 已安装正式应用身份包，冷启动后显示 GoodBuddy、Server、Chats、Materials、Models。
 - ShareServer API、Web、Postgres、OnlyOffice 均为运行状态；健康接口返回 `ok`，就绪接口返回 `productionReady: true`。
+- 已执行一次不重建的 API/Web 重启恢复；重启后的完整验证再次通过。Postgres 逻辑备份已保存至本机施工空间，SHA-256 为 `8f6ebddbe1c5fde05cc8686201ae14f3bbb0d976c0f43a73e92d38b628f4e8f8`（不进入仓库）。
 - 内网真实流程已验证：设备注册/认证、个人与项目资料、笔记、共享会话流式输出、任务问询与回复、成果接收、授权撤销与恢复、Server 重启恢复、Desktop 独立读回、代表性 PNG/PDF/DOCX 获取。
 
 ## 操作入口
