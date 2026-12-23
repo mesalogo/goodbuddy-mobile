@@ -111,6 +111,16 @@ Type checking, host tests (including actual HTTP and disk-backed SQLite reopen/r
 
 Related project: [GoodBuddy Desktop](https://github.com/mesalogo/goodbuddy).
 
+Verify a signed internal pilot package and its ShareServer before distribution or after a deployment restart:
+
+```sh
+bash scripts/verify-v1-pilot.sh \
+  --apk android/app/build/outputs/apk/release/app-release.apk \
+  --server http://192.168.3.15:8088
+```
+
+The verification checks the APK signature, package identity, version `1.0.0`/versionCode `5`, ShareServer health and production readiness, and (when an authorized device is connected) the installed package version. It does not expose credentials, alter server data, or install software. Add `--skip-device` when verifying an artifact and server from a build host.
+
 ### Explicit local Android device observation
 
 On Android, Materials → Observe this device reads the current foreground app device via Android's sticky battery broadcast, PowerManager.isInteractive, Build and SystemClock. It saves a separate UTF-8 observation in the selected conversation using the existing private material store and verifies the saved bytes. The report carries the native sample time and monotonic elapsed time since boot (including sleep), sample duration, model/API, battery percentage, power source and interactive state. Unknown readings remain null; the battery broadcast can be cached. The model is not a unique node identifier, and interactive is not a lock state or a precise wakefulness reading. No additional permission, wake lock, background service, device serial, shell, remote node request or model invocation is introduced. The report can be explicitly linked to a matter or selected for a later request using the existing material controls. This is a local observation, not a Praxis ExecutionProvider registration, remote reachability test, authorization, or proof that a node can execute an arbitrary action.
