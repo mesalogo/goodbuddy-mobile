@@ -27,14 +27,14 @@
           "title": "手机扫码、相机拒绝与认证界面",
           "sourcePatterns": ["src/server/ConnectionPanel.tsx", "src/server/connection.ts", "app.json"],
           "testFiles": ["tests/server-connection.test.ts"],
-          "layers": {"requirement": "pass", "design": "pending", "implementation": "candidate", "environment": "simulator-and-device", "operation": "simulator-partial", "business": "server-readback-partial", "experience": "ai-pending", "human": "required"}
+          "layers": {"requirement": "pass", "design": "pending", "implementation": "pass", "environment": "physical-device-pass", "operation": "physical-optical-pass", "business": "server-readback-pass", "experience": "ai-pending", "human": "required"}
         },
         {
           "id": "V1-01.DEVICE_LIFECYCLE",
           "title": "批准、停用、撤销、重启与重新接续",
           "sourcePatterns": ["src/server/connection.ts", "src/server/ConnectionPanel.tsx", "tests/server-connection.test.ts"],
           "testFiles": ["tests/server-connection.test.ts"],
-          "layers": {"requirement": "pass", "design": "pending", "implementation": "pass", "environment": "lan-pilot", "operation": "physical-partial", "business": "server-readback-pass", "experience": "ai-pending", "human": "required-for-first-use"}
+          "layers": {"requirement": "pass", "design": "pending", "implementation": "pass", "environment": "lan-pilot-pass", "operation": "physical-registration-pass", "business": "server-readback-pass", "experience": "ai-pending", "human": "required-for-first-use"}
         }
       ]
     }

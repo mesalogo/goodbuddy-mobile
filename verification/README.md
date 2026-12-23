@@ -51,7 +51,7 @@ npm run mobile:qr-probe -- \
 
 The probe uses an Android emulator `imagefile` camera input, records the input image hash, UI trees, screenshots and logcat, and reports success only after the app leaves the scan screen with the QR callback state. An open camera preview without a callback is `candidate-machine-partial`. This does not substitute for an optical scan on a physical device.
 
-The current integrated candidate is Mobile commit `b6f0dee` (the local #2679 integration candidate): it includes `expo-camera` `57.0.6`, QR barcode settings and the `onBarcodeScanned` path. The current QR image-backed probe reaches the scan screen but has not observed the callback; this remains an evidence/runtime-input gap, not an unimplemented product path.
+The current integrated candidate is Mobile commit `b6f0dee` (the local #2679 integration candidate): it includes `expo-camera` `57.0.6`, QR barcode settings and the `onBarcodeScanned` path. The image-backed emulator probe remains partial, but the physical vivo S16 Pro story observed the real scan transition and produced a complete optical-scan receipt under `verification/runs/v1-01-qr-optical-20261223`.
 
 ## 结果语义
 
@@ -61,7 +61,7 @@ The current integrated candidate is Mobile commit `b6f0dee` (the local #2679 int
 - `ai-pending`：需要独立 AI 观察的语义、视觉或恢复判断尚未执行。
 - `human-required`：需要首次使用或产品价值判断；不得由自动化冒充。
 
-当前 gate 只验证 TypeScript 和 V1-01 Server connection host tests。它不会宣称相机、模拟器、实体手机、Desktop QR 显示、AI 或真人验收通过。后续会在同一 receipt 结构中增加 Android/ADB/Server readback 运行器，并保持机器、外部环境、AI、真人结果分开。
+当前 gate 只验证 TypeScript 和 V1-01 Server connection host tests。实体 QR、Android continuation 和 Server readback 使用独立故事 receipt，不由 host gate 冒充；AI 或真人验收仍保持独立层级。
 
 ## 证据复用
 

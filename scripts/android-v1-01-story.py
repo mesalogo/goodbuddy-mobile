@@ -71,8 +71,17 @@ def has_text(state: dict, value: str) -> bool:
 def find_node(state: dict, *values: str) -> dict | None:
     for node in state["nodes"]:
         if node["text"] in values or node["contentDescription"] in values:
-            return node
+            if is_visible_bounds(node.get("bounds", "")):
+                return node
     return None
+
+
+def is_visible_bounds(bounds: str) -> bool:
+    match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds)
+    if not match:
+        return False
+    _, top, _, bottom = map(int, match.groups())
+    return bottom > 0 and top < 1080
 
 
 def center(bounds: str) -> tuple[int, int]:
@@ -89,6 +98,24 @@ def tap_node(adb: str, serial: str | None, state: dict, *values: str) -> None:
         raise RuntimeError(f"Could not find UI node: {values}")
     x, y = center(node["bounds"])
     shell(adb, serial, f"input tap {x} {y}")
+
+
+def scroll_for_node(adb: str, serial: str | None, output: Path, state: dict, *values: str) -> tuple[dict, list[dict]]:
+    """Reveal a control in the scrollable Server panel before declaring it absent."""
+    if find_node(state, *values):
+        return state, []
+
+    snapshots = []
+    for index in range(3):
+        # The Server panel occupies the right-hand scroll view on the landscape
+        # device. Scroll upward in that pane, then read the tree again.
+        shell(adb, serial, "input swipe 1800 930 1800 360 450")
+        time.sleep(0.5)
+        state = snapshot(adb, serial, output, f"02-server-scroll-{index + 1}")
+        snapshots.append(state)
+        if find_node(state, *values):
+            break
+    return state, snapshots
 
 
 def package_info(adb: str, serial: str | None) -> str:
@@ -142,10 +169,18 @@ def main() -> int:
     else:
         raise RuntimeError("Server panel did not expose a recognized readiness state")
 
+    connected_initial = connected
+    connected, scroll_snapshots = scroll_for_node(args.adb, args.serial, output, connected, "刷新原设备状态")
+    if scroll_snapshots:
+        steps.append({"name": "scroll-server-panel", "passed": bool(find_node(connected, "刷新原设备状态") or has_text(connected, "成员身份已确认")), "attempts": len(scroll_snapshots)})
     refresh = find_node(connected, "刷新原设备状态")
     if refresh:
         tap_node(args.adb, args.serial, connected, "刷新原设备状态")
         time.sleep(1)
+        # Return to the top of the Server panel before evaluating the result;
+        # the readiness label is above the credentials form on a long screen.
+        shell(args.adb, args.serial, "input swipe 1800 360 1800 930 450")
+        time.sleep(0.5)
         refreshed = snapshot(args.adb, args.serial, output, "03-refresh-readback")
         steps.append({"name": "refresh-original-device-state", "passed": has_text(refreshed, "成员身份已确认") or has_text(refreshed, "等待管理员批准") or has_text(refreshed, "设备已停用") or has_text(refreshed, "设备申请已拒绝")})
     else:
@@ -159,7 +194,7 @@ def main() -> int:
         "startedAt": datetime.now(timezone.utc).isoformat(),
         "device": {"serial": args.serial, "package": APP, "versionCode": version_code.group(1), "versionName": version_name.group(1)},
         "steps": steps,
-        "snapshots": [initial, connected] + ([refreshed] if "refreshed" in locals() else []),
+        "snapshots": [initial, connected_initial, *scroll_snapshots] + ([refreshed] if "refreshed" in locals() else []),
         "dataPolicy": "non-destructive; no pm clear, no credential changes, no pairing-code submission",
         "result": "pass" if all(step.get("passed", True) for step in steps if step["name"] != "installed-package") else "partial",
         "limitations": ["Does not prove optical QR scanning or first-use usability", "Does not clear existing app state", "Does not change Server authorization"]
