@@ -198,6 +198,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
       {detail.turns.map(turn => <View key={turn.requestId} style={styles.result}>
         <Text selectable style={styles.text}>{turn.prompt}</Text>
         <Text style={styles.text}>{states[turn.state]}</Text>
+        {turn.state === 'running' && !!turn.preview && <Text selectable style={styles.text}>{turn.preview}</Text>}
         {turn.materials?.map(ref=><Text key={ref.id} selectable style={styles.text}>当次材料 {ref.name} · {ref.size} B · {ref.sha256}</Text>)}
         {turn.selectedNotes?.map(ref=><Text key={ref.entryId} selectable style={styles.text}>请求笔记记录 {ref.entryId} · revision {ref.revision}</Text>)}
         {turn.selectedSources?.map(ref => <Text key={ref.resourceId} selectable style={styles.text}>请求资料版本 · {ref.versionId} · {ref.sha256}</Text>)}
