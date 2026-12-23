@@ -142,8 +142,19 @@ if (command === 'external') {
   process.exit(result.status ?? 1)
 }
 
+if (command === 'android-story') {
+  const outputIndex = args.indexOf('--output')
+  const output = outputIndex >= 0 ? args[outputIndex + 1] : join(root, 'verification/runs', `v1-01-android-${new Date().toISOString().replaceAll(':', '-')}`)
+  const forwarded = args.filter((value, index) => value !== '--output' && index !== outputIndex + 1)
+  const commandArgs = ['scripts/android-v1-01-story.py', ...forwarded, '--output', resolve(root, output)]
+  const result = spawnSync('python3', commandArgs, { cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
+  process.stdout.write(result.stdout ?? '')
+  process.stderr.write(result.stderr ?? '')
+  process.exit(result.status ?? 1)
+}
+
 if (command !== 'gate') {
-  console.error('Usage: node scripts/mobile-validation.mjs impact [files...] | gate [--output DIR] | external --apk PATH --server URL [--adb PATH]')
+  console.error('Usage: node scripts/mobile-validation.mjs impact [files...] | gate [--output DIR] | external --apk PATH --server URL [--adb PATH] | android-story [--adb PATH] [--serial ID] [--output DIR]')
   process.exit(2)
 }
 

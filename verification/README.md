@@ -29,6 +29,16 @@ node scripts/mobile-validation.mjs external \
 
 这个门复用正式 pilot 验证脚本，核对签名包、Server health/readiness 和已安装包版本，并生成独立 receipt。它不会把该结果提升为扫码光学验证或首次使用体验通过。
 
+运行不破坏本地数据的实体/模拟器接续故事：
+
+```sh
+node scripts/mobile-validation.mjs android-story \
+  --adb /opt/homebrew/share/android-commandlinetools/platform-tools/adb \
+  --output verification/runs/v1-01-android-story
+```
+
+它执行冷启动、打开 Server、读取成员状态和刷新原设备状态；不会清除应用数据、修改凭据或提交配对码。当前状态是已连接设备时的恢复故事，不是首次扫码故事。
+
 ## 结果语义
 
 - `machine-pass`：本次运行实际覆盖的确定性机器证据通过。
