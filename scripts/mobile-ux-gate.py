@@ -133,7 +133,11 @@ def main() -> int:
             time.sleep(0.7)
     after_close = snapshot(args.adb, args.serial, output, "03-after-actions")
     focus = run(args.adb, args.serial, "shell", "dumpsys", "window", "windows", check=False)
-    app_foreground = APP in focus.splitlines()[-30:]
+    # Some vendor window-manager builds omit the resumed package from the
+    # shell tail even while UIAutomator is reading the app tree. Prefer the
+    # authoritative current UI snapshot for this gate and retain the window
+    # tail as diagnostic context.
+    app_foreground = has(after_close, "GoodBuddy") or has(after_close, "向组织助手提问")
     result = {
         "kind": "mobile-v1-ux-machine-gate",
         "version": 1,
