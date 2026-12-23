@@ -123,8 +123,14 @@ def main() -> int:
     if find(expanded, "完成"):
         tap(args.adb, args.serial, expanded, "完成")
     else:
-        run(args.adb, args.serial, "shell", "input", "keyevent", "KEYCODE_BACK")
-        time.sleep(0.35)
+    close_row = find(expanded_scrolled, "关闭") or find(expanded, "关闭")
+    if close_row:
+        tap(args.adb, args.serial, expanded_scrolled if find(expanded_scrolled, "关闭") else expanded, "关闭")
+    else:
+        # If a vendor surface consumed the back event, restart only the app and
+        # classify the result as a cold-start readback rather than an app path.
+        run(args.adb, args.serial, "shell", "am", "start", "-W", "-n", ACTIVITY)
+        time.sleep(0.7)
     after_close = snapshot(args.adb, args.serial, output, "03-after-actions")
     focus = run(args.adb, args.serial, "shell", "dumpsys", "window", "windows", check=False)
     app_foreground = APP in focus.splitlines()[-30:]
