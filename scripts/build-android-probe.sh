@@ -2,6 +2,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+variant=debug
+task=assembleDebug
+if [[ "${1:-}" == --release ]]; then
+  variant=release
+  task=assembleRelease
+  shift
+  set -- -PreactNativeDevServerIp=localhost "$@"
+fi
+
 # The SDK and JDK are caller-owned. Never auto-install or upgrade them here.
 : "${ANDROID_HOME:?Set ANDROID_HOME to the Android SDK directory}"
 : "${JAVA_HOME:?Set JAVA_HOME to a JDK 17 installation}"
@@ -25,11 +34,11 @@ if [[ ! -f android/gradlew ]]; then
 fi
 (
   cd android
-  ./gradlew --no-daemon :app:assembleDebug -PreactNativeArchitectures=arm64-v8a -Pandroid.builder.sdkDownload=false --console=plain "$@"
+  ./gradlew --no-daemon ":app:$task" -PreactNativeArchitectures=arm64-v8a -Pandroid.builder.sdkDownload=false --console=plain "$@"
 )
-apk=android/app/build/outputs/apk/debug/app-debug.apk
+apk="android/app/build/outputs/apk/$variant/app-$variant.apk"
 test -f "$apk"
 "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
 "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" | grep -E '^package:|^sdkVersion:|^targetSdkVersion:|^native-code:'
 shasum -a 256 "$apk"
-echo "Verified debug APK: $apk"
+echo "Verified $variant APK: $apk"

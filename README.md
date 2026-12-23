@@ -93,7 +93,7 @@ npm ci
 bash scripts/build-android-probe.sh
 ```
 
-The script checks the exact SDK components, creates native sources only if absent, builds ARM64 debug APK, verifies its signature and prints its SHA-256. It does not install SDKs, alter your default JDK, publish or install the APK. An existing generated Android directory is preserved; regenerate explicitly if native configuration changes. This debug development client requires Metro to load the application JavaScript.
+The script checks the exact SDK components, creates native sources only if absent, builds an ARM64 APK, verifies its signature and prints its SHA-256. The default debug development client requires Metro. For a standalone test candidate use `bash scripts/build-android-probe.sh --release`; this still uses the probe's test signing configuration. An existing generated Android directory is preserved; regenerate explicitly if native configuration changes. The script does not install SDKs, alter your default JDK, publish or install the APK.
 
 For device testing, use a dedicated test device or emulator and the local deterministic fixture:
 
