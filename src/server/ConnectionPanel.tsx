@@ -282,7 +282,7 @@ export function ConnectionPanel({captured,onCapturedDone,onOpenLocalMaterials,on
     </View>
     <View style={[styles.body,wide&&styles.wide]}>
       <View style={[styles.tabs,wide&&styles.rail]} accessibilityRole="tablist">
-        {tabs.map(([id,label])=><Pressable key={id} accessibilityRole="tab" accessibilityLabel={label} accessibilityState={{selected:!settings&&!showCapture&&tab===id,disabled:busy||captureBusy}} disabled={busy||captureBusy} onPress={()=>{setCaptureDestination(false);openTab(id)}} style={[styles.tab,!settings&&!showCapture&&tab===id&&styles.activeTab]}><Text style={[styles.tabText,!settings&&!showCapture&&tab===id&&styles.activeText]}>{label}</Text></Pressable>)}
+        {tabs.map(([id,label])=><Pressable key={id} accessibilityRole="tab" accessibilityLabel={label} accessibilityState={{selected:!settings&&!showCapture&&tab===id,disabled:busy||captureBusy}} disabled={busy||captureBusy} onPress={()=>{setCaptureDestination(false);openTab(id)}} style={[styles.tab,!settings&&!showCapture&&tab===id&&styles.activeTab]}><Text style={[styles.tabText,!settings&&!showCapture&&tab===id&&styles.activeText]}>{id==='chat'?'▦ ':id==='projects'?'▰ ':'▤ '}{label}</Text></Pressable>)}
       </View>
       <View style={styles.content}>
         {tab==='chat'&&wide&&workTree}
