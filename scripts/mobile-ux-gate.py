@@ -113,7 +113,14 @@ def main() -> int:
         "task": has(expanded, "委托文稿任务"),
         "technical_defaults_still_hidden": not any(token in (row["text"] + row["content-desc"]).lower() for row in expanded for token in ("api key", "host key", "sha-256")),
     }
-    tap(args.adb, args.serial, expanded, "完成")
+    # The compact action sheet may be clipped below the current viewport on a
+    # landscape device. Android Back is the equivalent close operation and is
+    # safer than scrolling a sheet just to find a decorative completion row.
+    if find(expanded, "完成"):
+        tap(args.adb, args.serial, expanded, "完成")
+    else:
+        run(args.adb, args.serial, "shell", "input", "keyevent", "KEYCODE_BACK")
+        time.sleep(0.35)
     after_close = snapshot(args.adb, args.serial, output, "03-after-actions")
     result = {
         "kind": "mobile-v1-ux-machine-gate",
