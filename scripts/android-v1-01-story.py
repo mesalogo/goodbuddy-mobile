@@ -80,8 +80,8 @@ def is_visible_bounds(bounds: str) -> bool:
     match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds)
     if not match:
         return False
-    _, top, _, bottom = map(int, match.groups())
-    return bottom > 0 and top < 1080
+    left, top, right, bottom = map(int, match.groups())
+    return right > left and bottom > top
 
 
 def center(bounds: str) -> tuple[int, int]:
@@ -156,11 +156,14 @@ def main() -> int:
         tap_node(args.adb, args.serial, initial, "连接组织 Server", "Server")
         time.sleep(0.7)
     connected = snapshot(args.adb, args.serial, output, "02-server-panel")
-    if not has_text(connected, "连接组织"):
+    if find_node(connected, "当前组织与设置"):
+        tap_node(args.adb, args.serial, connected, "当前组织与设置")
+        connected = snapshot(args.adb, args.serial, output, "02-account")
+    if not (has_text(connected, "连接组织") or has_text(connected, "账号与组织") or has_text(connected, "继续你的工作")):
         raise RuntimeError("Server connection panel did not open")
     steps.append({"name": "open-server-panel", "passed": True})
 
-    if has_text(connected, "成员身份已确认"):
+    if any("成员身份已确认" in node["text"] for node in connected["nodes"]):
         steps.append({"name": "member-ready-visible", "passed": True})
     elif has_text(connected, "等待管理员批准"):
         steps.append({"name": "member-pending-visible", "passed": True})
@@ -177,12 +180,11 @@ def main() -> int:
     if refresh:
         tap_node(args.adb, args.serial, connected, "刷新原设备状态")
         time.sleep(1)
-        # Return to the top of the Server panel before evaluating the result;
-        # the readiness label is above the credentials form on a long screen.
-        shell(args.adb, args.serial, "input swipe 1800 360 1800 930 450")
-        time.sleep(0.5)
         refreshed = snapshot(args.adb, args.serial, output, "03-refresh-readback")
-        steps.append({"name": "refresh-original-device-state", "passed": has_text(refreshed, "成员身份已确认") or has_text(refreshed, "等待管理员批准") or has_text(refreshed, "设备已停用") or has_text(refreshed, "设备申请已拒绝")})
+        if find_node(refreshed, "当前组织与设置"):
+            tap_node(args.adb, args.serial, refreshed, "当前组织与设置")
+            refreshed = snapshot(args.adb, args.serial, output, "04-refresh-account")
+        steps.append({"name": "refresh-original-device-state", "passed": any("成员身份已确认" in node["text"] for node in refreshed["nodes"]) or has_text(refreshed, "等待管理员批准") or has_text(refreshed, "设备已停用") or has_text(refreshed, "设备申请已拒绝")})
     else:
         steps.append({"name": "refresh-original-device-state", "passed": False, "reason": "not available in current state"})
 

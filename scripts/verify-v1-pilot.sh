@@ -54,7 +54,9 @@ fi
 badging=$($aapt dump badging "$apk")
 grep -F "package: name='$package_id'" <<<"$badging" >/dev/null || { echo "APK package does not match $package_id." >&2; exit 1; }
 grep -F "versionName='1.0.0'" <<<"$badging" >/dev/null || { echo 'APK versionName is not 1.0.0.' >&2; exit 1; }
-grep -F 'versionCode=' <<<"$badging" | head -1
+version_code=$(sed -n "s/^package:.*versionCode='\([0-9][0-9]*\)'.*/\1/p" <<<"$badging")
+[[ -n "$version_code" ]] || { echo 'APK versionCode is missing.' >&2; exit 1; }
+echo "apk_versionCode=$version_code"
 
 health=$(curl --noproxy '*' -fsS --max-time 8 "$server/api/v1/public/health")
 ready=$(curl --noproxy '*' -fsS --max-time 8 "$server/api/v1/public/ready")
@@ -69,9 +71,9 @@ if [[ "$skip_device" == false ]]; then
   device_count=$($adb devices | awk 'NR > 1 && $2 == "device" { count++ } END { print count + 0 }')
   (( device_count > 0 )) || { echo 'No authorized Android device is connected.' >&2; exit 1; }
   package_info=$($adb -d shell dumpsys package "$package_id" 2>/dev/null || true)
-  grep -F 'versionCode=5' <<<"$package_info" >/dev/null || { echo 'Installed package is not versionCode 5.' >&2; exit 1; }
+  grep -E "versionCode=${version_code}([[:space:]]|$)" <<<"$package_info" >/dev/null || { echo "Installed package is not versionCode $version_code." >&2; exit 1; }
   grep -F 'versionName=1.0.0' <<<"$package_info" >/dev/null || { echo 'Installed package is not version 1.0.0.' >&2; exit 1; }
-  echo 'device_package=1.0.0 (versionCode 5)'
+  echo "device_package=1.0.0 (versionCode $version_code)"
 fi
 
 echo 'V1 pilot verification passed.'

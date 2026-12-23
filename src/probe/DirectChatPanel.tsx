@@ -43,6 +43,7 @@ import { saveNodeObservation,type NodeObservationPort } from './node-observation
 import { ConnectionPanel } from '../server/ConnectionPanel'
 import type { CapturedMaterial } from '../server/CapturedMaterialPanel'
 import { nativeServerConnection } from '../server/native-connection'
+import { CaptureActions } from './CaptureActions'
 
 const incomingPort=Platform.OS==='android'?requireOptionalNativeModule<IncomingSharePort>('GoodBuddyIncomingShare'):null
 const voicePort=Platform.OS==='android'?requireOptionalNativeModule<VoicePort>('GoodBuddyVoice'):null
@@ -72,7 +73,8 @@ function NavigationButton({label,selected,onPress,wide}:{label:string;selected:b
   </Pressable>
 }
 export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
-  const [page,setPage]=useState<Page>('chat')
+  const [page,setPage]=useState<Page>('server')
+  const [quickCapture,setQuickCapture]=useState(false)
   const [capturedMaterial,setCapturedMaterial]=useState<CapturedMaterial|null>(null)
   const [scopeExpanded,setScopeExpanded]=useState(false)
   const scroll=useRef<ScrollView>(null)
@@ -89,9 +91,9 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   useEffect(()=>{
     const subscription=BackHandler.addEventListener('hardwareBackPress',()=>{
       if(reopening.current)return true
-      if(page==='chat')return false
+      if(page==='server')return false
       void voicePort?.stopPlayback().catch(()=>undefined)
-      setPage('chat');followLatest.current=true;return true
+      setPage('server');followLatest.current=true;return true
     })
     return ()=>subscription.remove()
   },[page])
@@ -302,7 +304,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       if(save){
         const result=await saveVoiceMaterial({port,store:local,conversationId:owner.conversationId,token:owner.token,read:readVoiceCache})
         const rows=await local.list(owner.conversationId)
-        if(mounted.current){setMaterials(rows);setMaterialStatus('Voice note saved and verified locally ('+Math.ceil(result.durationMs/1000)+' s). '+(result.cleanupPending?'Temporary cache cleanup pending. ':'')+'Not transcribed or sent to a model.')}
+        if(mounted.current){setMaterials(rows);setMaterialStatus('Voice note saved and verified locally ('+Math.ceil(result.durationMs/1000)+' s). '+(result.cleanupPending?'Temporary cache cleanup pending. ':'')+'Not transcribed or sent to a model.');if(quickCapture)await prepareCapturedMaterial(result.row)}
       }else{
         await port.discard(owner.token)
         if(mounted.current)setMaterialStatus('Recording discarded or interrupted. No material saved.')
@@ -371,10 +373,10 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         applyIncoming(current);throw new Error('Share changed')
       }
       if(save&&snapshot.kind==='ready'&&materialStore){
-        await saveNativeShare(materialStore,port,target,Crypto.randomUUID(),snapshot)
+        const row=await saveNativeShare(materialStore,port,target,Crypto.randomUUID(),snapshot)
         savedIncomingToken.current=snapshot.token
         const rows=await materialStore.list(target)
-        if(mounted.current)setMaterials(rows)
+        if(mounted.current){setMaterials(rows);if(quickCapture)await prepareCapturedMaterial(row)}
       }
       if(!mounted.current)return
       // Native compare-and-clear is serialized with new intent delivery.
@@ -382,7 +384,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       await refreshIncoming()
       setIncomingStatus(save?(cleared?'Shared material saved and verified locally. No model request.':'Previous material saved locally; newer share retained.'):(cleared?'Share discarded.':'Share changed; newest share retained.'))
       if(cleared&&save&&incomingRef.current.kind==='empty'){
-        setMaterialStatus('Shared material saved and verified locally.');setPage('materials')
+        setMaterialStatus('Shared material saved and verified locally.');if(!quickCapture)setPage('materials')
       }
     })().catch(()=>{if(mounted.current)setIncomingStatus('Share operation did not finish. File may exceed 8 MiB or lack a read grant. Check saved materials before retrying.')})
       .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
@@ -682,17 +684,21 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     pending.current=run
   }
 
-  const receiveCapturedMaterial = async (row: MaterialRow) => {
-    if (!materialStore || !conversationId || row.conversationId!==conversationId || busy || active.current || reopening.current) return
-    if (capturedMaterial) { navigate('server'); return }
+  const prepareCapturedMaterial = async (row:MaterialRow) => {
+    if(!materialStore || row.conversationId!==conversationId)return
+    if(capturedMaterial){setPage('server');return}
     try {
       const verified=await materialStore.verify(conversationId,row.id)
       const saved=await nativeServerConnection.capturedReceive()
       if(saved&&saved.sourceId!==row.id)throw new Error('请先接续原现场材料：'+saved.filename)
       if (!mounted.current) return
       setCapturedMaterial({operationId:saved?.operationId??Crypto.randomUUID(),sourceId:row.id,filename:verified.row.name,mimeType:verified.row.mimeType,sha256:verified.row.sha256,bytes:verified.bytes})
-      navigate('server')
+      setPage('server');setQuickCapture(false)
     } catch (error) { setMaterialStatus(error instanceof Error ? error.message : 'Original material is unavailable.') }
+  }
+  const receiveCapturedMaterial = async (row: MaterialRow) => {
+    if (!materialStore || !conversationId || row.conversationId!==conversationId || busy || active.current || reopening.current) return
+    await prepareCapturedMaterial(row)
   }
   const materialAction=(action:'pick'|'camera'|'observe-node'|'note'|'answer'|'preview'|'share'|'remove'|'play',id?:string)=>{
     if(!materialStore||!conversationId||busy||active.current||reopening.current)return
@@ -705,8 +711,9 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         if(picked.canceled)return
         const asset=picked.assets[0]!
         const bytes=await boundedRead(new File(asset.uri))
-        await materialStore.importFile(Crypto.randomUUID(),conversationId,asset.name,asset.mimeType??'application/octet-stream',bytes)
+        const row=await materialStore.importFile(Crypto.randomUUID(),conversationId,asset.name,asset.mimeType??'application/octet-stream',bytes)
         setMaterialStatus('Local copy saved and verified.')
+        if(quickCapture)await prepareCapturedMaterial(row)
       }else if(action==='camera'){
         if(Platform.OS!=='android')return
         const result=await captureCameraMaterial({port:nativeCameraPort,store:materialStore,conversationId,id:Crypto.randomUUID()})
@@ -714,6 +721,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         if(result.kind==='canceled'){setMaterialStatus(result.cleanupPending?'Camera canceled. No material saved; temporary camera cache cleanup pending.':'Camera canceled. No material saved.');return}
         setPreview({id:result.row.id,uri:materialFile(result.row.id,result.row.name).uri})
         setMaterialStatus(result.cleanupPending?'Photo saved and verified; temporary camera cache cleanup pending. No model request.':'Photo saved and verified locally. No model request.')
+        if(quickCapture)await prepareCapturedMaterial(result.row)
       }else if(action==='observe-node'){
         if(!nodeObservationPort||AppState.currentState!=='active')return
         const row=await saveNodeObservation({port:nodeObservationPort,store:materialStore,conversationId,id:Crypto.randomUUID()})
@@ -728,6 +736,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         await materialStore.saveAnswer(Crypto.randomUUID(),conversationId,id!)
         setMaterialStatus('Markdown answer saved as a separate file.')
       }else if(action==='remove'){
+        if((await nativeServerConnection.capturedReceive())?.sourceId===id)throw new Error('原材料仍用于待确认的组织保存。')
         await materialStore.remove(conversationId,id!)
         if(revisionDraft?.sourceId===id)clearRevision()
         setRevisionCheck(null)
@@ -948,18 +957,22 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const previewUrl=preview&&'text' in preview?readablePageUrl(preview.text,__DEV__):null
   const currentTitle=conversations.find(c=>c.id===conversationId)?.title??'Opening local workspace…'
   return <KeyboardAvoidingView style={styles.workspace} behavior={Platform.OS==='ios'?'padding':'height'}>
+    <View style={[styles.main,page!=='server'&&{display:'none'}]}>
+      <ConnectionPanel hidden={page!=='server'} captured={capturedMaterial} onCapturedDone={()=>setCapturedMaterial(null)} onOpenLocalMaterials={()=>{setQuickCapture(true);navigate('materials')}} onOpenLocalWorkspace={()=>{setQuickCapture(false);navigate('chat')}}/>
+    </View>
+    {page!=='server'&&<>
     <View style={styles.topbar}>
       <View style={{flex:1,minWidth:0,gap:3}}>
-        <Text style={styles.brand}>GoodBuddy</Text>
+        <Text style={styles.brand}>{quickCapture?'添加材料':'GoodBuddy · 本地'}</Text>
         <Text style={styles.subtitle} numberOfLines={1}>{currentProject?currentProject.name+' · ':''}{currentTitle}</Text>
       </View>
-      <Pressable accessibilityRole="button" accessibilityLabel="Open diagnostics" style={styles.smallButton} onPress={()=>navigate('diagnostics')}><Text style={styles.navText}>Diagnostics</Text></Pressable>
-      <Pressable accessibilityRole="button" accessibilityLabel="连接组织 Server" style={styles.smallButton} onPress={()=>navigate('server')}><Text style={styles.navText}>Server</Text></Pressable>
+      {!quickCapture&&<Pressable accessibilityRole="button" accessibilityLabel="Open diagnostics" style={styles.smallButton} onPress={()=>navigate('diagnostics')}><Text style={styles.navText}>Diagnostics</Text></Pressable>}
+      <Pressable accessibilityRole="button" accessibilityLabel="返回组织工作空间" disabled={!!recording} style={styles.smallButton} onPress={()=>{setQuickCapture(false);navigate('server')}}><Text style={styles.navText}>返回</Text></Pressable>
     </View>
     <View style={[styles.layout,wide&&styles.layoutWide]}>
-      <View accessibilityRole="tablist" style={[styles.navigation,wide&&styles.navigationWide]}>
+      {!quickCapture&&<View accessibilityRole="tablist" style={[styles.navigation,wide&&styles.navigationWide]}>
         {pages.map(item=><NavigationButton key={item.id} label={item.label} wide={wide} selected={page===item.id} onPress={()=>navigate(item.id)}/>)}
-      </View>
+      </View>}
       <View style={styles.main}>
         {incoming.kind!=='empty'&&page!=='incoming'&&<View style={styles.activity}>
           <Text style={styles.note}>Incoming share · not saved</Text>
@@ -976,7 +989,6 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
           onScroll={event=>{if(page==='chat'){const {contentOffset,contentSize,layoutMeasurement}=event.nativeEvent;followLatest.current=contentSize.height-layoutMeasurement.height-contentOffset.y<100}}}
           scrollEventThrottle={32}
           onContentSizeChange={()=>{if(page==='chat'&&followLatest.current)scroll.current?.scrollToEnd({animated:false})}}>
-          {page==='server'&&<ConnectionPanel captured={capturedMaterial} onCapturedDone={()=>setCapturedMaterial(null)}/>}
           {page==='conversations'&&<>
     <Text style={styles.heading}>Conversations</Text>
     <Pressable accessibilityRole="button" accessibilityLabel="Manage projects" style={styles.secondary} onPress={()=>navigate('projects')}><Text>Projects · {projects.length}</Text></Pressable>
@@ -1082,7 +1094,12 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       </View>)}
     </View>}
           </>}
-          {page==='materials'&&<>
+          {page==='materials'&&quickCapture&&<>
+            <CaptureActions disabled={busy||!materialStore||!conversationId||!!capturedMaterial} onPickFile={()=>materialAction('pick')} onTakePhoto={Platform.OS==='android'?()=>materialAction('camera'):undefined} onStartRecording={voicePort?startVoice:undefined} recordingSeconds={recording?recordingSeconds:undefined} onStopRecording={()=>finishVoice(true)} onDiscardRecording={()=>finishVoice(false)} onShare={()=>navigate('incoming')} hasIncomingShare={incoming.kind!=='empty'} onReuse={()=>setQuickCapture(false)}/>
+            {!!materialStatus&&<Text accessibilityLiveRegion="polite" style={styles.note}>{materialStatus}</Text>}
+            {materials.filter(row=>row.state==='ready').map(row=><Pressable key={row.id} accessibilityRole="button" disabled={busy} style={styles.turn} onPress={()=>void receiveCapturedMaterial(row)}><Text style={styles.prompt}>{row.name}</Text><Text style={styles.note}>选择此材料</Text></Pressable>)}
+          </>}
+          {page==='materials'&&!quickCapture&&<>
     <Text style={styles.heading}>Local materials and saved answers</Text>
     {!!materialStatus&&<Text accessibilityLiveRegion="polite" style={styles.note}>{materialStatus}</Text>}
     <Text style={styles.note}>To read a web page, save a single HTTPS URL, preview it, then choose Read web page.</Text>
@@ -1380,6 +1397,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         </View>}
       </View>
     </View>
+    </>}
   </KeyboardAvoidingView>
 }
 

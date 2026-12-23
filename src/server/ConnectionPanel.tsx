@@ -1,21 +1,34 @@
-import { useEffect, useRef, useState } from 'react'
-import { Alert, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
-import { CameraView, useCameraPermissions } from 'expo-camera'
-import { nativeServerConnection } from './native-connection'
-import { AssistantPanel } from './AssistantPanel'
-import { ResourcePanel } from './ResourcePanel'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { Alert, Pressable, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from 'react-native'
+import { CameraView, scanFromURLAsync, useCameraPermissions } from 'expo-camera'
+import * as DocumentPicker from 'expo-document-picker'
+import { File, Paths } from 'expo-file-system'
+import { nativeServerConnection as client } from './native-connection'
+import { AssistantPanel, type ChatDraftState } from './AssistantPanel'
+import { ResourcePanel, type ResourceDraft } from './ResourcePanel'
 import { NotePanel } from './NotePanel'
 import { CapturedMaterialPanel, type CapturedMaterial } from './CapturedMaterialPanel'
-import { parseMobilePairing, ServerConnectionError, type ServerReadiness, type ServerProject, type ServerResource } from './connection'
+import { parseMobilePairing, ServerConnectionError, type ServerReadiness, type ServerProject, type ServerResource, type SelectedServerSource } from './connection'
 
 const readinessLabels = { ready: '成员身份已确认', pending: '等待管理员批准', disabled: '设备已停用', rejected: '设备申请已拒绝' }
+const tabs = [ ['chat', '对话'], ['projects', '项目'], ['files', '资料'], ['notes', '笔记'] ] as const
+type Tab = typeof tabs[number][0]
+type Pairing = ReturnType<typeof parseMobilePairing>
 
-export function ConnectionPanel({captured,onCapturedDone}:{captured?:CapturedMaterial|null;onCapturedDone?:()=>void} = {}) {
+function Button({label, onPress, disabled, primary, selected}: {label:string;onPress:()=>void;disabled?:boolean;primary?:boolean;selected?:boolean}) {
+  return <Pressable accessibilityRole="button" accessibilityState={{disabled:!!disabled,selected}} disabled={disabled} onPress={onPress} style={[styles.button,primary&&styles.primary,selected&&styles.selected,disabled&&styles.disabled]}>
+    <Text style={[styles.buttonText,primary&&styles.primaryText]}>{label}</Text>
+  </Pressable>
+}
+
+export function ConnectionPanel({captured,onCapturedDone,onOpenLocalMaterials,onOpenLocalWorkspace,hidden=false}: {captured?:CapturedMaterial|null;onCapturedDone?:()=>void;onOpenLocalMaterials?:()=>void;onOpenLocalWorkspace?:()=>void;hidden?:boolean} = {}) {
   const [endpoint, setEndpoint] = useState('')
   const [username, setUsername] = useState('')
   const [secret, setSecret] = useState('')
+  const [pairing, setPairing] = useState<Pairing | null>(null)
   const [pairingCode, setPairingCode] = useState('')
   const [confirmHttp, setConfirmHttp] = useState(false)
+  const [manual, setManual] = useState(false)
   const [scanning, setScanning] = useState(false)
   const [cameraPermission, requestCameraPermission] = useCameraPermissions()
   const scanned = useRef(false)
@@ -24,24 +37,45 @@ export function ConnectionPanel({captured,onCapturedDone}:{captured?:CapturedMat
   const [projects, setProjects] = useState<ServerProject[]>([])
   const [resources, setResources] = useState<ServerResource[]>([])
   const [scope, setScope] = useState<ServerProject | null>(null)
+  const [tab, setTab] = useState<Tab>('chat')
+  const [settings, setSettings] = useState(false)
+  const [requestedConversationId, setRequestedConversationId] = useState<string|null>(null)
+  const [requestedCapturedOperationId,setRequestedCapturedOperationId] = useState<string|null>(null)
+  const [requestedSource,setRequestedSource] = useState<(SelectedServerSource & {name:string;filename:string})|null>(null)
+  const [captureDestination, setCaptureDestination] = useState(true)
+  const [captureBusy, setCaptureBusy] = useState(false)
   const noteDrafts = useRef(new Map<string, {noteId:string | null; title:string; text:string}>())
+  const chatDrafts = useRef(new Map<string,ChatDraftState>())
+  const resourceDrafts = useRef(new Map<string,ResourceDraft>())
   const [directoryMessage, setDirectoryMessage] = useState('')
   const [busy, setBusy] = useState(true)
-  const [message, setMessage] = useState('正在读取接入信息…')
+  const [message, setMessage] = useState('正在恢复工作空间…')
   const inFlight = useRef(true)
   const mounted = useRef(true)
+  const wide = useWindowDimensions().width >= 760
+  const signInMember = pairing && 'member' in pairing ? pairing.member : undefined
 
+  const errorMessage = (error: unknown) => error instanceof Error ? error.message : '接入未确认，请核对当前网络及设备状态。'
   const apply = (result: ServerReadiness) => {
-    if (mounted.current) { setReadiness(result); setMessage(readinessLabels[result.state]); setProjects([]); setResources([]); setScope(null); setDirectoryMessage('') }
+    if (!mounted.current) return
+    setReadiness(result); setMessage(readinessLabels[result.state])
+    if (result.state === 'ready') { setManual(false); setSettings(false); setTab('chat') }
   }
-  const errorMessage = (error: unknown) => error instanceof ServerConnectionError ? error.message : '接入未确认，请核对地址、账号及当前设备状态。'
+  // The device identity remains in SecureStore and is independently read from Server.
   useEffect(() => {
     mounted.current = true
-    nativeServerConnection.stored().then(async connection => {
+    client.stored().then(async connection => {
       if (!mounted.current) return
-      if (!connection) { setMessage('连接组织 Server'); return }
+      if (!connection) { setMessage(''); return }
       setEndpoint(connection.endpoint); setUsername(connection.username); setSaved(true)
-      apply(await nativeServerConnection.refresh())
+      const result = await client.refresh()
+      if(result.state==='ready'&&connection.preferredProjectId){
+        try {
+          const rows=await client.projects()
+          if(mounted.current){setProjects(rows);setScope(rows.find(row=>row.id===connection.preferredProjectId)??null)}
+        }catch(error){if(mounted.current)setDirectoryMessage(errorMessage(error))}
+      }
+      apply(result)
     }).catch(error => { if (mounted.current) setMessage(errorMessage(error)) }).finally(() => {
       inFlight.current = false
       if (mounted.current) setBusy(false)
@@ -49,18 +83,24 @@ export function ConnectionPanel({captured,onCapturedDone}:{captured?:CapturedMat
     return () => { mounted.current = false }
   }, [])
 
+  useEffect(() => { if (captured) setCaptureDestination(true) }, [captured?.operationId])
+
   const run = async (register: boolean) => {
     if (inFlight.current) return
-    inFlight.current = true; setBusy(true); setReadiness(null); setProjects([]); setResources([]); setScope(null); setDirectoryMessage(''); setMessage('正在核对 Server…')
+    inFlight.current = true; setBusy(true); setMessage('正在连接组织…')
     try {
-      apply(register
-        ? await nativeServerConnection.connect(endpoint, { username: username.trim(), password: secret, pairingCode: pairingCode.trim() || undefined }, confirmHttp)
-        : await nativeServerConnection.refresh())
-      if (mounted.current) setPairingCode('')
-    } catch (error) { if (mounted.current) setMessage(errorMessage(error)) }
-    finally {
+      const result = register
+        ? signInMember && pairing
+          ? await client.connectWithPairing(pairing.endpoint, pairing.code, signInMember, confirmHttp)
+          : await client.connect(endpoint, { username: username.trim(), password: secret, pairingCode: pairingCode.trim() || undefined }, confirmHttp)
+        : await client.refresh()
+      apply(result)
+      if (mounted.current) { setPairing(null); setPairingCode('') }
+    } catch (error) {
+      if (mounted.current) { setMessage(errorMessage(error)); setReadiness(null); setPairing(null); setPairingCode('') }
+    } finally {
       try {
-        const connection = await nativeServerConnection.stored()
+        const connection = await client.stored()
         if (connection && mounted.current) { setSaved(true); setEndpoint(connection.endpoint); setUsername(connection.username) }
       } catch { if (mounted.current) setMessage('设备安全存储不可用。') }
       inFlight.current = false
@@ -68,92 +108,203 @@ export function ConnectionPanel({captured,onCapturedDone}:{captured?:CapturedMat
     }
   }
 
-  const browse = async (project: ServerProject | null, refreshProjects = false) => {
-    if (inFlight.current) return
-    inFlight.current = true; setBusy(true); setResources([]); setScope(project); setDirectoryMessage('正在读取授权范围…')
-    if (refreshProjects) setProjects([])
+  const loadDirectory = async (target: Tab, project: ServerProject | null) => {
+    if (inFlight.current || target === 'chat' || target === 'notes') return
+    inFlight.current = true; setBusy(true); setDirectoryMessage('正在读取…')
     try {
-      if (refreshProjects) {
-        const rows = await nativeServerConnection.projects()
-        if (mounted.current) setProjects(rows)
+      if (target === 'projects') {
+        const rows = await client.projects()
+        if (mounted.current) {
+          setProjects(rows)
+          if (project && !rows.some(row => row.id === project.id)) {
+            setScope(null);setResources([]);setDirectoryMessage('原项目已不可访问，已返回个人空间。');return
+          }
+        }
+      } else {
+        const rows = await client.projectResources(project?.id ?? null)
+        if (mounted.current) setResources(rows)
       }
-      const rows = await nativeServerConnection.projectResources(project?.id ?? null)
-      if (mounted.current) { setResources(rows); setDirectoryMessage(rows.length ? '已读取授权资料' : '此范围暂无可访问资料') }
+      if (mounted.current) setDirectoryMessage('')
     } catch (error) {
       if (mounted.current) {
-        setProjects([]); setResources([]); setScope(null); setReadiness(null); setDirectoryMessage(''); setMessage(errorMessage(error) + ' 请刷新原设备状态。')
+        if (target === 'projects') setProjects([]); else setResources([])
+        setDirectoryMessage(errorMessage(error))
+        if (error instanceof ServerConnectionError && ['DEVICE_DISABLED','DEVICE_REJECTED','DEVICE_ACCOUNT_UNAVAILABLE','DEVICE_CREDENTIAL_INVALID'].includes(error.code)) {
+          setReadiness(null);setMessage(errorMessage(error))
+        }
       }
     } finally { inFlight.current = false; if (mounted.current) setBusy(false) }
+  }
+  const openTab = (next: Tab) => {
+    if (busy) return
+    setSettings(false);setTab(next)
+    if (next === 'files') setResources([])
+    void loadDirectory(next, scope)
+  }
+  const chooseProject = async (project:ServerProject|null) => {
+    if (busy||inFlight.current) return
+    inFlight.current=true;setBusy(true)
+    try{
+      await client.setPreferredProject(project?.id??null)
+      if(!mounted.current)return
+      setScope(project);setResources([]);setRequestedConversationId(null);setRequestedCapturedOperationId(null);setRequestedSource(null);setDirectoryMessage('');setTab('chat')
+    }catch(error){if(mounted.current)setDirectoryMessage(errorMessage(error))}
+    finally{inFlight.current=false;if(mounted.current)setBusy(false)}
   }
 
   const forget = async () => {
     if (inFlight.current) return
     inFlight.current = true; setBusy(true)
     try {
-      await nativeServerConnection.forgetConnection()
+      await client.forgetConnection()
       if (!mounted.current) return
-      setSaved(false); setEndpoint(''); setUsername(''); setSecret(''); setPairingCode(''); setConfirmHttp(false)
-      setReadiness(null); setScope(null); setProjects([]); setResources([]); setDirectoryMessage(''); noteDrafts.current.clear()
-      setMessage('已移除本机接入信息，可以连接其他 Server。')
-    } catch (error) {
-      if (mounted.current) setMessage(error instanceof Error ? error.message : '无法移除本机接入信息。')
-    } finally { inFlight.current = false; if (mounted.current) setBusy(false) }
+      setSaved(false); setEndpoint(''); setUsername(''); setSecret(''); setPairing(null);setPairingCode(''); setConfirmHttp(false)
+      setReadiness(null); setScope(null); setProjects([]); setResources([]); setDirectoryMessage(''); noteDrafts.current.clear();chatDrafts.current.clear();resourceDrafts.current.clear()
+      setSettings(false);setManual(false);setMessage('已移除本机接入信息，可以连接其他组织。')
+    } catch (error) { if (mounted.current) setMessage(errorMessage(error)) }
+    finally { inFlight.current = false; if (mounted.current) setBusy(false) }
   }
+  const scan = async () => {
+    try {
+      const permission = cameraPermission?.granted ? cameraPermission : await requestCameraPermission()
+      if (!permission.granted) { setMessage('相机未获授权，可以手动连接。'); return }
+      scanned.current = false; setScanning(true);setPairing(null);setSecret('');setPairingCode('')
+    } catch { setMessage('相机不可用，可以手动连接。') }
+  }
+  const acceptPairing = (data:string) => {
+    setScanning(false)
+    try {
+      const entry = parseMobilePairing(data)
+      if (saved&&entry.endpoint!==endpoint) {setMessage('接入码属于另一组织，请先完成原连接接续。');return}
+      setEndpoint(entry.endpoint);setPairingCode(entry.code);setPairing(entry);setConfirmHttp(false)
+      if ('member' in entry&&entry.member) {setUsername(entry.member.username);setManual(false);setMessage('请确认组织与账号。')}
+      else {setManual(true);setMessage('已识别组织，请使用成员账号登录。')}
+    } catch {setMessage('二维码无效或已过期，请重新扫描。')}
+  }
+  // A user may receive a QR image in chat rather than have another screen nearby.
+  const scanImage = async () => {
+    if(inFlight.current)return
+    inFlight.current=true;setBusy(true)
+    let copy:File|undefined
+    try{
+      const result=await DocumentPicker.getDocumentAsync({type:['image/png','image/jpeg'],copyToCacheDirectory:true,multiple:false})
+      if(result.canceled)return
+      const selected=new File(result.assets[0].uri)
+      if(!selected.uri.startsWith(Paths.cache.uri.replace(/\/$/,'')+'/'))throw new Error('二维码图片未能复制到安全的本机缓存。')
+      copy=selected
+      if(!copy.exists||copy.size<=0||copy.size>8*1024*1024)throw new Error('请选择不超过 8 MiB 的二维码图片。')
+      const results=await scanFromURLAsync(copy.uri,['qr'])
+      if(results.length!==1)throw new Error('请选择仅包含一个接入二维码的清晰图片。')
+      if(mounted.current)acceptPairing(results[0].data)
+    }catch(error){if(mounted.current)setMessage(errorMessage(error))}
+    finally{
+      try{if(copy?.exists)copy.delete()}catch{/* The picker copy is in application cache. */}
+      inFlight.current=false;if(mounted.current)setBusy(false)
+    }
+  }
+  const removeConnection = () => Alert.alert('移除此设备接入信息', '本机材料和 Server 中的工作仍保留。撤销设备授权请在组织管理端完成。', [{text:'取消',style:'cancel'},{text:'移除',style:'destructive',onPress:()=>void forget()}])
 
-  return <View style={styles.panel}>
-    <Text style={styles.heading}>连接组织</Text>
-    <Text accessibilityLiveRegion="polite" style={styles.status}>{message}</Text>
-    {readiness && <Text style={styles.status}>{readiness.member.displayName} · {readiness.member.username}</Text>}
-    <Pressable accessibilityRole="button" disabled={busy || scanning} style={styles.secondary} onPress={async () => {
-      try {
-        const permission = cameraPermission?.granted ? cameraPermission : await requestCameraPermission()
-        if (!permission.granted) { setMessage('相机未获授权，可以手动输入 Server 地址。'); return }
-        scanned.current = false; setScanning(true)
-      } catch { setMessage('相机不可用，可以手动输入 Server 地址。') }
-    }}><Text>扫描接入二维码</Text></Pressable>
-    {scanning && <>
-      <CameraView style={{ height: 240 }} facing="back" barcodeScannerSettings={{ barcodeTypes: ['qr'] }} onBarcodeScanned={({data}) => {
+  if (readiness?.state !== 'ready') return <ScrollView style={styles.screen} contentContainerStyle={styles.onboarding} keyboardShouldPersistTaps="handled">
+    <View style={styles.welcome}>
+      <View style={styles.mark}><Text style={styles.markText}>G</Text></View>
+      <Text style={styles.brand}>GoodBuddy</Text>
+      <Text style={styles.lead}>{saved ? '继续你的工作' : '你的移动 AI 工作伙伴'}</Text>
+      <Text style={styles.muted}>{saved ? '使用原设备身份恢复组织工作空间。' : '扫码连接组织，开始对话、记录和工作。'}</Text>
+    </View>
+    {!!message&&<Text accessibilityLiveRegion="polite" style={styles.notice}>{message}</Text>}
+    {readiness&&<Text style={styles.muted}>{readiness.member.displayName} · {readinessLabels[readiness.state]}</Text>}
+    {scanning ? <>
+      {!hidden&&<CameraView style={styles.camera} facing="back" barcodeScannerSettings={{barcodeTypes:['qr']}} onBarcodeScanned={({data})=>{
         if (scanned.current) return
-        scanned.current = true; setScanning(false)
-        try {
-          const entry = parseMobilePairing(data)
-          if (saved && entry.endpoint !== endpoint) { setMessage('此接入码属于另一 Server，请先完成原连接接续。'); return }
-          setEndpoint(entry.endpoint); setPairingCode(entry.code); setConfirmHttp(false)
-          setMessage('请确认 Server 地址并使用成员账号认证。')
-        } catch { setMessage('二维码无效或已过期，请重新扫描。') }
-      }}/>
-      <Pressable accessibilityRole="button" style={styles.secondary} onPress={() => { scanned.current = true; setScanning(false) }}><Text>取消扫描</Text></Pressable>
+        scanned.current = true;acceptPairing(data)
+      }}/>}
+      <Button label="取消扫描" onPress={()=>{scanned.current=true;setScanning(false)}}/>
+    </> : <>
+      {signInMember ? <View style={styles.card}>
+        <Text style={styles.heading}>以 {signInMember.displayName || signInMember.username} 登录</Text>
+        <Text style={styles.muted}>{pairing?.endpoint}</Text>
+        <Text style={styles.muted}>为此手机建立独立的设备身份。</Text>
+      </View> : <>
+        {!saved&&<Button label="扫描接入二维码" primary onPress={()=>void scan()} disabled={busy}/>}
+        {!manual&&<Button label="从图片识别二维码" onPress={()=>void scanImage()} disabled={busy}/>}
+        {!manual&&<Button label={saved?'重新认证':'手动连接组织'} onPress={()=>setManual(true)} disabled={busy}/>}
+        {manual&&<View style={styles.card}>
+          <TextInput accessibilityLabel="Server 地址" value={endpoint} onChangeText={value=>{setEndpoint(value);setConfirmHttp(false)}} editable={!busy&&!saved&&!pairing} autoCapitalize="none" autoCorrect={false} keyboardType="url" maxLength={300} placeholder="组织 Server 地址" style={styles.input}/>
+          <TextInput accessibilityLabel="成员账号" value={username} onChangeText={setUsername} editable={!busy&&!saved} autoCapitalize="none" autoCorrect={false} maxLength={64} placeholder="成员账号" style={styles.input}/>
+          <TextInput accessibilityLabel="成员密码" value={secret} onChangeText={setSecret} editable={!busy} secureTextEntry autoCapitalize="none" maxLength={1024} placeholder="成员密码" style={styles.input}/>
+          {!pairing&&<TextInput accessibilityLabel="手机接入码" value={pairingCode} onChangeText={setPairingCode} editable={!busy} secureTextEntry autoCapitalize="none" autoCorrect={false} maxLength={32} placeholder="接入码（可选）" style={styles.input}/>}
+          <Button label="返回扫码" disabled={busy} onPress={()=>{setManual(false);setPairing(null);setPairingCode('');setSecret('')}}/>
+        </View>}
+      </>}
+      {(signInMember||manual)&&<>
+        {endpoint.trim().startsWith('http:')&&<Pressable accessibilityRole="checkbox" accessibilityState={{checked:confirmHttp}} disabled={busy} onPress={()=>setConfirmHttp(!confirmHttp)} style={styles.button}><Text style={styles.muted}>{confirmHttp?'☑':'☐'} 信任此内网地址（连接未加密）</Text></Pressable>}
+        <Button label={signInMember?'确认登录':'认证并连接'} primary onPress={()=>void run(true)} disabled={busy||!endpoint.trim()||(!signInMember&&(!username.trim()||!secret))||(endpoint.trim().startsWith('http:')&&!confirmHttp)}/>
+      </>}
+      {signInMember&&<Button label="取消登录" disabled={busy} onPress={()=>{setPairing(null);setPairingCode('');setConfirmHttp(false);setMessage('')}}/>}
+      {saved&&<Button label="刷新原设备状态" primary={!manual} disabled={busy} onPress={()=>void run(false)}/>}
+      {saved&&<Button label="移除此设备接入信息" disabled={busy} onPress={removeConnection}/>}
+      {saved&&!manual&&!signInMember&&<Button label="扫描新的接入二维码" disabled={busy} onPress={()=>void scan()}/>}
     </>}
-    <TextInput accessibilityLabel="Server 地址" value={endpoint} onChangeText={value => { setEndpoint(value); setConfirmHttp(false) }} editable={!busy && !saved} autoCapitalize="none" autoCorrect={false} keyboardType="url" maxLength={300} placeholder="https://server.example" style={styles.input}/>
-    <TextInput accessibilityLabel="成员账号" value={username} onChangeText={setUsername} editable={!busy && !saved} autoCapitalize="none" autoCorrect={false} maxLength={64} placeholder="成员账号" style={styles.input}/>
-    <TextInput accessibilityLabel="成员密码" value={secret} onChangeText={setSecret} editable={!busy} secureTextEntry autoCapitalize="none" maxLength={1024} placeholder="成员密码" style={styles.input}/>
-    <TextInput accessibilityLabel="手机接入码" value={pairingCode} onChangeText={setPairingCode} editable={!busy} secureTextEntry autoCapitalize="none" autoCorrect={false} maxLength={32} placeholder="手机接入码（可选）" style={styles.input}/>
-    {endpoint.trim().startsWith('http:') && <Pressable accessibilityRole="checkbox" accessibilityState={{checked: confirmHttp}} disabled={busy} onPress={() => setConfirmHttp(!confirmHttp)} style={styles.secondary}><Text>{confirmHttp ? '☑' : '☐'} 我确认此内网 HTTP 地址，凭据将通过未加密连接发送</Text></Pressable>}
-    <Pressable accessibilityRole="button" disabled={busy || scanning || !endpoint.trim() || !username.trim() || !secret || (endpoint.trim().startsWith('http:') && !confirmHttp)} style={[styles.button, busy && styles.disabled]} onPress={() => void run(true)}><Text style={styles.buttonText}>认证并连接</Text></Pressable>
-    {saved && <Pressable accessibilityRole="button" disabled={busy} onPress={() => void run(false)} style={styles.secondary}><Text>刷新原设备状态</Text></Pressable>}
-    {saved && <Pressable accessibilityRole="button" disabled={busy || scanning} onPress={() => Alert.alert('移除此设备接入信息', '将移除本机保存的 Server 地址及设备凭据，保留本地材料和 Server 原有数据。若需撤销原设备授权，请在 Server 管理端处理。', [{text:'取消',style:'cancel'},{text:'移除',style:'destructive',onPress:()=>void forget()}])} style={styles.secondary}><Text>移除此设备接入信息</Text></Pressable>}
-    {readiness?.state === 'ready' && <View style={styles.directory}>
-      <Text style={styles.heading}>组织工作空间</Text>
-      <Pressable accessibilityRole="button" disabled={busy} style={styles.secondary} onPress={() => void browse(null, true)}><Text>读取已授权项目</Text></Pressable>
-      <Pressable accessibilityRole="button" disabled={busy} accessibilityState={{ selected: scope === null }} style={styles.secondary} onPress={() => void browse(null)}><Text>个人资料</Text></Pressable>
-      {projects.map(project => <Pressable key={project.id} accessibilityRole="button" disabled={busy} accessibilityState={{ selected: scope?.id === project.id }} style={styles.secondary} onPress={() => void browse(project)}><Text>{project.name}</Text></Pressable>)}
-      {!!directoryMessage && <Text accessibilityLiveRegion="polite" style={styles.status}>{scope ? scope.name : '个人资料'} · {directoryMessage}</Text>}
-      {captured && <CapturedMaterialPanel key={captured.operationId} material={captured} projectId={scope?.id ?? null} scopeName={scope?.name ?? '个人空间'} canReceive={!scope || scope.ownerId===readiness.member.id} disabled={busy} onDone={()=>{onCapturedDone?.();void browse(scope)}}/>}
-      <ResourcePanel key={readiness.member.id + ":resources:" + (scope?.id ?? "personal")} projectId={scope?.id ?? null} scopeName={scope?.name ?? "个人空间"} canReceive={!scope || scope.ownerId === readiness.member.id} resources={resources} disabled={busy} onReceived={() => void browse(scope)}/>
-      <NotePanel key={readiness.member.id + ':notes:' + (scope?.id ?? 'personal')} projectId={scope?.id ?? null} scopeName={scope?.name ?? '个人空间'} disabled={busy} drafts={noteDrafts.current} draftKey={readiness.member.id + ':' + (scope?.id ?? 'personal')}/>
-      <AssistantPanel key={readiness.member.id + ':' + (scope?.id ?? 'personal')} projectId={scope?.id ?? null} scopeName={scope?.name ?? '个人空间'} disabled={busy} captured={captured} onCapturedDone={onCapturedDone}/>
-    </View>}
+    <Button label="本地工作空间" disabled={busy} onPress={()=>onOpenLocalWorkspace?.()}/>
+  </ScrollView>
+
+  const scopeName = scope?.name ?? '个人空间'
+  const projectId = scope?.id ?? null
+  const draftKey = `${endpoint}:${readiness.member.id}:${projectId ?? 'personal'}`
+  const canReceive = !scope || scope.ownerId === readiness.member.id
+  const scrollPage = (content:ReactNode) => <ScrollView style={styles.screen} contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">{content}</ScrollView>
+  const showCapture = !!captured&&captureDestination&&!settings
+
+  return <View style={styles.screen}>
+    <View style={styles.header}>
+      <View style={{flex:1,minWidth:0}}><Text style={styles.headerBrand}>GoodBuddy</Text><Text numberOfLines={1} style={styles.muted}>{scopeName}</Text></View>
+      <Pressable accessibilityRole="button" accessibilityLabel="当前组织与设置" disabled={busy||captureBusy} style={styles.avatar} onPress={()=>setSettings(value=>!value)}><Text style={styles.avatarText}>{(readiness.member.displayName||readiness.member.username).slice(0,1)}</Text></Pressable>
+    </View>
+    <View style={[styles.body,wide&&styles.wide]}>
+      <View style={[styles.tabs,wide&&styles.rail]} accessibilityRole="tablist">
+        {tabs.map(([id,label])=><Pressable key={id} accessibilityRole="tab" accessibilityLabel={label} accessibilityState={{selected:!settings&&!showCapture&&tab===id,disabled:busy||captureBusy}} disabled={busy||captureBusy} onPress={()=>{setCaptureDestination(false);openTab(id)}} style={[styles.tab,!settings&&!showCapture&&tab===id&&styles.activeTab]}><Text style={[styles.tabText,!settings&&!showCapture&&tab===id&&styles.activeText]}>{label}</Text></Pressable>)}
+      </View>
+      <View style={styles.content}>
+        <View style={[styles.content,(settings||showCapture||tab!=='chat')&&styles.hidden]}>
+          <AssistantPanel key={draftKey} projectId={projectId} scopeName={scopeName} disabled={busy} captured={captured} onCapturedDone={onCapturedDone} drafts={chatDrafts.current} draftKey={draftKey} visible={!hidden&&!settings&&!showCapture&&tab==='chat'} requestedConversationId={requestedConversationId} onRequestedConversationHandled={()=>setRequestedConversationId(null)} requestedCapturedOperationId={requestedCapturedOperationId} onRequestedCapturedHandled={()=>setRequestedCapturedOperationId(null)} requestedSource={requestedSource} onRequestedSourceHandled={()=>setRequestedSource(null)} onOpenLocalMaterials={onOpenLocalMaterials}/>
+        </View>
+        {settings ? scrollPage(<>
+          <Text style={styles.heading}>账号与组织</Text>
+          <View style={styles.card}><Text style={styles.heading}>{readiness.member.displayName||readiness.member.username}</Text><Text style={styles.muted}>{readiness.member.username} · {message}</Text><Text selectable style={styles.muted}>{endpoint}</Text></View>
+          <Button label="刷新原设备状态" disabled={busy} onPress={()=>void run(false)}/>
+          <Button label="本地工作空间与高级设置" disabled={busy} onPress={()=>onOpenLocalWorkspace?.()}/>
+          <Button label="移除此设备接入信息" disabled={busy} onPress={removeConnection}/>
+          <Button label="返回工作空间" primary onPress={()=>setSettings(false)}/>
+        </>) : showCapture&&captured ? scrollPage(<>
+          <Text style={styles.heading}>添加到工作空间</Text>
+          <CapturedMaterialPanel key={captured.operationId+':'+draftKey} material={captured} projectId={projectId} scopeName={scopeName} canReceive={canReceive} disabled={busy} onBusyChange={setCaptureBusy} onDone={()=>{onCapturedDone?.();setCaptureDestination(false);openTab('files')}} onUseForRequest={()=>{setCaptureDestination(false);setRequestedCapturedOperationId(captured.operationId);setTab('chat')}}/>
+          <Button label="稍后处理" disabled={busy||captureBusy} onPress={()=>setCaptureDestination(false)}/>
+        </>) : tab==='projects' ? scrollPage(<>
+          <Text style={styles.heading}>工作空间</Text>
+          <Button label="个人空间" selected={!scope} disabled={busy} onPress={()=>chooseProject(null)}/>
+          {projects.map(project=><Pressable key={project.id} accessibilityRole="button" accessibilityState={{selected:projectId===project.id}} disabled={busy} style={styles.card} onPress={()=>chooseProject(project)}><Text style={styles.heading}>{project.name}</Text>{!!project.description&&<Text numberOfLines={2} style={styles.muted}>{project.description}</Text>}</Pressable>)}
+          {!!directoryMessage&&<Text accessibilityLiveRegion="polite" style={styles.muted}>{directoryMessage}</Text>}
+          {!busy&&!projects.length&&!directoryMessage&&<Text style={styles.muted}>暂无获授权的项目。</Text>}
+          <Button label="刷新项目" disabled={busy} onPress={()=>void loadDirectory('projects',scope)}/>
+        </>) : tab==='files' ? scrollPage(<>
+          {!!directoryMessage&&<Text accessibilityLiveRegion="polite" style={styles.muted}>{directoryMessage}</Text>}
+          <ResourcePanel key={draftKey} projectId={projectId} scopeName={scopeName} canReceive={canReceive} resources={resources} disabled={busy} onReceived={()=>void loadDirectory('files',scope)} drafts={resourceDrafts.current} draftKey={draftKey} onSelectSource={source=>{setRequestedSource(source);setTab('chat')}}/>
+        </>) : tab==='notes' ? scrollPage(<NotePanel key={draftKey} projectId={projectId} scopeName={scopeName} disabled={busy} drafts={noteDrafts.current} draftKey={draftKey} onOpenConversation={id=>{setRequestedConversationId(id);setTab('chat')}}/>) : null}
+        {!settings&&!showCapture&&captured&&tab!=='chat'&&<Button label="继续处理现场材料" disabled={busy} onPress={()=>setCaptureDestination(true)}/>}
+      </View>
+    </View>
   </View>
 }
 
 const styles = StyleSheet.create({
-  panel: { padding: 16, gap: 12, borderWidth: 1, borderColor: '#dce2e8', borderRadius: 12, backgroundColor: '#fff' },
-  heading: { fontSize: 20, fontWeight: '700', color: '#15212b' },
-  status: { fontSize: 14, color: '#344454', lineHeight: 20 },
-  input: { minHeight: 48, padding: 12, borderWidth: 1, borderColor: '#c8d1da', borderRadius: 8, color: '#15212b' },
-  button: { minHeight: 48, padding: 12, borderRadius: 8, backgroundColor: '#1f5f8b', alignItems: 'center', justifyContent: 'center' },
-  buttonText: { fontWeight: '600', color: '#fff' },
-  secondary: { minHeight: 48, padding: 12, borderRadius: 8, backgroundColor: '#edf2f6', justifyContent: 'center' },
-  disabled: { opacity: 0.6 },
-  directory: { gap: 8, paddingTop: 16, borderTopWidth: 1, borderTopColor: '#dce2e8' }
+  screen:{flex:1,minHeight:0,backgroundColor:'#F7F7F5'},
+  body:{flex:1,minHeight:0,flexDirection:'column-reverse'},wide:{flexDirection:'row'},content:{flex:1,minHeight:0,minWidth:0},hidden:{display:'none'},
+  onboarding:{flexGrow:1,justifyContent:'center',padding:24,gap:12,width:'100%',maxWidth:460,alignSelf:'center'},
+  welcome:{gap:10,alignItems:'center',marginBottom:20},mark:{width:58,height:58,borderRadius:18,backgroundColor:'#16695A',alignItems:'center',justifyContent:'center'},markText:{fontSize:32,fontWeight:'700',color:'#fff'},brand:{fontSize:32,fontWeight:'700',color:'#202522'},lead:{fontSize:19,fontWeight:'600',color:'#202522'},
+  heading:{fontSize:18,fontWeight:'600',color:'#202522'},muted:{fontSize:14,lineHeight:21,color:'#66716A'},notice:{fontSize:15,lineHeight:22,color:'#36443D',backgroundColor:'#EAF1ED',borderRadius:12,padding:12},
+  card:{padding:16,borderRadius:14,backgroundColor:'#fff',gap:10,borderWidth:1,borderColor:'#E4E8E3'},
+  input:{minHeight:50,padding:14,borderWidth:1,borderColor:'#D6DED7',borderRadius:12,color:'#202522',fontSize:16,backgroundColor:'#fff'},
+  button:{minHeight:48,paddingHorizontal:14,paddingVertical:12,justifyContent:'center',alignItems:'center',borderRadius:12,backgroundColor:'#EAEDE9'},buttonText:{fontSize:15,fontWeight:'600',color:'#202522'},primary:{backgroundColor:'#16695A'},primaryText:{color:'#fff'},disabled:{opacity:0.5},selected:{backgroundColor:'#DCEBE4'},
+  camera:{height:280,borderRadius:16,overflow:'hidden'},header:{flexDirection:'row',alignItems:'center',paddingHorizontal:18,paddingVertical:8,minHeight:62,borderBottomWidth:StyleSheet.hairlineWidth,borderColor:'#DDE2DD',backgroundColor:'#fff'},headerBrand:{fontSize:20,fontWeight:'700',color:'#202522'},avatar:{width:48,height:48,borderRadius:24,backgroundColor:'#DCEBE4',alignItems:'center',justifyContent:'center'},avatarText:{fontWeight:'700',fontSize:17,color:'#16695A'},
+  tabs:{flexDirection:'row',padding:6,gap:4,backgroundColor:'#fff',borderTopWidth:StyleSheet.hairlineWidth,borderColor:'#DDE2DD'},rail:{flexDirection:'column',width:116,borderRightWidth:StyleSheet.hairlineWidth},tab:{flex:1,minHeight:48,alignItems:'center',justifyContent:'center',borderRadius:10},tabText:{fontSize:15,color:'#66716A',fontWeight:'500'},activeTab:{backgroundColor:'#EAF1ED'},activeText:{color:'#16695A',fontWeight:'700'},page:{padding:16,gap:12,width:'100%',maxWidth:880,alignSelf:'center'}
 })

@@ -113,6 +113,24 @@ test('reads project resources through the selected scope and rechecks device app
   assert.equal(calls.at(-1), 'status')
 })
 
+test('stores the last selected project only after authoritative scope validation', async () => {
+  let saved: ServerConnection | null = {endpoint,deviceId,proof:device.proof,username:member.username,memberId:member.id}
+  const project={id:'project-a',name:'Project A',description:'',ownerId:member.id,updatedAt:'fixture'}
+  const storage={load:async()=>saved,save:async(connection:ServerConnection)=>{saved=connection}}
+  const client=new ServerConnectionClient(storage,async()=>device,async input=>{
+    if(String(input).endsWith('/status'))return Response.json(status('approved'))
+    if(String(input).endsWith('/member/session'))return Response.json({authenticated:true,deviceId,member})
+    if(String(input).endsWith('/member/projects'))return Response.json({projects:[project]})
+    throw new Error('unexpected path')
+  })
+  await client.setPreferredProject(project.id)
+  assert.equal((await client.stored())?.preferredProjectId,project.id)
+  await assert.rejects(client.setPreferredProject('not-authorized'),/不可访问/)
+  assert.equal((await client.stored())?.preferredProjectId,project.id)
+  await client.setPreferredProject(null)
+  assert.equal((await client.stored())?.preferredProjectId,null)
+})
+
 test('requires explicit HTTP address confirmation before sending credentials and rejects invalid pairing payloads', async () => {
   const client = new ServerConnectionClient({ load: async () => null, save: async () => { throw new Error('unexpected save') } }, async () => device, async () => { throw new Error('unexpected request') })
   await assert.rejects(client.connect('http://192.168.1.2:8088', credentials, false), /内网地址/)
@@ -120,6 +138,38 @@ test('requires explicit HTTP address confirmation before sending credentials and
   assert.deepEqual(parseMobilePairing(JSON.stringify(data)), { endpoint, code: credentials.pairingCode })
   assert.throws(() => parseMobilePairing(JSON.stringify({ ...data, expiresAt: '2020-01-01T00:00:00Z' })))
   assert.throws(() => parseMobilePairing(JSON.stringify({ ...data, endpoint: 'https://server.example/?secret=1' })))
+})
+
+test('recovers a version two sign-in QR using the original device, without persisting or resending the code', async () => {
+  const code = 'c'.repeat(32)
+  const data = { version: 2, kind: 'goodbuddy-mobile-enrollment', endpoint, code, expiresAt: new Date(Date.now()+60_000).toISOString(), member }
+  assert.deepEqual(parseMobilePairing(JSON.stringify(data)), { endpoint, code, member })
+  assert.throws(() => parseMobilePairing(JSON.stringify({...data,version:1})))
+  assert.throws(() => parseMobilePairing(JSON.stringify({...data,member:undefined})))
+  let saved: ServerConnection | null = null
+  let registrations = 0
+  const storage = { load: async () => saved, save: async (connection: ServerConnection) => { saved = structuredClone(connection) } }
+  const transport: typeof fetch = async (input, init) => {
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer '+device.proof)
+    if (String(input).endsWith('/devices/register')) {
+      registrations++
+      assert.equal(saved?.deviceId, deviceId)
+      assert.equal(saved?.memberId, member.id)
+      assert.deepEqual(JSON.parse(String(init?.body)).authentication, {mode:'mobile-pairing',code,memberId:member.id})
+      throw new Error('registration response lost')
+    }
+    if (String(input).endsWith('/status')) return Response.json(status('approved'))
+    return Response.json({ authenticated: true, deviceId, member })
+  }
+  const client = new ServerConnectionClient(storage, async () => device, transport)
+  await assert.rejects(client.connectWithPairing('http://192.168.1.2:8088',code,member,false), /内网地址/)
+  assert.equal(saved,null)
+  await assert.rejects(client.connectWithPairing(endpoint,code,member,false), error => error instanceof ServerConnectionError && error.code==='RESULT_UNKNOWN')
+  assert.equal(JSON.stringify(saved).includes(code),false)
+  const reopened = new ServerConnectionClient(storage, async () => { throw new Error('unexpected new identity') }, transport)
+  assert.deepEqual(await reopened.refresh(),{state:'ready',member})
+  await assert.rejects(reopened.connectWithPairing(endpoint,code,{...member,id:'different-member'},false), /其他账号/)
+  assert.equal(registrations,1)
 })
 
 

@@ -56,7 +56,7 @@ function matchesNoteOperation(note: ServerNoteDetail, operation: PendingNote) {
 }
 const connectionSchema = z.object({
   endpoint: z.string(), deviceId: z.string().uuid(), proof: z.string().regex(/^[a-f0-9]{64}$/),
-  username: z.string().min(1), memberId: z.string().min(1).optional(), pendingConversations: z.array(pendingConversationSchema).optional(), preferredModel: z.string().min(1).max(200).optional(), pendingRevision: pendingRevisionSchema.optional(), pendingReceive: pendingReceiveSchema.optional(), pendingNote: pendingNoteSchema.optional(), capturedReceive:capturedReceiveSchema.optional()
+  username: z.string().min(1), memberId: z.string().min(1).optional(), preferredProjectId: z.string().min(1).nullable().optional(), pendingConversations: z.array(pendingConversationSchema).optional(), preferredModel: z.string().min(1).max(200).optional(), pendingRevision: pendingRevisionSchema.optional(), pendingReceive: pendingReceiveSchema.optional(), pendingNote: pendingNoteSchema.optional(), capturedReceive:capturedReceiveSchema.optional()
 }).strict()
 const statusSchema = z.object({
   id: z.string(), authenticationMode: z.literal('account'), member: memberSchema,
@@ -107,11 +107,16 @@ export function serverEndpoint(input: string): string {
 export function parseMobilePairing(value: string) {
   let raw: unknown
   try { raw = JSON.parse(value) } catch { throw new Error('二维码不是有效的 GoodBuddy 接入码。') }
-  const parsed = z.object({ version: z.literal(1), kind: z.literal('goodbuddy-mobile-enrollment'), endpoint: z.string(), code: z.string().regex(/^[a-f0-9]{32}$/), expiresAt: z.string() }).strict().safeParse(raw)
+  const fields = { kind: z.literal('goodbuddy-mobile-enrollment'), endpoint: z.string(), code: z.string().regex(/^[a-f0-9]{32}$/), expiresAt: z.string() }
+  const parsed = z.discriminatedUnion('version', [
+    z.object({ version: z.literal(1), ...fields }).strict(),
+    z.object({ version: z.literal(2), ...fields, member: memberSchema.strict() }).strict()
+  ]).safeParse(raw)
   if (!parsed.success || !Number.isFinite(Date.parse(parsed.data.expiresAt)) || Date.parse(parsed.data.expiresAt) <= Date.now()) {
     throw new Error('GoodBuddy 接入码无效或已过期。')
   }
-  return { endpoint: serverEndpoint(parsed.data.endpoint), code: parsed.data.code }
+  const pairing = { endpoint: serverEndpoint(parsed.data.endpoint), code: parsed.data.code }
+  return parsed.data.version === 2 ? { ...pairing, member: parsed.data.member } : pairing
 }
 
 export function decodeConnection(value: string): ServerConnection {
@@ -198,6 +203,31 @@ export class ServerConnectionClient {
     return this.serialize(() => this.enroll(endpointInput, credentials, confirmHttp))
   }
 
+  connectWithPairing(endpointInput: string, code: string, member: ServerMember, confirmHttp: boolean): Promise<ServerReadiness> {
+    return this.serialize(async () => {
+      const endpoint = serverEndpoint(endpointInput)
+      if (endpoint.startsWith('http:') && !confirmHttp) throw new Error('请确认当前内网地址的信任方式后再接入。')
+      if (!/^[a-f0-9]{32}$/.test(code)) throw new Error('接入码无效，请重新扫描。')
+      const previous = await this.storage.load()
+      if (previous && (previous.endpoint !== endpoint || previous.username.toLowerCase() !== member.username.toLowerCase() || (previous.memberId && previous.memberId !== member.id))) {
+        throw new Error('已有其他账号或组织接入信息，请先完成原连接接续。')
+      }
+      const fresh = await this.newDevice()
+      const connection = { ...(previous ?? { endpoint, deviceId: fresh.deviceId, proof: fresh.proof }), username: member.username, memberId: member.id }
+      // The QR is short-lived; retain the device identity, never the sign-in code.
+      await this.storage.save(connection)
+      const registration = statusSchema.parse(await this.request(connection, 'devices/register', {
+        id: connection.deviceId, name: fresh.name, platform: fresh.platform, appVersion: fresh.appVersion,
+        authentication: { mode: 'mobile-pairing', code, memberId: member.id }
+      }))
+      if (registration.id !== connection.deviceId || registration.member.id !== member.id || registration.member.username.toLowerCase() !== member.username.toLowerCase()) {
+        throw new Error('Server 返回的设备或成员身份不匹配。')
+      }
+      await this.storage.save({ ...connection, username: registration.member.username })
+      return this.readStatus()
+    })
+  }
+
   private async enroll(endpointInput: string, credentials: Credentials, confirmHttp: boolean): Promise<ServerReadiness> {
     const endpoint = serverEndpoint(endpointInput)
     if (endpoint.startsWith('http:') && !confirmHttp) throw new Error('请确认当前内网地址的信任方式后再接入。')
@@ -236,6 +266,17 @@ export class ServerConnectionClient {
     return this.serialize(async () => {
       const connection = await this.readyConnection()
       return z.object({ projects: z.array(projectSchema) }).parse(await this.request(connection, 'member/projects')).projects
+    })
+  }
+
+  setPreferredProject(projectId: string | null): Promise<void> {
+    return this.serialize(async () => {
+      const connection = await this.readyConnection()
+      if (projectId !== null) {
+        const { projects } = z.object({ projects: z.array(projectSchema) }).parse(await this.request(connection,'member/projects'))
+        if (!projects.some(project=>project.id===projectId)) throw new Error('此项目当前不可访问。')
+      }
+      await this.storage.save({...connection,preferredProjectId:projectId})
     })
   }
 
