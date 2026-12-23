@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "product": "goodbuddy-mobile",
+  "scope": "V1-01 QR enrollment and device continuation",
+  "features": [
+    {
+      "id": "V1-01",
+      "title": "二维码接入与设备接续",
+      "issue": 2679,
+      "states": [
+        {
+          "id": "V1-01.PAIRING_CONTRACT",
+          "title": "二维码载荷解析与地址安全校验",
+          "sourcePatterns": ["src/server/connection.ts", "tests/server-connection.test.ts"],
+          "testFiles": ["tests/server-connection.test.ts"],
+          "layers": {"requirement": "pass", "design": "pending", "implementation": "pass", "environment": "machine", "operation": "machine", "business": "machine", "experience": "ai-pending", "human": "not-required-for-contract"}
+        },
+        {
+          "id": "V1-01.ENROLLMENT_RECOVERY",
+          "title": "设备身份持久化、响应丢失恢复与成员接续",
+          "sourcePatterns": ["src/server/connection.ts", "src/server/native-connection.ts", "tests/server-connection.test.ts"],
+          "testFiles": ["tests/server-connection.test.ts"],
+          "layers": {"requirement": "pass", "design": "pending", "implementation": "pass", "environment": "machine", "operation": "machine", "business": "machine", "experience": "ai-pending", "human": "not-required-for-recovery"}
+        },
+        {
+          "id": "V1-01.UI_SCAN_FLOW",
+          "title": "手机扫码、相机拒绝与认证界面",
+          "sourcePatterns": ["src/server/ConnectionPanel.tsx", "src/server/connection.ts", "app.json"],
+          "testFiles": ["tests/server-connection.test.ts"],
+          "layers": {"requirement": "pass", "design": "pending", "implementation": "candidate", "environment": "simulator-and-device", "operation": "simulator-partial", "business": "server-readback-partial", "experience": "ai-pending", "human": "required"}
+        },
+        {
+          "id": "V1-01.DEVICE_LIFECYCLE",
+          "title": "批准、停用、撤销、重启与重新接续",
+          "sourcePatterns": ["src/server/connection.ts", "src/server/ConnectionPanel.tsx", "tests/server-connection.test.ts"],
+          "testFiles": ["tests/server-connection.test.ts"],
+          "layers": {"requirement": "pass", "design": "pending", "implementation": "pass", "environment": "lan-pilot", "operation": "physical-partial", "business": "server-readback-pass", "experience": "ai-pending", "human": "required-for-first-use"}
+        }
+      ]
+    }
+  ],
+  "reuseRules": [
+    "A receipt is reusable only when its proofKey inputs match the current source, lockfile, fixture, runner and environment identity.",
+    "Machine and business layers may be promoted independently; they never close human or external layers.",
+    "A changed source file invalidates only states selected by sourcePatterns; unknown dependencies fall back to all V1-01 states."
+  ]
+}
