@@ -105,13 +105,17 @@ def main() -> int:
 
     tap(args.adb, args.serial, initial, "添加材料与操作")
     expanded = snapshot(args.adb, args.serial, output, "02-actions")
+    run(args.adb, args.serial, "shell", "input", "swipe", "1200", "970", "1200", "430", "450")
+    time.sleep(0.35)
+    expanded_scrolled = snapshot(args.adb, args.serial, output, "02-actions-scrolled")
+    expanded_all = expanded + expanded_scrolled
     progressive = {
-        "materials": has(expanded, "选择本次请求资料"),
-        "notes": has(expanded, "选择本次请求笔记"),
-        "capture": has(expanded, "照片、录音与系统分享"),
-        "workspace": has(expanded, "远程工作区"),
-        "task": has(expanded, "委托文稿任务"),
-        "technical_defaults_still_hidden": not any(token in (row["text"] + row["content-desc"]).lower() for row in expanded for token in ("api key", "host key", "sha-256")),
+        "materials": has(expanded_all, "选择本次请求资料"),
+        "notes": has(expanded_all, "选择本次请求笔记"),
+        "capture": has(expanded_all, "照片、录音与系统分享"),
+        "workspace": has(expanded_all, "远程工作区"),
+        "task": has(expanded_all, "委托文稿任务"),
+        "technical_defaults_still_hidden": not any(token in (row["text"] + row["content-desc"]).lower() for row in expanded_all for token in ("api key", "host key", "sha-256")),
     }
     # The compact action sheet may be clipped below the current viewport on a
     # landscape device. Android Back is the equivalent close operation and is
