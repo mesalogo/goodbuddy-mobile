@@ -39,6 +39,20 @@ node scripts/mobile-validation.mjs android-story \
 
 它执行冷启动、打开 Server、读取成员状态和刷新原设备状态；不会清除应用数据、修改凭据或提交配对码。当前状态是已连接设备时的恢复故事，不是首次扫码故事。
 
+QR camera probing is a separate, stricter story:
+
+```sh
+npm run mobile:qr-probe -- \
+  --adb /opt/homebrew/share/android-commandlinetools/platform-tools/adb \
+  --serial emulator-5564 \
+  --image /path/to/known-good-qr.png \
+  --output verification/runs/v1-01-qr-camera
+```
+
+The probe uses an Android emulator `imagefile` camera input, records the input image hash, UI trees, screenshots and logcat, and reports success only after the app leaves the scan screen with the QR callback state. An open camera preview without a callback is `candidate-machine-partial`. This does not substitute for an optical scan on a physical device.
+
+The current integrated candidate is Mobile commit `b6f0dee` (the local #2679 integration candidate): it includes `expo-camera` `57.0.6`, QR barcode settings and the `onBarcodeScanned` path. The current QR image-backed probe reaches the scan screen but has not observed the callback; this remains an evidence/runtime-input gap, not an unimplemented product path.
+
 ## 结果语义
 
 - `machine-pass`：本次运行实际覆盖的确定性机器证据通过。
