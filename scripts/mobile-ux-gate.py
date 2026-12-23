@@ -126,6 +126,8 @@ def main() -> int:
         run(args.adb, args.serial, "shell", "input", "keyevent", "KEYCODE_BACK")
         time.sleep(0.35)
     after_close = snapshot(args.adb, args.serial, output, "03-after-actions")
+    focus = run(args.adb, args.serial, "shell", "dumpsys", "window", "windows", check=False)
+    app_foreground = APP in focus.splitlines()[-30:]
     result = {
         "kind": "mobile-v1-ux-machine-gate",
         "version": 1,
@@ -135,9 +137,10 @@ def main() -> int:
         "progressiveDisclosure": progressive,
         "targetSizesPx": target_sizes,
         "afterClose": {"prompt": has(after_close, "向组织助手提问"), "send": has(after_close, "发送给组织助手")},
+        "foreground": {"package": APP, "appVisible": app_foreground, "focusTail": focus.splitlines()[-8:]},
         "source": {"xmlSha256": hashlib.sha256((output / "01-default.xml").read_bytes()).hexdigest()},
         "classification": {
-            "machine": "pass" if all(visible_default.values()) and all(value["present"] and value["width"] >= 44 and value["height"] >= 44 for value in target_sizes.values()) and all(progressive.values()) and has(after_close, "向组织助手提问") else "fail",
+            "machine": "pass" if all(visible_default.values()) and all(value["present"] and value["width"] >= 44 and value["height"] >= 44 for value in target_sizes.values()) and all(progressive.values()) and has(after_close, "向组织助手提问") else ("environment-interrupted" if not app_foreground else "fail"),
             "ai": "required",
             "human": "required",
         },
