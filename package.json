@@ -16,6 +16,7 @@
     "test": "node --import tsx --test tests/*.test.ts tests/*.test.mjs",
     "mobile:impact": "node scripts/mobile-validation.mjs impact",
     "mobile:gate": "node scripts/mobile-validation.mjs gate",
+    "mobile:review-queue": "node scripts/mobile-review-queue.mjs",
     "mock:model": "node scripts/mock-direct-model.mjs",
     "mock:agent": "node scripts/mock-remote-agent.mjs"
   },
