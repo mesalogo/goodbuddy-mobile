@@ -8,10 +8,10 @@ import { AssistantPanel, type ChatDraftState } from './AssistantPanel'
 import { ResourcePanel, type ResourceDraft } from './ResourcePanel'
 import { NotePanel } from './NotePanel'
 import { CapturedMaterialPanel, type CapturedMaterial } from './CapturedMaterialPanel'
-import { parseMobilePairing, ServerConnectionError, type ServerReadiness, type ServerProject, type ServerResource, type SelectedServerSource } from './connection'
+import { parseMobilePairing, ServerConnectionError, type ServerReadiness, type ServerProject, type ServerResource, type SelectedServerSource, type ServerConversation } from './connection'
 
 const readinessLabels = { ready: '成员身份已确认', pending: '等待管理员批准', disabled: '设备已停用', rejected: '设备申请已拒绝' }
-const tabs = [ ['chat', '对话'], ['projects', '项目'], ['files', '资料'], ['notes', '笔记'] ] as const
+const tabs = [ ['chat', '工作'], ['projects', '项目'], ['files', '资料库'] ] as const
 type Tab = typeof tabs[number][0]
 type Pairing = ReturnType<typeof parseMobilePairing>
 
@@ -38,6 +38,10 @@ export function ConnectionPanel({captured,onCapturedDone,onOpenLocalMaterials,on
   const [resources, setResources] = useState<ServerResource[]>([])
   const [scope, setScope] = useState<ServerProject | null>(null)
   const [tab, setTab] = useState<Tab>('chat')
+  const [libraryView, setLibraryView] = useState<'files'|'notes'>('files')
+  const [serverConversations, setServerConversations] = useState<ServerConversation[]>([])
+  const [treeExpanded, setTreeExpanded] = useState(true)
+  const [pinnedConversationIds] = useState<string[]>([])
   const [settings, setSettings] = useState(false)
   const [requestedConversationId, setRequestedConversationId] = useState<string|null>(null)
   const [requestedCapturedOperationId,setRequestedCapturedOperationId] = useState<string|null>(null)
@@ -109,7 +113,7 @@ export function ConnectionPanel({captured,onCapturedDone,onOpenLocalMaterials,on
   }
 
   const loadDirectory = async (target: Tab, project: ServerProject | null) => {
-    if (inFlight.current || target === 'chat' || target === 'notes') return
+    if (inFlight.current || target === 'chat') return
     inFlight.current = true; setBusy(true); setDirectoryMessage('正在读取…')
     try {
       if (target === 'projects') {
@@ -138,8 +142,13 @@ export function ConnectionPanel({captured,onCapturedDone,onOpenLocalMaterials,on
   const openTab = (next: Tab) => {
     if (busy) return
     setSettings(false);setTab(next)
+    if (next === 'chat') void loadWork()
     if (next === 'files') setResources([])
     void loadDirectory(next, scope)
+  }
+  const loadWork = async () => {
+    try { setServerConversations(await client.conversations(scope?.id ?? null)) }
+    catch (error) { if (mounted.current) setDirectoryMessage(errorMessage(error)) }
   }
   const chooseProject = async (project:ServerProject|null) => {
     if (busy||inFlight.current) return
@@ -254,6 +263,17 @@ export function ConnectionPanel({captured,onCapturedDone,onOpenLocalMaterials,on
   const canReceive = !scope || scope.ownerId === readiness.member.id
   const scrollPage = (content:ReactNode) => <ScrollView style={styles.screen} contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">{content}</ScrollView>
   const showCapture = !!captured&&captureDestination&&!settings
+  const workRows = [...serverConversations].sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))
+  const pinnedRows = workRows.filter(row=>pinnedConversationIds.includes(row.id))
+  const recentRows = workRows.filter(row=>!pinnedConversationIds.includes(row.id)).slice(0,8)
+  const workTree = <View style={styles.workTree}>
+    <View style={styles.treeHeader}><Text style={styles.treeTitle}>工作</Text><Button label="＋ 新对话" primary disabled={busy} onPress={()=>{setRequestedConversationId(null);setTab('chat')}}/></View>
+    <Button label="个人空间" selected={!scope} disabled={busy} onPress={()=>void chooseProject(null)}/>
+    <Pressable accessibilityRole="button" accessibilityState={{expanded:treeExpanded}} onPress={()=>setTreeExpanded(value=>!value)} style={styles.treeFolder}><Text style={styles.treeFolderText}>{treeExpanded?'⌄':'›'} 最近对话</Text></Pressable>
+    {treeExpanded&&pinnedRows.map(row=><Pressable key={row.id} accessibilityRole="button" style={styles.treeRow} onPress={()=>{setRequestedConversationId(row.id);setTab('chat')}}><Text numberOfLines={1} style={styles.treeRowTitle}>📌 {row.title}</Text></Pressable>)}
+    {treeExpanded&&recentRows.map(row=><Pressable key={row.id} accessibilityRole="button" style={styles.treeRow} onPress={()=>{setRequestedConversationId(row.id);setTab('chat')}}><Text numberOfLines={1} style={styles.treeRowTitle}>{row.title}</Text></Pressable>)}
+    {!workRows.length&&<Text style={styles.muted}>发送第一条消息后，对话会出现在这里。</Text>}
+  </View>
 
   return <View style={styles.screen}>
     <View style={styles.header}>
@@ -265,6 +285,7 @@ export function ConnectionPanel({captured,onCapturedDone,onOpenLocalMaterials,on
         {tabs.map(([id,label])=><Pressable key={id} accessibilityRole="tab" accessibilityLabel={label} accessibilityState={{selected:!settings&&!showCapture&&tab===id,disabled:busy||captureBusy}} disabled={busy||captureBusy} onPress={()=>{setCaptureDestination(false);openTab(id)}} style={[styles.tab,!settings&&!showCapture&&tab===id&&styles.activeTab]}><Text style={[styles.tabText,!settings&&!showCapture&&tab===id&&styles.activeText]}>{label}</Text></Pressable>)}
       </View>
       <View style={styles.content}>
+        {tab==='chat'&&wide&&workTree}
         <View style={[styles.content,(settings||showCapture||tab!=='chat')&&styles.hidden]}>
           <AssistantPanel key={draftKey} projectId={projectId} scopeName={scopeName} disabled={busy} captured={captured} onCapturedDone={onCapturedDone} drafts={chatDrafts.current} draftKey={draftKey} visible={!hidden&&!settings&&!showCapture&&tab==='chat'} requestedConversationId={requestedConversationId} onRequestedConversationHandled={()=>setRequestedConversationId(null)} requestedCapturedOperationId={requestedCapturedOperationId} onRequestedCapturedHandled={()=>setRequestedCapturedOperationId(null)} requestedSource={requestedSource} onRequestedSourceHandled={()=>setRequestedSource(null)} onOpenLocalMaterials={onOpenLocalMaterials}/>
         </View>
@@ -287,9 +308,12 @@ export function ConnectionPanel({captured,onCapturedDone,onOpenLocalMaterials,on
           {!busy&&!projects.length&&!directoryMessage&&<Text style={styles.muted}>暂无获授权的项目。</Text>}
           <Button label="刷新项目" disabled={busy} onPress={()=>void loadDirectory('projects',scope)}/>
         </>) : tab==='files' ? scrollPage(<>
+          <View style={styles.librarySwitch}><Button label="资料" selected={libraryView==='files'} disabled={busy} onPress={()=>setLibraryView('files')}/><Button label="笔记" selected={libraryView==='notes'} disabled={busy} onPress={()=>setLibraryView('notes')}/></View>
+          {libraryView==='notes' ? <NotePanel key={draftKey} projectId={projectId} scopeName={scopeName} disabled={busy} drafts={noteDrafts.current} draftKey={draftKey} onOpenConversation={id=>{setRequestedConversationId(id);setTab('chat')}}/> : <>
           {!!directoryMessage&&<Text accessibilityLiveRegion="polite" style={styles.muted}>{directoryMessage}</Text>}
           <ResourcePanel key={draftKey} projectId={projectId} scopeName={scopeName} canReceive={canReceive} resources={resources} disabled={busy} onReceived={()=>void loadDirectory('files',scope)} drafts={resourceDrafts.current} draftKey={draftKey} onSelectSource={source=>{setRequestedSource(source);setTab('chat')}}/>
-        </>) : tab==='notes' ? scrollPage(<NotePanel key={draftKey} projectId={projectId} scopeName={scopeName} disabled={busy} drafts={noteDrafts.current} draftKey={draftKey} onOpenConversation={id=>{setRequestedConversationId(id);setTab('chat')}}/>) : null}
+          </>}
+        </>) : null}
         {!settings&&!showCapture&&captured&&tab!=='chat'&&<Button label="继续处理现场材料" disabled={busy} onPress={()=>setCaptureDestination(true)}/>}
       </View>
     </View>
@@ -306,5 +330,6 @@ const styles = StyleSheet.create({
   input:{minHeight:50,padding:14,borderWidth:1,borderColor:'#D6DED7',borderRadius:12,color:'#202522',fontSize:16,backgroundColor:'#fff'},
   button:{minHeight:48,paddingHorizontal:14,paddingVertical:12,justifyContent:'center',alignItems:'center',borderRadius:12,backgroundColor:'#EAEDE9'},buttonText:{fontSize:15,fontWeight:'600',color:'#202522'},primary:{backgroundColor:'#16695A'},primaryText:{color:'#fff'},disabled:{opacity:0.5},selected:{backgroundColor:'#DCEBE4'},
   camera:{height:280,borderRadius:16,overflow:'hidden'},header:{flexDirection:'row',alignItems:'center',paddingHorizontal:18,paddingVertical:8,minHeight:62,borderBottomWidth:StyleSheet.hairlineWidth,borderColor:'#DDE2DD',backgroundColor:'#fff'},headerBrand:{fontSize:20,fontWeight:'700',color:'#202522'},avatar:{width:48,height:48,borderRadius:24,backgroundColor:'#DCEBE4',alignItems:'center',justifyContent:'center'},avatarText:{fontWeight:'700',fontSize:17,color:'#16695A'},
-  tabs:{flexDirection:'row',padding:6,gap:4,backgroundColor:'#fff',borderTopWidth:StyleSheet.hairlineWidth,borderColor:'#DDE2DD'},rail:{flexDirection:'column',width:116,borderRightWidth:StyleSheet.hairlineWidth},tab:{flex:1,minHeight:48,alignItems:'center',justifyContent:'center',borderRadius:10},tabText:{fontSize:15,color:'#66716A',fontWeight:'500'},activeTab:{backgroundColor:'#EAF1ED'},activeText:{color:'#16695A',fontWeight:'700'},page:{padding:16,gap:12,width:'100%',maxWidth:880,alignSelf:'center'}
+   tabs:{flexDirection:'row',padding:6,gap:4,backgroundColor:'#fff',borderTopWidth:StyleSheet.hairlineWidth,borderColor:'#DDE2DD'},rail:{flexDirection:'column',width:116,borderRightWidth:StyleSheet.hairlineWidth},tab:{flex:1,minHeight:48,alignItems:'center',justifyContent:'center',borderRadius:10},tabText:{fontSize:15,color:'#66716A',fontWeight:'500'},activeTab:{backgroundColor:'#EAF1ED'},activeText:{color:'#16695A',fontWeight:'700'},page:{padding:16,gap:12,width:'100%',maxWidth:880,alignSelf:'center'},
+   workTree:{width:'100%',maxWidth:880,alignSelf:'center',paddingHorizontal:16,paddingTop:12,paddingBottom:4,gap:6,backgroundColor:'#F7F7F5'},treeHeader:{flexDirection:'row',alignItems:'center',justifyContent:'space-between',gap:12},treeTitle:{fontSize:18,fontWeight:'700',color:'#202522'},treeFolder:{minHeight:40,justifyContent:'center',paddingHorizontal:10,borderRadius:8},treeFolderText:{fontSize:14,fontWeight:'600',color:'#425048'},treeRow:{minHeight:40,justifyContent:'center',paddingHorizontal:18,borderRadius:8,backgroundColor:'#fff'},treeRowTitle:{fontSize:14,color:'#202522'},librarySwitch:{flexDirection:'row',gap:8}
 })
