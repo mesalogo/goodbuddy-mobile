@@ -168,12 +168,24 @@ def main() -> int:
                 continue
         time.sleep(0.35)
     if install.poll() is None:
-        install.kill()
-        install.wait()
-        receipt["result"] = "install-timeout-unknown"
-        receipt["installerSeen"] = seen_installer
-        (output / "receipt.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
-        raise SystemExit("Installation did not return before timeout; state is unknown, no retry was attempted.")
+        # vivo may finish PackageInstaller successfully but keep the adb install
+        # stream open. The installed package/hash are the authoritative result;
+        # only accept that state when both match the requested APK.
+        try:
+            device_hash = installed_hash(args.adb, args.serial)
+            if device_hash == receipt["apk"]["sha256"]:
+                install.kill()
+                install.wait()
+                receipt["installerStream"] = "terminated-after-authoritative-package-readback"
+            else:
+                raise RuntimeError("hash mismatch")
+        except Exception:
+            install.kill()
+            install.wait()
+            receipt["result"] = "install-timeout-unknown"
+            receipt["installerSeen"] = seen_installer
+            (output / "receipt.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
+            raise SystemExit("Installation did not return and authoritative package readback did not match; no retry was attempted.")
 
     install_output = install.stdout.read() if install.stdout else ""
     (output / "install.log").write_text(install_output)
