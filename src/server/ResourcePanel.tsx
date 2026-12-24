@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { ActivityIndicator, Alert, Image, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
+import { ActivityIndicator, Alert, Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import { Directory, File, Paths } from 'expo-file-system'
 import * as Crypto from 'expo-crypto'
 import * as Sharing from 'expo-sharing'
@@ -123,6 +123,7 @@ function ScopedResources({ projectId, scopeName, canReceive, disabled, onReceive
   const [officeError, setOfficeError] = useState('')
   const [officeEnabled, setOfficeEnabled] = useState(true)
   const [query, setQuery] = useState('')
+  const [category, setCategory] = useState<'all'|'document'|'page'|'slide'|'sheet'|'image'|'site'|'meeting'|'note'>('all')
   const [site, setSite] = useState<SiteFile | null>(null)
   const [preview, setPreview] = useState<ServerResourcePreview | null>(null)
   const [image, setImage] = useState<File | null>(null)
@@ -393,7 +394,7 @@ function ScopedResources({ projectId, scopeName, canReceive, disabled, onReceive
   const canEdit = !!detail && mayEditResourceVersion(detail, selection ?? null, preview)
   const source = detail && selection ? referenceResourceVersion(detail, selection) : null
   const needle = query.trim().toLocaleLowerCase()
-  const shown = (siteRows ?? []).filter(row => row.kind !== 'capability' && row.name.toLocaleLowerCase().includes(needle))
+  const shown = (siteRows ?? []).filter(row => row.kind !== 'capability' && row.name.toLocaleLowerCase().includes(needle) && (category === 'all' || (category === 'note' ? /note|笔记/i.test(row.name) : category === 'image' ? /\.(png|jpe?g|gif|webp)$/i.test(row.name) : category === 'page' ? /\.pdf$/i.test(row.name) : category === 'slide' ? /\.(ppt|pptx)$/i.test(row.name) : category === 'sheet' ? /\.(xls|xlsx|csv)$/i.test(row.name) : category === 'site' ? /https?:|site|网页/i.test(row.name) : category === 'meeting' ? /meeting|会议|memo/i.test(row.name) : true)))
   const shownOffice = (officeRows ?? []).filter(row => row.name.toLocaleLowerCase().includes(needle))
   const inDetail = !!site || !!office || draft !== null
   const directoryLoading = (siteRows === null && !directoryError) || (officeRows === null && !officeError)
@@ -445,6 +446,9 @@ function ScopedResources({ projectId, scopeName, canReceive, disabled, onReceive
         <Action label="取消选择" disabled={blocked} onPress={() => setUpload(null)} />
       </View>}
       <TextInput accessibilityLabel="搜索资料" value={query} onChangeText={setQuery} placeholder="搜索文件或文稿名称" placeholderTextColor="#697987" style={styles.input} returnKeyType="search" />
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.categoryRow}>
+        {([['all','全部'],['document','文档'],['page','页面'],['slide','幻灯片'],['sheet','电子表格'],['image','图像'],['site','站点'],['meeting','会议'],['note','笔记']] as const).map(([id,label])=><Action key={id} label={label} disabled={blocked} primary={category===id} onPress={()=>setCategory(id)}/>) }
+      </ScrollView>
       {!!directoryError && <Text style={styles.warning}>文件目录读取失败：{directoryError}</Text>}
       {shown.length > 0 && <Text style={styles.sectionLabel}>文件 · {shown.length}</Text>}
       {shown.map(resource => <FileRow key={resource.id} name={resource.name} type={fileType(resource.name, resource.kind === 'document' ? '文稿' : '资料')}
@@ -565,6 +569,7 @@ const styles = StyleSheet.create({
   cardTitle: { fontSize: 16, fontWeight: '600', color: '#15212b' },
   card: { gap: 10, padding: 14, borderRadius: 12, borderWidth: 1, borderColor: '#dce4eb', backgroundColor: '#fff' },
   sectionLabel: { fontSize: 13, fontWeight: '600', color: '#526575' },
+  categoryRow: { gap: 8, paddingVertical: 2 },
   muted: { fontSize: 13, lineHeight: 19, color: '#526575' },
   statusRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   notice: { fontSize: 14, lineHeight: 21, color: '#205d49', backgroundColor: '#edf7f1', padding: 12, borderRadius: 8 },

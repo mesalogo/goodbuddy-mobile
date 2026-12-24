@@ -166,7 +166,10 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
     setModel(next.models.some(option => option.alias === preferred && option.available) ? preferred : undefined)
     // Keep an explicitly selected blank chat or current conversation; after cold start
     // the latest server conversation provides the recovery entry point.
-    const id = pending?.id ?? selected.current ?? (draftState.selected === undefined ? rows[0]?.id : null)
+    // A cold start opens a blank conversation-first welcome. Historical
+    // conversations remain in the history sheet and are opened explicitly;
+    // only an unconfirmed operation has priority for automatic recovery.
+    const id = pending?.id ?? selected.current ?? (draftState.selected ?? null)
     if (!id) { draftState.selected = null; return }
     if (selected.current !== id) selectConversation(id)
     const current = await loadDetail(id)
@@ -438,7 +441,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
         <Text accessibilityLiveRegion="polite" style={styles.caption}>{uncertain && !busy ? '原请求结果待核对' : '正在提交…'}</Text>
       </View>}
     </ScrollView>
-    {!atEnd && <Action label="跳到最新消息" icon="↓ 最新消息" onPress={goLatest}/>}
+    {!atEnd && <Pressable accessibilityRole="button" accessibilityLabel="跳到最新消息" onPress={goLatest} style={styles.latestFloat}><Text style={styles.latestFloatText}>↓ 新消息</Text></Pressable>}
     <View style={styles.composerArea}>
       {!!notice && <Text accessibilityLiveRegion="polite" style={styles.notice} numberOfLines={4}>{notice}</Text>}
       {uncertain ? <Action label="核对原请求状态" primary disabled={locked} onPress={() => void recover()}/>
@@ -627,6 +630,8 @@ const styles = StyleSheet.create({
   detailToggle: { minHeight: 48, justifyContent: 'center' },
   disclosureContent: { gap: 5, padding: 8, backgroundColor: '#E9ECE8', borderRadius: 8 },
   composerArea: { paddingHorizontal: 12, paddingVertical: 8, gap: 6, backgroundColor: '#F7F7F5', width: '100%', maxWidth: 780, alignSelf: 'center' },
+  latestFloat: { position: 'absolute', right: 24, bottom: 150, zIndex: 5, minHeight: 44, paddingHorizontal: 14, borderRadius: 22, backgroundColor: '#16695A', justifyContent: 'center', alignItems: 'center', shadowColor: '#000', shadowOpacity: 0.14, shadowRadius: 8, elevation: 3 },
+  latestFloatText: { color: '#FFFFFF', fontSize: 14, fontWeight: '700' },
   composer: { gap: 4, padding: 6, borderWidth: 1, borderColor: '#CCD4CE', borderRadius: 22, backgroundColor: '#FFFFFF' },
   prompt: { minHeight: 52, maxHeight: 152, paddingHorizontal: 12, paddingVertical: 10, color: '#202522', fontSize: 16, lineHeight: 23, textAlignVertical: 'top' },
   input: { minHeight: 48, paddingHorizontal: 12, borderWidth: 1, borderColor: '#CCD4CE', borderRadius: 10, color: '#202522', fontSize: 16, backgroundColor: '#FFFFFF' },
