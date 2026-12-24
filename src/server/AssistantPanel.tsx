@@ -490,7 +490,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
             {selectedSources.map(ref => <Selection key={ref.resourceId} title={ref.name} detail={ref.filename} disabled={composingLocked} onRemove={() => setSelectedSources(rows => rows.filter(row => row.resourceId !== ref.resourceId))}/>) }
             {selectedNotes.map(ref => <Selection key={ref.entryId} title={ref.title} detail={ref.preview} disabled={composingLocked} onRemove={() => setSelectedNotes(rows => rows.filter(row => row.entryId !== ref.entryId))}/>) }
             {materials.map(ref => <Selection key={ref.id} title={ref.name} detail={`当次文字材料 · ${ref.size} B\n${ref.text.slice(0, 200)}`} disabled={composingLocked} onRemove={() => setMaterials(rows => rows.filter(row => row.id !== ref.id))}/>) }
-            {onOpenLocalMaterials && <Action label="照片、录音与系统分享" disabled={composingLocked} onPress={() => { setSheet(null); onOpenLocalMaterials() }}/>}
+            {onOpenLocalMaterials && <Action label="拍照或选择文件" icon="＋" disabled={composingLocked} onPress={() => { setSheet(null); onOpenLocalMaterials() }}/>}
             {captured && <Action label={`仅将现场材料 ${captured.filename} 用于本次请求`} disabled={composingLocked || !captured.mimeType.startsWith('text/') || materials.length >= 8 || materials.some(row => row.id === captured.sourceId)} onPress={() => void selectCaptured()}/>}
             {captured && !captured.mimeType.startsWith('text/') && <Text style={styles.notice}>当前请求仅支持 UTF-8 文字材料。其他现场材料可在收集入口保存到资料或笔记。</Text>}
             <Action label="选择本地文字文件" icon="文件" disabled={composingLocked || materials.length >= 8} onPress={() => void pickMaterial()}/>
