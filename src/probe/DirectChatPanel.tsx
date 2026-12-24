@@ -700,7 +700,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     if (!materialStore || !conversationId || row.conversationId!==conversationId || busy || active.current || reopening.current) return
     await prepareCapturedMaterial(row)
   }
-  const materialAction=(action:'pick'|'camera'|'observe-node'|'note'|'answer'|'preview'|'share'|'remove'|'play',id?:string)=>{
+  const materialAction=(action:'pick'|'camera'|'observe-node'|'note'|'answer'|'preview'|'share'|'remove'|'play',id?:string,prepareForRequest=false)=>{
     if(!materialStore||!conversationId||busy||active.current||reopening.current)return
     reopening.current=true
     setBusy(true);setMaterialStatus('');setError('')
@@ -713,7 +713,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         const bytes=await boundedRead(new File(asset.uri))
         const row=await materialStore.importFile(Crypto.randomUUID(),conversationId,asset.name,asset.mimeType??'application/octet-stream',bytes)
         setMaterialStatus('Local copy saved and verified.')
-        if(quickCapture)await prepareCapturedMaterial(row)
+        if(quickCapture || prepareForRequest)await prepareCapturedMaterial(row)
       }else if(action==='camera'){
         if(Platform.OS!=='android')return
         const result=await captureCameraMaterial({port:nativeCameraPort,store:materialStore,conversationId,id:Crypto.randomUUID()})
@@ -721,7 +721,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         if(result.kind==='canceled'){setMaterialStatus(result.cleanupPending?'Camera canceled. No material saved; temporary camera cache cleanup pending.':'Camera canceled. No material saved.');return}
         setPreview({id:result.row.id,uri:materialFile(result.row.id,result.row.name).uri})
         setMaterialStatus(result.cleanupPending?'Photo saved and verified; temporary camera cache cleanup pending. No model request.':'Photo saved and verified locally. No model request.')
-        if(quickCapture)await prepareCapturedMaterial(result.row)
+        if(quickCapture || prepareForRequest)await prepareCapturedMaterial(result.row)
       }else if(action==='observe-node'){
         if(!nodeObservationPort||AppState.currentState!=='active')return
         const row=await saveNodeObservation({port:nodeObservationPort,store:materialStore,conversationId,id:Crypto.randomUUID()})
@@ -958,7 +958,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const currentTitle=conversations.find(c=>c.id===conversationId)?.title??'Opening local workspace…'
   return <KeyboardAvoidingView style={styles.workspace} behavior={Platform.OS==='ios'?'padding':'height'}>
     <View style={[styles.main,page!=='server'&&{display:'none'}]}>
-      <ConnectionPanel hidden={page!=='server'} captured={capturedMaterial} onCapturedDone={()=>setCapturedMaterial(null)} onOpenLocalMaterials={()=>{setQuickCapture(true);navigate('materials')}} onOpenLocalWorkspace={()=>{setQuickCapture(false);navigate('chat')}}/>
+       <ConnectionPanel hidden={page!=='server'} captured={capturedMaterial} onCapturedDone={()=>setCapturedMaterial(null)} onTakePhoto={()=>{setQuickCapture(true);void materialAction('camera',undefined,true)}} onPickLocalFile={()=>{setQuickCapture(true);void materialAction('pick',undefined,true)}} onOpenLocalWorkspace={()=>{setQuickCapture(false);navigate('chat')}}/>
     </View>
     {page!=='server'&&<>
     <View style={styles.topbar}>

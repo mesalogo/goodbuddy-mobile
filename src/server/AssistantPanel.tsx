@@ -34,7 +34,9 @@ type Props = {
   disabled: boolean
   captured?: CapturedMaterial | null
   onCapturedDone?: () => void
-  onOpenLocalMaterials?: () => void
+  canReceive?: boolean
+  onTakePhoto?: () => void
+  onPickLocalFile?: () => void
   drafts?: Map<string, ChatDraftState>
   draftKey?: string
   visible?: boolean
@@ -45,10 +47,10 @@ type Props = {
   requestedSource?: SourceSelection | null
   onRequestedSourceHandled?: () => void
 }
-type Sheet = 'history' | 'actions' | 'attachments' | 'models' | 'sources' | 'notes' | 'workspace' | 'capture' | 'links' | 'reader'
+type Sheet = 'history' | 'actions' | 'attachments' | 'models' | 'notes' | 'workspace' | 'capture' | 'links' | 'reader'
 type Submitted = { requestId: string; prompt: string; continuation: boolean }
 
-export function AssistantPanel({ projectId, scopeName, disabled, captured, onCapturedDone, onOpenLocalMaterials, drafts, draftKey, visible = true, requestedConversationId, onRequestedConversationHandled, requestedCapturedOperationId, onRequestedCapturedHandled, requestedSource, onRequestedSourceHandled }: Props) {
+export function AssistantPanel({ projectId, scopeName, disabled, captured, onCapturedDone, canReceive = false, onTakePhoto, onPickLocalFile, drafts, draftKey, visible = true, requestedConversationId, onRequestedConversationHandled, requestedCapturedOperationId, onRequestedCapturedHandled, requestedSource, onRequestedSourceHandled }: Props) {
   const [draftState] = useState<ChatDraftState>(() => drafts?.get(draftKey ?? '') ?? { selected: undefined, byConversation: new Map(), taskReplies: new Map() })
   const selected = useRef<string | null>(draftState.selected ?? null)
   const [detail, setDetail] = useState<ServerConversationDetail | null>(null)
@@ -67,6 +69,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
   const [noteRows, setNoteRows] = useState<ServerNote[]>([])
   const [noteLinks, setNoteLinks] = useState<NoteLink[]>([])
   const [sheet, setSheet] = useState<Sheet | null>(null)
+  const [fileDrawerOpen, setFileDrawerOpen] = useState(false)
   const [workspaceOpened, setWorkspaceOpened] = useState(false)
   const [workspaceBusy, setWorkspaceBusy] = useState(false)
   const [reader, setReader] = useState<{title: string; text: string} | null>(null)
@@ -304,27 +307,41 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
     await reconcile(uncertain, next)
   }, true)
 
-  const open = (next: Sheet) => { Keyboard.dismiss(); setSheet(next) }
+  const open = (next: Sheet) => { Keyboard.dismiss(); if (next === 'attachments') setFileDrawerOpen(false); setSheet(next) }
+  const openFileDrawer = () => run(async () => {
+    const rows = await client.projectResources(projectId)
+    if (active.current) {
+      setSourceRows(rows.filter(row => row.kind !== 'capability'))
+      setFileDrawerOpen(true)
+    }
+  })
   const selectSource = (resource: ServerResource) => run(async () => {
     const entry = await client.resourceDetails(projectId, resource.id)
     if (!entry.permissions.includes('answer') || !entry.current) throw new Error('此资料未获 AI 使用权限或没有文件版本。')
     const version = entry.current
     if (active.current) {
       setSelectedSources(current => [...current.filter(ref => ref.resourceId !== resource.id), { resourceId: resource.id, versionId: version.id, sha256: version.sha256, name: entry.resource.name, filename: version.filename }].slice(0, 4))
+      setFileDrawerOpen(false)
       setSheet('attachments')
     }
   })
-  const pickMaterial = () => run(async () => {
-    const result = await DocumentPicker.getDocumentAsync({ multiple: false, copyToCacheDirectory: true, type: ['text/*', 'application/octet-stream'] })
+  const uploadFile = () => run(async () => {
+    if (!canReceive) throw new Error('当前空间未授权接收新文件。')
+    const result = await DocumentPicker.getDocumentAsync({ multiple: false, copyToCacheDirectory: true })
     if (result.canceled) return
     const asset = result.assets[0], file = new File(asset.uri)
-    if (!file.exists || !Number.isSafeInteger(file.size) || file.size < 1 || file.size > 64_000) throw new Error('请选择不超过 64 KB 的 UTF-8 文字材料。')
-    const bytes = await file.bytes(), text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
-    if (!text.trim() || text.includes('\u0000') || bytes.length + materials.reduce((sum, row) => sum + row.size, 0) > 64_000) throw new Error('文字不可读取或材料超过 64 KB。')
-    const mimeType = asset.mimeType?.startsWith('text/') ? asset.mimeType : 'text/plain'
-    if (!/^text\/[a-z0-9.+-]{1,80}$/i.test(mimeType)) throw new Error('暂不支持所选文件类型。')
-    const material = { id: Crypto.randomUUID(), name: safeFileName(asset.name), mimeType, size: bytes.length, sha256: await nativeMaterialFiles.digest(bytes), source: 'local-file' as const, scope: 'current-request' as const, text }
-    if (active.current) setMaterials(rows => [...rows, material])
+    if (!file.exists || !Number.isSafeInteger(file.size) || file.size < 1 || file.size > 10 * 1024 * 1024) throw new Error('请选择不超过 10 MiB 的非空文件。')
+    const bytes = await file.bytes()
+    const filename = safeFileName(asset.name)
+    const sha256 = await nativeMaterialFiles.digest(bytes)
+    const receipt = await client.receiveResource(projectId, Crypto.randomUUID(), filename, bytes, sha256)
+    const entry = await client.resourceDetails(projectId, receipt.resourceId)
+    if (!entry.permissions.includes('answer') || !entry.current) throw new Error('文件已保存，但当前版本未获 AI 使用权限。')
+    if (active.current) {
+      setSelectedSources(current => [...current.filter(ref => ref.resourceId !== receipt.resourceId), { resourceId: receipt.resourceId, versionId: receipt.versionId, sha256: receipt.sha256, name: entry.resource.name, filename: receipt.filename }].slice(0, 4))
+      setFileDrawerOpen(false)
+      setMessage('文件已上传到当前空间，并加入本次请求。')
+    }
   })
   const selectCaptured = () => run(async () => {
     if (!captured || await client.capturedReceive()) throw new Error('请先接续已确认的 Server 保存。')
@@ -404,7 +421,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
   const optimistic = submitted && !detail?.turns.some(turn => turn.requestId === submitted.requestId)
   const notice = message || (uncertain ? '原操作结果未确认，请核对后继续。' : !catalog?.defaultModel && catalog ? modelIssueLabel(catalog.modelIssue) : busy && !detail ? '正在连接组织助手…' : '')
   const goLatest = () => { followLatest.current = true; setAtEnd(true); scroll.current?.scrollToEnd({ animated: true }) }
-  const sheetTitles: Record<Sheet, string> = { history: '历史会话', actions: '会话操作', attachments: '添加材料', models: '模型与能力', sources: '选择资料', notes: '选择笔记', workspace: '远程工作区', capture: '保存到笔记', links: '会话笔记引用', reader: reader?.title ?? '原文' }
+  const sheetTitles: Record<Sheet, string> = { history: '历史会话', actions: '会话操作', attachments: '添加材料', models: '选择模型', notes: '选择笔记', workspace: '远程工作区', capture: '保存到笔记', links: '会话笔记引用', reader: reader?.title ?? '原文' }
 
   return <TaskReplyDraftContext.Provider value={draftState.taskReplies}><View style={styles.panel}>
     <View style={styles.panel} importantForAccessibility={sheet ? 'no-hide-descendants' : 'auto'} accessibilityElementsHidden={sheet !== null}>
@@ -459,8 +476,8 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
         {attachmentCount > 0 && <Pressable accessibilityRole="button" accessibilityLabel={`查看已选材料 ${attachmentCount}`} style={styles.attachmentSummary} onPress={() => open('attachments')}><Text style={styles.accent}>已选 {attachmentCount} 项材料 · 查看或移除</Text></Pressable>}
         <TextInput accessibilityLabel="向组织助手提问" multiline value={submitted && !submitted.continuation ? '' : draft.prompt} maxLength={8000} editable={!composingLocked} onChangeText={prompt => updateDraft({ ...draft, prompt })} placeholder={draft.asTask ? '描述需要委托的文稿任务' : '给组织助手发消息…'} placeholderTextColor="#69746E" style={styles.prompt}/>
         <View style={styles.composerTools}>
-          <Action label="添加材料与操作" icon="＋" disabled={composingLocked} onPress={() => open('attachments')}/>
-          <Pressable accessibilityRole="button" accessibilityLabel="选择模型与能力" disabled={locked || !!running || !!uncertain} style={styles.modelChoice} onPress={() => open('models')}><Text style={styles.caption} numberOfLines={1}>{model ? modelName ?? '所选模型' : '自动选择'} ⌄</Text></Pressable>
+           <Action label="添加材料" icon="＋" disabled={composingLocked} onPress={() => open('attachments')}/>
+          <Pressable accessibilityRole="button" accessibilityLabel="选择模型" disabled={locked || !!running || !!uncertain} style={styles.modelChoice} onPress={() => open('models')}><Text style={styles.caption} numberOfLines={1}>{model ? modelName ?? '所选模型' : '自动选择'} ⌄</Text></Pressable>
           {running ? <Action label="取消当前请求" icon="■ 停止" disabled={locked || !!uncertain} onPress={() => void run(async () => { await client.cancelConversationRequest(detail!.id, running.requestId); await loadDetail(detail!.id) }, true)}/>
             : <Action label={draft.asTask ? '确认委托 Server 文稿任务' : '发送给组织助手'} icon={draft.asTask ? '委托 ↑' : '↑'} primary disabled={composingLocked || !draft.prompt.trim() || (draft.asTask && catalog?.canReceiveTaskArtifact === false)} onPress={() => void send()}/>}
         </View>
@@ -472,48 +489,51 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
         <View style={styles.sheetHeader}><Text style={[styles.heading, styles.flex]} numberOfLines={1}>{sheet ? sheetTitles[sheet] : ''}</Text><Action label="关闭" icon="×" onPress={() => setSheet(null)}/></View>
         {!!message && <Text accessibilityLiveRegion="polite" style={styles.notice}>{message}</Text>}
         <ScrollView style={styles.scroll} contentContainerStyle={styles.sheetContent} keyboardShouldPersistTaps="handled" nestedScrollEnabled>
-          {sheet === 'history' && <>
-            <Action label="新建共享会话" icon="＋ 新对话" primary disabled={locked || !!uncertain} onPress={newChat}/>
-            <Action label="重新读取组织助手状态" icon="重新读取" disabled={locked} onPress={() => void refresh()}/>
-            {visibleAttention.length > 0 && <><Text style={styles.heading}>需关注的任务</Text>{visibleAttention.map(task => <Action key={task.id} label={`${task.title} · ${taskStatusLabels[task.status]} · ${task.conversationTitle}`} disabled={locked || !!uncertain} onPress={() => void choose(task.conversationId)}/>)}</>}
+           {sheet === 'history' && <>
+             <Action label="新建共享会话" icon="＋ 新对话" primary disabled={locked || !!uncertain} onPress={newChat}/>
+             {visibleAttention.length > 0 && <><Text style={styles.heading}>需关注的任务</Text>{visibleAttention.map(task => <Action key={task.id} label={`${task.title} · ${taskStatusLabels[task.status]} · ${task.conversationTitle}`} disabled={locked || !!uncertain} onPress={() => void choose(task.conversationId)}/>)}</>}
             <Text style={styles.heading}>当前空间的对话</Text>
             {!conversations.length && <Text style={styles.caption}>发送第一条消息后，对话会保存在这里。</Text>}
             {conversations.map(row => <Action key={row.id} label={row.title} icon={row.title + (detail?.id === row.id ? '  ✓' : '')} selected={detail?.id === row.id} disabled={locked || !!uncertain} onPress={() => void choose(row.id)}/>)}
           </>}
-          {sheet === 'actions' && <>
-            <Action label="新建共享会话" icon="＋ 新对话" primary disabled={locked || !!uncertain} onPress={newChat}/>
-            <Action label="重新读取组织助手状态" disabled={locked} onPress={() => { setSheet(null); void refresh() }}/>
-            <Action label="模型与能力" onPress={() => open('models')}/>
-            <Action label="读取本会话的笔记引用" disabled={locked || !detail} onPress={() => void openLinks()}/>
-            <Action label="远程工作区" disabled={locked || !!running || !!uncertain || (!!selected.current && !detail)} onPress={() => void openWorkspace()}/>
-            {detail && <Disclosure label="会话技术详情"><Text selectable style={styles.caption}>会话 ID · {detail.id}{'\n'}Revision · {detail.revision}</Text></Disclosure>}
-          </>}
-          {sheet === 'models' && <CapabilityPanel catalog={catalog} model={model} disabled={locked || !!running || !!uncertain} onChoose={chooseModel}/>}
-          {sheet === 'attachments' && <>
-            <Text style={styles.caption}>仅选取的材料会随本次请求使用。移除不会删除原文件或笔记。</Text>
+           {sheet === 'actions' && <>
+             <Action label="新建共享会话" icon="＋ 新对话" primary disabled={locked || !!uncertain} onPress={newChat}/>
+             <Disclosure label="更多工作工具">
+               <View style={styles.advancedActions}>
+                 <Text style={styles.caption}>需要时再使用这些工作能力，不会影响普通对话。</Text>
+                 <Action label="读取本会话的笔记引用" disabled={locked || !detail} onPress={() => void openLinks()}/>
+                 <Action label="选择魔法笔记" icon="笔记" disabled={composingLocked || selectedNotes.length >= 4} onPress={() => void run(async () => { const rows = await client.notes(projectId); if (active.current) { setAvailableNotes(rows); setOpenedNote(null); open('notes') } })}/>
+                 <Action label="远程工作区" icon="工作区" disabled={locked || !!running || !!uncertain || (!!selected.current && !detail)} onPress={() => void openWorkspace()}/>
+                 <Action label="委托文稿任务" icon="任务" disabled={composingLocked || catalog?.canReceiveTaskArtifact === false} onPress={() => { updateDraft({ ...draft, asTask: true }); setSheet(null) }}/>
+               </View>
+             </Disclosure>
+           </>}
+           {sheet === 'models' && <CapabilityPanel catalog={catalog} model={model} disabled={locked || !!running || !!uncertain} onChoose={chooseModel} showCapabilities={false}/>}
+           {sheet === 'attachments' && <>
+             <Text style={styles.caption}>仅选取的材料会随本次请求使用。移除不会删除原文件或笔记。</Text>
             {selectedSources.map(ref => <Selection key={ref.resourceId} title={ref.name} detail={ref.filename} disabled={composingLocked} onRemove={() => setSelectedSources(rows => rows.filter(row => row.resourceId !== ref.resourceId))}/>) }
             {selectedNotes.map(ref => <Selection key={ref.entryId} title={ref.title} detail={ref.preview} disabled={composingLocked} onRemove={() => setSelectedNotes(rows => rows.filter(row => row.entryId !== ref.entryId))}/>) }
             {materials.map(ref => <Selection key={ref.id} title={ref.name} detail={`当次文字材料 · ${ref.size} B\n${ref.text.slice(0, 200)}`} disabled={composingLocked} onRemove={() => setMaterials(rows => rows.filter(row => row.id !== ref.id))}/>) }
-            {onOpenLocalMaterials && <Action label="拍照或文件" icon="＋" disabled={composingLocked} onPress={() => { setSheet(null); onOpenLocalMaterials() }}/>}
-            {captured && <Action label={`仅将现场材料 ${captured.filename} 用于本次请求`} disabled={composingLocked || !captured.mimeType.startsWith('text/') || materials.length >= 8 || materials.some(row => row.id === captured.sourceId)} onPress={() => void selectCaptured()}/>}
-            {captured && !captured.mimeType.startsWith('text/') && <Text style={styles.notice}>当前请求仅支持 UTF-8 文字材料。其他现场材料可在收集入口保存到资料或笔记。</Text>}
-            <Disclosure label="更多工作工具">
-              <View style={styles.advancedActions}>
-                <Action label="选择组织资料" icon="资料" disabled={composingLocked || selectedSources.length >= 4} onPress={() => void run(async () => { const rows = await client.projectResources(projectId); if (active.current) { setSourceRows(rows.filter(row => row.kind !== 'capability')); open('sources') } })}/>
-                <Action label="选择魔法笔记" icon="笔记" disabled={composingLocked || selectedNotes.length >= 4} onPress={() => void run(async () => { const rows = await client.notes(projectId); if (active.current) { setAvailableNotes(rows); setOpenedNote(null); open('notes') } })}/>
-                <Action label="远程工作区" icon="工作区" disabled={composingLocked} onPress={() => void openWorkspace()}/>
-                <Action label="委托文稿任务" icon="任务" disabled={composingLocked || catalog?.canReceiveTaskArtifact === false} onPress={() => { updateDraft({ ...draft, asTask: true }); setSheet(null) }}/>
-                {catalog?.canReceiveTaskArtifact === false && <Text style={styles.caption}>当前项目未授权你接收正式任务成果。</Text>}
-              </View>
-            </Disclosure>
-          </>}
-          {sheet === 'sources' && <>
-            <Action label="返回添加材料" onPress={() => open('attachments')}/>
-            {!sourceRows?.length && <Text style={styles.caption}>当前空间暂无可选资料。</Text>}
-            {sourceRows?.map(row => <Action key={row.id} label={row.name} selected={selectedSources.some(ref => ref.resourceId === row.id)} disabled={composingLocked || selectedSources.length >= 4} onPress={() => void selectSource(row)}/>)}
-          </>}
+             {!fileDrawerOpen && <>
+               <Action label="拍照" icon="拍照" disabled={composingLocked || !onTakePhoto} onPress={() => { setSheet(null); onTakePhoto?.() }}/>
+               <Action label="文件" icon="文件" disabled={composingLocked} onPress={() => void openFileDrawer()}/>
+             </>}
+             {fileDrawerOpen && <>
+               <Action label="返回添加材料" onPress={() => setFileDrawerOpen(false)}/>
+               <Text style={styles.heading}>文件</Text>
+               <Text style={styles.caption}>可以从本机选择文件，也可以直接使用当前空间的组织资料。</Text>
+               <Action label="本机文件" icon="文件" disabled={composingLocked || !onPickLocalFile} onPress={() => { setSheet(null); setFileDrawerOpen(false); onPickLocalFile?.() }}/>
+               <Action label="上传文件到当前空间" icon="上传" disabled={composingLocked || !canReceive} onPress={() => void uploadFile()}/>
+               {!canReceive && <Text style={styles.caption}>当前空间未授权接收新文件。</Text>}
+               <Text style={styles.heading}>组织资料</Text>
+               {!sourceRows?.length && <Text style={styles.caption}>当前空间暂无可用资料。</Text>}
+               {sourceRows?.map(row => <Action key={row.id} label={row.name} selected={selectedSources.some(ref => ref.resourceId === row.id)} disabled={composingLocked || selectedSources.length >= 4} onPress={() => void selectSource(row)}/>) }
+             </>}
+             {captured && <Action label={`仅将现场材料 ${captured.filename} 用于本次请求`} disabled={composingLocked || !captured.mimeType.startsWith('text/') || materials.length >= 8 || materials.some(row => row.id === captured.sourceId)} onPress={() => void selectCaptured()}/>}
+             {captured && !captured.mimeType.startsWith('text/') && <Text style={styles.notice}>当前请求仅支持 UTF-8 文字材料。其他现场材料可在收集入口保存到资料或笔记。</Text>}
+           </>}
           {sheet === 'notes' && <>
-            <Action label="返回添加材料" onPress={() => open('attachments')}/>
+             <Action label="返回会话操作" onPress={() => open('actions')}/>
             {!availableNotes?.length && <Text style={styles.caption}>当前空间暂无笔记。</Text>}
             {openedNote ? <>
               <Action label="选择其他笔记" onPress={() => setOpenedNote(null)}/><Text style={styles.heading}>{openedNote.title}</Text>
@@ -574,10 +594,7 @@ function ConversationTurn({ turn, catalog, disabled, onCapture, onEditPrompt, on
         {!!result.materialRefs?.length && <Text style={styles.caption}>使用当次材料 · {result.materialRefs.map(ref => ref.name).join('、')}</Text>}
         {result.activity.map((item, index) => <Text key={index} style={styles.caption}>{grantedToolLabel(item.name, catalog?.tools.find(tool => tool.name === item.name)?.label)} · {activityLabels[item.status]}</Text>)}
       </>}
-      <Disclosure label="消息操作与详情">
-        <View style={styles.messageActions}>
-          <Action label="保存提问到笔记" icon="存提问" disabled={disabled} onPress={() => onCapture('prompt')}/>
-        </View>
+       <Disclosure label="消息操作与详情">
         <Text selectable style={styles.caption}>请求 ID · {turn.requestId}</Text>
         {result && <Text selectable style={styles.caption}>模型 · {result.model}{'\n'}Gateway 请求 · {result.requestIds.join('、')}</Text>}
         {turn.materials?.map(ref => <Text key={ref.id} selectable style={styles.caption}>当次材料 · {ref.name} · {ref.size} B · {ref.sha256}</Text>)}

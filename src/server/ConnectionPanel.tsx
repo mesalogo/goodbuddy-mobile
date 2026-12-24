@@ -21,7 +21,7 @@ function Button({label, onPress, disabled, primary, selected}: {label:string;onP
   </Pressable>
 }
 
-export function ConnectionPanel({captured,onCapturedDone,onOpenLocalMaterials,onOpenLocalWorkspace,hidden=false}: {captured?:CapturedMaterial|null;onCapturedDone?:()=>void;onOpenLocalMaterials?:()=>void;onOpenLocalWorkspace?:()=>void;hidden?:boolean} = {}) {
+export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocalFile,onOpenLocalWorkspace,hidden=false}: {captured?:CapturedMaterial|null;onCapturedDone?:()=>void;onTakePhoto?:()=>void;onPickLocalFile?:()=>void;onOpenLocalWorkspace?:()=>void;hidden?:boolean} = {}) {
   const [endpoint, setEndpoint] = useState('')
   const [username, setUsername] = useState('')
   const [secret, setSecret] = useState('')
@@ -290,7 +290,7 @@ export function ConnectionPanel({captured,onCapturedDone,onOpenLocalMaterials,on
       <View style={styles.content}>
         {tab==='chat'&&wide&&workTree}
         <View style={[styles.content,(settings||showCapture||tab!=='chat')&&styles.hidden]}>
-          <AssistantPanel key={draftKey} projectId={projectId} scopeName={scopeName} disabled={busy} captured={captured} onCapturedDone={onCapturedDone} drafts={chatDrafts.current} draftKey={draftKey} visible={!hidden&&!settings&&!showCapture&&tab==='chat'} requestedConversationId={requestedConversationId} onRequestedConversationHandled={()=>setRequestedConversationId(null)} requestedCapturedOperationId={requestedCapturedOperationId} onRequestedCapturedHandled={()=>setRequestedCapturedOperationId(null)} requestedSource={requestedSource} onRequestedSourceHandled={()=>setRequestedSource(null)} onOpenLocalMaterials={onOpenLocalMaterials}/>
+          <AssistantPanel key={draftKey} projectId={projectId} scopeName={scopeName} disabled={busy} captured={captured} onCapturedDone={onCapturedDone} canReceive={canReceive} onTakePhoto={onTakePhoto} onPickLocalFile={onPickLocalFile} drafts={chatDrafts.current} draftKey={draftKey} visible={!hidden&&!settings&&!showCapture&&tab==='chat'} requestedConversationId={requestedConversationId} onRequestedConversationHandled={()=>setRequestedConversationId(null)} requestedCapturedOperationId={requestedCapturedOperationId} onRequestedCapturedHandled={()=>setRequestedCapturedOperationId(null)} requestedSource={requestedSource} onRequestedSourceHandled={()=>setRequestedSource(null)}/>
         </View>
         {settings ? scrollPage(<>
           <Text style={styles.heading}>账号与组织</Text>

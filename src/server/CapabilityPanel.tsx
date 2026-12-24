@@ -7,13 +7,14 @@ type Props = {
   model: string | undefined
   disabled: boolean
   onChoose: (choice: string | undefined) => void | Promise<void>
+  showCapabilities?: boolean
 }
 
 const actions = { read: '读取', write: '写入', execute: '执行' } as const
 
-export function CapabilityPanel({ catalog, model, disabled, onChoose }: Props) {
+export function CapabilityPanel({ catalog, model, disabled, onChoose, showCapabilities = true }: Props) {
   if (!catalog) {
-    return <Text accessibilityLiveRegion="polite" style={styles.notice}>暂未取得当前授权能力，请刷新后查看。</Text>
+    return <Text accessibilityLiveRegion="polite" style={styles.notice}>正在读取可用模型…</Text>
   }
 
   const defaultName = catalogModelName(catalog, catalog.defaultModel)
@@ -39,20 +40,22 @@ export function CapabilityPanel({ catalog, model, disabled, onChoose }: Props) {
         </Pressable>
       })}
     </View>
-    <Text accessibilityRole="header" style={styles.heading}>当前空间的能力</Text>
-    <Text style={styles.detail}>AI 按需使用以下获授权能力。授权由管理员或项目负责人管理，实际调用结果会随回答显示。</Text>
-    <View style={styles.capabilities}>
-      {catalog.tools.length > 0 ? catalog.tools.map(tool => <View key={tool.name} style={styles.capability}>
-        <Text style={styles.name}>{grantedToolLabel(tool.name, tool.label)}</Text>
-        <Text style={styles.detail}>允许{actions[tool.action]}</Text>
-      </View>) : <Text style={styles.detail}>当前没有获授权工具。</Text>}
-      {catalog.skills?.map(skill => <View key={skill.versionId} style={styles.capability}>
-        <Text style={styles.name}>{skill.name}</Text>
-        <Text style={styles.detail}>Skill · {skill.version}</Text>
-        {!!skill.description && <Text style={styles.detail} numberOfLines={3}>{skill.description}</Text>}
-      </View>)}
-      {!catalog.skills?.length && <Text style={styles.detail}>当前没有获授权 Skill。</Text>}
-    </View>
+    {showCapabilities && <>
+      <Text accessibilityRole="header" style={styles.heading}>当前空间的能力</Text>
+      <Text style={styles.detail}>AI 按需使用以下获授权能力。授权由管理员或项目负责人管理，实际调用结果会随回答显示。</Text>
+      <View style={styles.capabilities}>
+        {catalog.tools.length > 0 ? catalog.tools.map(tool => <View key={tool.name} style={styles.capability}>
+          <Text style={styles.name}>{grantedToolLabel(tool.name, tool.label)}</Text>
+          <Text style={styles.detail}>允许{actions[tool.action]}</Text>
+        </View>) : <Text style={styles.detail}>当前没有获授权工具。</Text>}
+        {catalog.skills?.map(skill => <View key={skill.versionId} style={styles.capability}>
+          <Text style={styles.name}>{skill.name}</Text>
+          <Text style={styles.detail}>Skill · {skill.version}</Text>
+          {!!skill.description && <Text style={styles.detail} numberOfLines={3}>{skill.description}</Text>}
+        </View>)}
+        {!catalog.skills?.length && <Text style={styles.detail}>当前没有获授权 Skill。</Text>}
+      </View>
+    </>}
   </View>
 }
 
