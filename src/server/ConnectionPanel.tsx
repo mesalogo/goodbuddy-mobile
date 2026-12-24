@@ -41,7 +41,7 @@ export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocal
   const [serverConversations, setServerConversations] = useState<ServerConversation[]>([])
   const [treeExpanded, setTreeExpanded] = useState(true)
   const [pinnedConversationIds] = useState<string[]>([])
-  const [settings, setSettings] = useState(false)
+  const [panel, setPanel] = useState<'space'|'account'|null>(null)
   const [requestedConversationId, setRequestedConversationId] = useState<string|null>(null)
   const [requestedCapturedOperationId,setRequestedCapturedOperationId] = useState<string|null>(null)
   const [requestedSource,setRequestedSource] = useState<(SelectedServerSource & {name:string;filename:string})|null>(null)
@@ -60,10 +60,16 @@ export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocal
   const signInMember = pairing && 'member' in pairing ? pairing.member : undefined
 
   const errorMessage = (error: unknown) => error instanceof Error ? error.message : '接入未确认，请核对当前网络及设备状态。'
+  const loadProjects = async (preferredProjectId?: string | null) => {
+    const rows = await client.projects()
+    if (!mounted.current) return
+    setProjects(rows)
+    if (preferredProjectId !== undefined) setScope(rows.find(row => row.id === preferredProjectId) ?? null)
+  }
   const apply = (result: ServerReadiness) => {
     if (!mounted.current) return
     setReadiness(result); setMessage(readinessLabels[result.state])
-    if (result.state === 'ready') { setManual(false); setSettings(false); setTab('chat') }
+    if (result.state === 'ready') { setManual(false); setPanel(null); setTab('chat') }
   }
   // The device identity remains in SecureStore and is independently read from Server.
   useEffect(() => {
@@ -73,13 +79,12 @@ export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocal
       if (!connection) { setMessage(''); return }
       setEndpoint(connection.endpoint); setUsername(connection.username); setSaved(true)
       const result = await client.refresh()
-      if(result.state==='ready'&&connection.preferredProjectId){
-        try {
-          const rows=await client.projects()
-          if(mounted.current){setProjects(rows);setScope(rows.find(row=>row.id===connection.preferredProjectId)??null)}
-        }catch(error){if(mounted.current)setDirectoryMessage(errorMessage(error))}
-      }
-      apply(result)
+       if(result.state==='ready'){
+         try { await loadProjects(connection.preferredProjectId ?? null) }
+         catch(error){if(mounted.current)setDirectoryMessage(errorMessage(error))}
+       }
+       apply(result)
+       if (result.state === 'ready') await loadProjects((await client.stored())?.preferredProjectId ?? null)
     }).catch(error => { if (mounted.current) setMessage(errorMessage(error)) }).finally(() => {
       inFlight.current = false
       if (mounted.current) setBusy(false)
@@ -133,7 +138,7 @@ export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocal
   }
   const openTab = (next: Tab) => {
     if (busy) return
-    setSettings(false);setTab(next)
+    setPanel(null);setTab(next)
     if (next === 'chat') void loadWork()
     if (next === 'files') setResources([])
     void loadDirectory(next, scope)
@@ -149,7 +154,7 @@ export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocal
     try{
       await client.setPreferredProject(project?.id??null)
       if(!mounted.current)return
-       setScope(project);setResources([]);setRequestedConversationId(null);setRequestedCapturedOperationId(null);setRequestedSource(null);setDirectoryMessage('');setSettings(false);setTab('chat')
+       setScope(project);setResources([]);setRequestedConversationId(null);setRequestedCapturedOperationId(null);setRequestedSource(null);setDirectoryMessage('');setRefreshNotice('');setPanel(null);setTab('chat')
     }catch(error){if(mounted.current)setDirectoryMessage(errorMessage(error))}
     finally{inFlight.current=false;if(mounted.current)setBusy(false)}
   }
@@ -162,7 +167,7 @@ export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocal
       if (!mounted.current) return
       setSaved(false); setEndpoint(''); setUsername(''); setSecret(''); setPairing(null);setPairingCode(''); setConfirmHttp(false)
       setReadiness(null); setScope(null); setProjects([]); setResources([]); setDirectoryMessage(''); noteDrafts.current.clear();chatDrafts.current.clear();resourceDrafts.current.clear()
-      setSettings(false);setManual(false);setMessage('已移除本机接入信息，可以连接其他组织。')
+       setPanel(null);setManual(false);setMessage('已移除本机接入信息，可以连接其他组织。')
     } catch (error) { if (mounted.current) setMessage(errorMessage(error)) }
     finally { inFlight.current = false; if (mounted.current) setBusy(false) }
   }
@@ -256,7 +261,7 @@ export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocal
   const canReceive = !scope || scope.ownerId === readiness.member.id
   const pullRefresh = () => tab === 'files' ? loadDirectory('files', scope) : loadWork()
   const scrollPage = (content:ReactNode) => <ScrollView style={styles.screen} contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled" refreshControl={<RefreshControl refreshing={busy} onRefresh={()=>void pullRefresh()} />}>{content}</ScrollView>
-  const showCapture = !!captured&&captureDestination&&!settings
+  const showCapture = !!captured&&captureDestination&&!panel
   const workRows = [...serverConversations].sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))
   const pinnedRows = workRows.filter(row=>pinnedConversationIds.includes(row.id))
   const recentRows = workRows.filter(row=>!pinnedConversationIds.includes(row.id)).slice(0,8)
@@ -272,29 +277,32 @@ export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocal
   return <View style={styles.screen}>
     <View style={styles.header}>
        <View style={styles.brandBlock}><View style={styles.headerMark}><Text style={styles.headerMarkText}>G</Text></View><Text style={styles.headerBrand}>GoodBuddy</Text></View>
-      <Pressable accessibilityRole="button" accessibilityLabel="切换个人空间或项目" disabled={busy||captureBusy} style={styles.scopeButton} onPress={()=>setSettings(true)}><Text numberOfLines={1} style={styles.scopeButtonText}>{scopeName}</Text><Text style={styles.scopeChevron}>⌄</Text></Pressable>
-      <Pressable accessibilityRole="button" accessibilityLabel="当前组织与设置" disabled={busy||captureBusy} style={styles.avatar} onPress={()=>setSettings(value=>!value)}><Text style={styles.avatarText}>{(readiness.member.displayName||readiness.member.username).slice(0,1)}</Text></Pressable>
+       <Pressable accessibilityRole="button" accessibilityLabel="切换工作空间" disabled={busy||captureBusy} style={styles.scopeButton} onPress={()=>setPanel('space')}><Text numberOfLines={1} style={styles.scopeButtonText}>{scopeName}</Text><Text style={styles.scopeChevron}>⌄</Text></Pressable>
+       <Pressable accessibilityRole="button" accessibilityLabel="账号与组织" disabled={busy||captureBusy} style={styles.avatar} onPress={()=>setPanel('account')}><Text style={styles.avatarText}>{(readiness.member.displayName||readiness.member.username).slice(0,1)}</Text></Pressable>
     </View>
     <View style={[styles.body,wide&&styles.wide]}>
       <View style={[styles.tabs,wide&&styles.rail]} accessibilityRole="tablist">
-         {tabs.map(([id,label])=><Pressable key={id} accessibilityRole="tab" accessibilityLabel={label} accessibilityState={{selected:!settings&&!showCapture&&tab===id,disabled:busy||captureBusy}} disabled={busy||captureBusy} onPress={()=>{setCaptureDestination(false);openTab(id)}} style={[styles.tab,!settings&&!showCapture&&tab===id&&styles.activeTab]}><Text style={[styles.tabText,!settings&&!showCapture&&tab===id&&styles.activeText]}>{id==='chat'?'▦ ':'▤ '}{label}</Text></Pressable>)}
+         {tabs.map(([id,label])=><Pressable key={id} accessibilityRole="tab" accessibilityLabel={label} accessibilityState={{selected:!panel&&!showCapture&&tab===id,disabled:busy||captureBusy}} disabled={busy||captureBusy} onPress={()=>{setCaptureDestination(false);openTab(id)}} style={[styles.tab,!panel&&!showCapture&&tab===id&&styles.activeTab]}><Text style={[styles.tabText,!panel&&!showCapture&&tab===id&&styles.activeText]}>{id==='chat'?'▦ ':'▤ '}{label}</Text></Pressable>)}
       </View>
       <View style={styles.content}>
         {tab==='chat'&&wide&&workTree}
-        <View style={[styles.content,(settings||showCapture||tab!=='chat')&&styles.hidden]}>
-          <AssistantPanel key={draftKey} projectId={projectId} scopeName={scopeName} disabled={busy} captured={captured} onCapturedDone={onCapturedDone} canReceive={canReceive} onTakePhoto={onTakePhoto} onPickLocalFile={onPickLocalFile} drafts={chatDrafts.current} draftKey={draftKey} visible={!hidden&&!settings&&!showCapture&&tab==='chat'} requestedConversationId={requestedConversationId} onRequestedConversationHandled={()=>setRequestedConversationId(null)} requestedCapturedOperationId={requestedCapturedOperationId} onRequestedCapturedHandled={()=>setRequestedCapturedOperationId(null)} requestedSource={requestedSource} onRequestedSourceHandled={()=>setRequestedSource(null)}/>
+         <View style={[styles.content,(panel||showCapture||tab!=='chat')&&styles.hidden]}>
+          <AssistantPanel key={draftKey} projectId={projectId} scopeName={scopeName} disabled={busy} captured={captured} onCapturedDone={onCapturedDone} canReceive={canReceive} onTakePhoto={onTakePhoto} onPickLocalFile={onPickLocalFile} drafts={chatDrafts.current} draftKey={draftKey} visible={!hidden&&!panel&&!showCapture&&tab==='chat'} requestedConversationId={requestedConversationId} onRequestedConversationHandled={()=>setRequestedConversationId(null)} requestedCapturedOperationId={requestedCapturedOperationId} onRequestedCapturedHandled={()=>setRequestedCapturedOperationId(null)} requestedSource={requestedSource} onRequestedSourceHandled={()=>setRequestedSource(null)}/>
         </View>
-        {settings ? scrollPage(<>
-          <Text style={styles.heading}>切换空间</Text>
-          <Text style={styles.muted}>当前对话、资料和笔记都跟随所选空间。</Text>
-          <Button label="个人空间" selected={!scope} disabled={busy} onPress={()=>void chooseProject(null)}/>
-          {projects.map(project=><Pressable key={project.id} accessibilityRole="button" accessibilityState={{selected:projectId===project.id}} disabled={busy} style={styles.card} onPress={()=>void chooseProject(project)}><Text style={styles.heading}>{project.name}</Text>{!!project.description&&<Text numberOfLines={2} style={styles.muted}>{project.description}</Text>}</Pressable>)}
-          <Text style={styles.heading}>账号与组织</Text>
-          <View style={styles.card}><Text style={styles.heading}>{readiness.member.displayName||readiness.member.username}</Text><Text style={styles.muted}>{readiness.member.username} · {message}</Text><Text selectable style={styles.muted}>{endpoint}</Text></View>
-          <Button label="刷新原设备状态" disabled={busy} onPress={()=>void run(false)}/>
-          <Button label="本地工作空间与高级设置" disabled={busy} onPress={()=>onOpenLocalWorkspace?.()}/>
-          <Button label="移除此设备接入信息" disabled={busy} onPress={removeConnection}/>
-          <Button label="返回工作空间" primary onPress={()=>setSettings(false)}/>
+         {panel === 'space' ? scrollPage(<>
+           <Text style={styles.heading}>选择工作空间</Text>
+           <Text style={styles.muted}>当前对话、资料和笔记都跟随所选空间。</Text>
+           <Button label="个人空间" selected={!scope} disabled={busy} onPress={()=>void chooseProject(null)}/>
+           {projects.map(project=><Pressable key={project.id} accessibilityRole="button" accessibilityState={{selected:projectId===project.id}} disabled={busy} style={styles.card} onPress={()=>void chooseProject(project)}><Text style={styles.heading}>{project.name}</Text>{!!project.description&&<Text numberOfLines={2} style={styles.muted}>{project.description}</Text>}</Pressable>)}
+           {!busy&&!projects.length&&<Text style={styles.muted}>当前组织暂无可访问项目。</Text>}
+           <Button label="返回工作空间" primary onPress={()=>setPanel(null)}/>
+         </>) : panel === 'account' ? scrollPage(<>
+           <Text style={styles.heading}>账号与组织</Text>
+           <View style={styles.card}><Text style={styles.heading}>{readiness.member.displayName||readiness.member.username}</Text><Text style={styles.muted}>{readiness.member.username} · {message}</Text><Text selectable style={styles.muted}>{endpoint}</Text></View>
+           <Button label="刷新原设备状态" disabled={busy} onPress={()=>void run(false)}/>
+           <Button label="本地工作空间与高级设置" disabled={busy} onPress={()=>onOpenLocalWorkspace?.()}/>
+           <Button label="移除此设备接入信息" disabled={busy} onPress={removeConnection}/>
+           <Button label="返回工作空间" primary onPress={()=>setPanel(null)}/>
         </>) : showCapture&&captured ? scrollPage(<>
           <Text style={styles.heading}>添加到工作空间</Text>
           <CapturedMaterialPanel key={captured.operationId+':'+draftKey} material={captured} projectId={projectId} scopeName={scopeName} canReceive={canReceive} disabled={busy} onBusyChange={setCaptureBusy} onDone={()=>{onCapturedDone?.();setCaptureDestination(false);openTab('files')}} onUseForRequest={()=>{setCaptureDestination(false);setRequestedCapturedOperationId(captured.operationId);setTab('chat')}}/>
@@ -304,7 +312,7 @@ export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocal
            <ResourcePanel key={draftKey} projectId={projectId} scopeName={scopeName} canReceive={canReceive} resources={resources} disabled={busy} onReceived={()=>void loadDirectory('files',scope)} drafts={resourceDrafts.current} draftKey={draftKey} onSelectSource={source=>{setRequestedSource(source);setTab('chat')}}/>
            <NotePanel key={draftKey+':notes'} projectId={projectId} scopeName={scopeName} disabled={busy} drafts={noteDrafts.current} draftKey={draftKey} onOpenConversation={id=>{setRequestedConversationId(id);setTab('chat')}}/>
         </>) : null}
-        {!settings&&!showCapture&&captured&&tab!=='chat'&&<Button label="继续处理现场材料" disabled={busy} onPress={()=>setCaptureDestination(true)}/>}
+         {!panel&&!showCapture&&captured&&tab!=='chat'&&<Button label="继续处理现场材料" disabled={busy} onPress={()=>setCaptureDestination(true)}/>}
       </View>
     </View>
   </View>
