@@ -411,7 +411,6 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
         <Text style={styles.caption} numberOfLines={1}>{scopeName} · 共享会话</Text>
       </View>
       {visibleAttention.length > 0 && <Action label={`需关注的任务 ${visibleAttention.length}`} icon={`任务 ${visibleAttention.length}`} disabled={locked} onPress={() => open('history')}/>}
-      <Action label="新建共享会话" icon="＋ 新对话" disabled={locked || !!uncertain} onPress={newChat}/>
       <Action label="会话操作" icon="…" disabled={locked} onPress={() => open('actions')}/>
     </View>
 
@@ -478,6 +477,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
             {conversations.map(row => <Action key={row.id} label={row.title} icon={row.title + (detail?.id === row.id ? '  ✓' : '')} selected={detail?.id === row.id} disabled={locked || !!uncertain} onPress={() => void choose(row.id)}/>)}
           </>}
           {sheet === 'actions' && <>
+            <Action label="新建共享会话" icon="＋ 新对话" primary disabled={locked || !!uncertain} onPress={newChat}/>
             <Action label="刷新会话及授权能力" disabled={locked} onPress={() => { setSheet(null); void refresh() }}/>
             <Action label="模型与能力" onPress={() => open('models')}/>
             <Action label="读取本会话的笔记引用" disabled={locked || !detail} onPress={() => void openLinks()}/>
@@ -490,16 +490,19 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
             {selectedSources.map(ref => <Selection key={ref.resourceId} title={ref.name} detail={ref.filename} disabled={composingLocked} onRemove={() => setSelectedSources(rows => rows.filter(row => row.resourceId !== ref.resourceId))}/>) }
             {selectedNotes.map(ref => <Selection key={ref.entryId} title={ref.title} detail={ref.preview} disabled={composingLocked} onRemove={() => setSelectedNotes(rows => rows.filter(row => row.entryId !== ref.entryId))}/>) }
             {materials.map(ref => <Selection key={ref.id} title={ref.name} detail={`当次文字材料 · ${ref.size} B\n${ref.text.slice(0, 200)}`} disabled={composingLocked} onRemove={() => setMaterials(rows => rows.filter(row => row.id !== ref.id))}/>) }
-            <Action label="选择本次请求资料" icon="组织资料" disabled={composingLocked || selectedSources.length >= 4} onPress={() => void run(async () => { const rows = await client.projectResources(projectId); if (active.current) { setSourceRows(rows.filter(row => row.kind !== 'capability')); open('sources') } })}/>
-            <Action label="选择本次请求笔记" icon="魔法笔记" disabled={composingLocked || selectedNotes.length >= 4} onPress={() => void run(async () => { const rows = await client.notes(projectId); if (active.current) { setAvailableNotes(rows); setOpenedNote(null); open('notes') } })}/>
-            <Action label="选择当次文字材料" icon="本地文字文件" disabled={composingLocked || materials.length >= 8} onPress={() => void pickMaterial()}/>
+            {onOpenLocalMaterials && <Action label="照片、录音与系统分享" disabled={composingLocked} onPress={() => { setSheet(null); onOpenLocalMaterials() }}/>}
             {captured && <Action label={`仅将现场材料 ${captured.filename} 用于本次请求`} disabled={composingLocked || !captured.mimeType.startsWith('text/') || materials.length >= 8 || materials.some(row => row.id === captured.sourceId)} onPress={() => void selectCaptured()}/>}
             {captured && !captured.mimeType.startsWith('text/') && <Text style={styles.notice}>当前请求仅支持 UTF-8 文字材料。其他现场材料可在收集入口保存到资料或笔记。</Text>}
-            {onOpenLocalMaterials && <Action label="照片、录音与系统分享" disabled={composingLocked} onPress={() => { setSheet(null); onOpenLocalMaterials() }}/>}
-            <Action label="远程工作区" disabled={composingLocked} onPress={() => void openWorkspace()}/>
-            <Action label="委托文稿任务" disabled={composingLocked || catalog?.canReceiveTaskArtifact === false} onPress={() => { updateDraft({ ...draft, asTask: true }); setSheet(null) }}/>
-            {catalog?.canReceiveTaskArtifact === false && <Text style={styles.caption}>当前项目未授权你接收正式任务成果。</Text>}
-            <Action label="完成" primary onPress={() => setSheet(null)}/>
+            <Action label="选择本地文字文件" icon="文件" disabled={composingLocked || materials.length >= 8} onPress={() => void pickMaterial()}/>
+            <Disclosure label="更多工作工具">
+              <View style={styles.advancedActions}>
+                <Action label="选择组织资料" icon="资料" disabled={composingLocked || selectedSources.length >= 4} onPress={() => void run(async () => { const rows = await client.projectResources(projectId); if (active.current) { setSourceRows(rows.filter(row => row.kind !== 'capability')); open('sources') } })}/>
+                <Action label="选择魔法笔记" icon="笔记" disabled={composingLocked || selectedNotes.length >= 4} onPress={() => void run(async () => { const rows = await client.notes(projectId); if (active.current) { setAvailableNotes(rows); setOpenedNote(null); open('notes') } })}/>
+                <Action label="远程工作区" icon="工作区" disabled={composingLocked} onPress={() => void openWorkspace()}/>
+                <Action label="委托文稿任务" icon="任务" disabled={composingLocked || catalog?.canReceiveTaskArtifact === false} onPress={() => { updateDraft({ ...draft, asTask: true }); setSheet(null) }}/>
+                {catalog?.canReceiveTaskArtifact === false && <Text style={styles.caption}>当前项目未授权你接收正式任务成果。</Text>}
+              </View>
+            </Disclosure>
           </>}
           {sheet === 'sources' && <>
             <Action label="返回添加材料" onPress={() => open('attachments')}/>
@@ -629,6 +632,7 @@ const styles = StyleSheet.create({
   disclosure: { gap: 4 },
   detailToggle: { minHeight: 48, justifyContent: 'center' },
   disclosureContent: { gap: 5, padding: 8, backgroundColor: '#E9ECE8', borderRadius: 8 },
+  advancedActions: { gap: 6 },
   composerArea: { paddingHorizontal: 12, paddingVertical: 8, gap: 6, backgroundColor: '#F7F7F5', width: '100%', maxWidth: 780, alignSelf: 'center' },
   latestFloat: { position: 'absolute', right: 24, bottom: 150, zIndex: 5, minHeight: 44, paddingHorizontal: 14, borderRadius: 22, backgroundColor: '#16695A', justifyContent: 'center', alignItems: 'center', shadowColor: '#000', shadowOpacity: 0.14, shadowRadius: 8, elevation: 3 },
   latestFloatText: { color: '#FFFFFF', fontSize: 14, fontWeight: '700' },
