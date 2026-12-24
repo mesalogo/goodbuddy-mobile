@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { ActivityIndicator, Alert, Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
+import { ActivityIndicator, Alert, Image, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import { Directory, File, Paths } from 'expo-file-system'
 import * as Crypto from 'expo-crypto'
 import * as Sharing from 'expo-sharing'
@@ -408,7 +408,6 @@ function ScopedResources({ projectId, scopeName, canReceive, disabled, onReceive
         <Text style={styles.heading}>资料</Text>
         <Text style={styles.muted}>{scopeName} · Server 文件与文稿</Text>
       </View>
-      {!inDetail && <Action label="刷新" disabled={blocked || !!upload} onPress={() => void refresh()} />}
       {inDetail && !draft && <Action label="返回资料" disabled={blocked} onPress={returnToList} />}
     </View>
 

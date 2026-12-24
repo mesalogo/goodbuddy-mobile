@@ -340,12 +340,10 @@ function ScopedNotes({ projectId, scopeName, disabled, drafts, draftKey, onOpenC
         <Text style={styles.muted}>本机还有 {activeDraftCount} 份未提交草稿。</Text>
         {Object.values(localDrafts).filter(item => item.noteId && !rows.some(row => row.id === item.noteId)).map((item, index) => <Button key={item.noteId} label={'继续未提交草稿 ' + (index + 1)} disabled={locked} onPress={() => void run(() => open(item.noteId!))}/>)}
       </View>}
-      <Button label="刷新笔记" disabled={locked} onPress={() => void run(() => list(query.trim()),true)}/>
     </> : <>
       <Button label="‹ 返回笔记列表" disabled={locked} onPress={() => { clearDetail(); void run(() => list(query.trim()),true) }}/>
       {editor === 'new' ? <Text style={styles.heading}>新笔记</Text> : <View style={styles.header}>
         <Text style={[styles.heading,styles.flex]}>{note?.title ?? '未提交草稿'}</Text>
-        <Button label="刷新" disabled={locked} onPress={() => void run(async () => { if (detailId) await open(detailId) })}/>
       </View>}
       {missingNote && <Text style={styles.muted}>原笔记暂时不可读取。只能查看本机草稿，重新读取原笔记后才能保存。</Text>}
       <View style={styles.card}>

@@ -445,7 +445,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
       {!!notice && <Text accessibilityLiveRegion="polite" style={styles.notice} numberOfLines={4}>{notice}</Text>}
       {uncertain ? <Action label="核对原请求状态" primary disabled={locked} onPress={() => void recover()}/>
         : selected.current && !detail && !busy ? <Action label="刷新原会话" disabled={locked} onPress={() => void refresh()}/>
-        : !catalog?.defaultModel && !busy ? <Action label="刷新会话及授权能力" disabled={locked} onPress={() => void refresh()}/> : null}
+        : !catalog?.defaultModel && !busy ? <Action label="重新读取组织助手状态" disabled={locked} onPress={() => void refresh()}/> : null}
       {draft.asTask && <View style={styles.modeRow}>
         <TextInput accessibilityLabel="任务名称" placeholder="文稿任务名称（可选）" placeholderTextColor="#69746E" value={draft.taskTitle} maxLength={120} editable={!composingLocked} onChangeText={taskTitle => updateDraft({ ...draft, taskTitle })} style={[styles.input, styles.flex]}/>
         <Action label="退出委托任务" icon="×" disabled={composingLocked} onPress={() => updateDraft({ ...draft, asTask: false, taskTitle: '' })}/>
@@ -470,7 +470,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
         <ScrollView style={styles.scroll} contentContainerStyle={styles.sheetContent} keyboardShouldPersistTaps="handled" nestedScrollEnabled>
           {sheet === 'history' && <>
             <Action label="新建共享会话" icon="＋ 新对话" primary disabled={locked || !!uncertain} onPress={newChat}/>
-            <Action label="刷新会话及授权能力" icon="刷新历史与授权" disabled={locked} onPress={() => void refresh()}/>
+            <Action label="重新读取组织助手状态" icon="重新读取" disabled={locked} onPress={() => void refresh()}/>
             {visibleAttention.length > 0 && <><Text style={styles.heading}>需关注的任务</Text>{visibleAttention.map(task => <Action key={task.id} label={`${task.title} · ${taskStatusLabels[task.status]} · ${task.conversationTitle}`} disabled={locked || !!uncertain} onPress={() => void choose(task.conversationId)}/>)}</>}
             <Text style={styles.heading}>当前空间的对话</Text>
             {!conversations.length && <Text style={styles.caption}>发送第一条消息后，对话会保存在这里。</Text>}
@@ -478,7 +478,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
           </>}
           {sheet === 'actions' && <>
             <Action label="新建共享会话" icon="＋ 新对话" primary disabled={locked || !!uncertain} onPress={newChat}/>
-            <Action label="刷新会话及授权能力" disabled={locked} onPress={() => { setSheet(null); void refresh() }}/>
+            <Action label="重新读取组织助手状态" disabled={locked} onPress={() => { setSheet(null); void refresh() }}/>
             <Action label="模型与能力" onPress={() => open('models')}/>
             <Action label="读取本会话的笔记引用" disabled={locked || !detail} onPress={() => void openLinks()}/>
             <Action label="远程工作区" disabled={locked || !!running || !!uncertain || (!!selected.current && !detail)} onPress={() => void openWorkspace()}/>

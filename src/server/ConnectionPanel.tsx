@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { Alert, Pressable, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from 'react-native'
+import { Alert, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from 'react-native'
 import { CameraView, scanFromURLAsync, useCameraPermissions } from 'expo-camera'
 import * as DocumentPicker from 'expo-document-picker'
 import { File, Paths } from 'expo-file-system'
@@ -261,7 +261,8 @@ export function ConnectionPanel({captured,onCapturedDone,onOpenLocalMaterials,on
   const projectId = scope?.id ?? null
   const draftKey = `${endpoint}:${readiness.member.id}:${projectId ?? 'personal'}`
   const canReceive = !scope || scope.ownerId === readiness.member.id
-  const scrollPage = (content:ReactNode) => <ScrollView style={styles.screen} contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">{content}</ScrollView>
+  const pullRefresh = () => tab === 'projects' ? loadDirectory('projects', scope) : tab === 'files' ? loadDirectory('files', scope) : loadWork()
+  const scrollPage = (content:ReactNode) => <ScrollView style={styles.screen} contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled" refreshControl={<RefreshControl refreshing={busy} onRefresh={()=>void pullRefresh()} />}>{content}</ScrollView>
   const showCapture = !!captured&&captureDestination&&!settings
   const workRows = [...serverConversations].sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))
   const pinnedRows = workRows.filter(row=>pinnedConversationIds.includes(row.id))
@@ -306,7 +307,6 @@ export function ConnectionPanel({captured,onCapturedDone,onOpenLocalMaterials,on
           {projects.map(project=><Pressable key={project.id} accessibilityRole="button" accessibilityState={{selected:projectId===project.id}} disabled={busy} style={styles.card} onPress={()=>chooseProject(project)}><Text style={styles.heading}>{project.name}</Text>{!!project.description&&<Text numberOfLines={2} style={styles.muted}>{project.description}</Text>}</Pressable>)}
           {!!directoryMessage&&<Text accessibilityLiveRegion="polite" style={styles.muted}>{directoryMessage}</Text>}
           {!busy&&!projects.length&&!directoryMessage&&<Text style={styles.muted}>暂无获授权的项目。</Text>}
-          <Button label="刷新项目" disabled={busy} onPress={()=>void loadDirectory('projects',scope)}/>
         </>) : tab==='files' ? scrollPage(<>
           <View style={styles.librarySwitch}><Button label="资料" selected={libraryView==='files'} disabled={busy} onPress={()=>setLibraryView('files')}/><Button label="笔记" selected={libraryView==='notes'} disabled={busy} onPress={()=>setLibraryView('notes')}/></View>
           {libraryView==='notes' ? <NotePanel key={draftKey} projectId={projectId} scopeName={scopeName} disabled={busy} drafts={noteDrafts.current} draftKey={draftKey} onOpenConversation={id=>{setRequestedConversationId(id);setTab('chat')}}/> : <>
