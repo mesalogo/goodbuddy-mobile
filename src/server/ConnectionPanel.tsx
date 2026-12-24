@@ -52,6 +52,7 @@ export function ConnectionPanel({captured,onCapturedDone,onOpenLocalMaterials,on
   const chatDrafts = useRef(new Map<string,ChatDraftState>())
   const resourceDrafts = useRef(new Map<string,ResourceDraft>())
   const [directoryMessage, setDirectoryMessage] = useState('')
+  const [refreshNotice, setRefreshNotice] = useState('')
   const [busy, setBusy] = useState(true)
   const [message, setMessage] = useState('正在恢复工作空间…')
   const inFlight = useRef(true)
@@ -147,8 +148,9 @@ export function ConnectionPanel({captured,onCapturedDone,onOpenLocalMaterials,on
     void loadDirectory(next, scope)
   }
   const loadWork = async () => {
-    try { setServerConversations(await client.conversations(scope?.id ?? null)) }
-    catch (error) { if (mounted.current) setDirectoryMessage(errorMessage(error)) }
+    setRefreshNotice('正在更新')
+    try { setServerConversations(await client.conversations(scope?.id ?? null)); if(mounted.current)setRefreshNotice('已更新') }
+    catch (error) { if (mounted.current) { setDirectoryMessage(errorMessage(error));setRefreshNotice('更新失败') } }
   }
   const chooseProject = async (project:ServerProject|null) => {
     if (busy||inFlight.current) return
@@ -268,7 +270,7 @@ export function ConnectionPanel({captured,onCapturedDone,onOpenLocalMaterials,on
   const pinnedRows = workRows.filter(row=>pinnedConversationIds.includes(row.id))
   const recentRows = workRows.filter(row=>!pinnedConversationIds.includes(row.id)).slice(0,8)
   const workTree = <View style={styles.workTree}>
-    <View style={styles.treeHeader}><Text style={styles.treeTitle}>工作</Text><Button label="＋ 新对话" primary disabled={busy} onPress={()=>{setRequestedConversationId(null);setTab('chat')}}/></View>
+    <View style={styles.treeHeader}><View><Text style={styles.treeTitle}>工作</Text>{!!refreshNotice&&<Text style={styles.treeStatus}>{refreshNotice}</Text>}</View><Button label="＋ 新对话" primary disabled={busy} onPress={()=>{setRequestedConversationId(null);setTab('chat')}}/></View>
     <Button label="个人空间" selected={!scope} disabled={busy} onPress={()=>void chooseProject(null)}/>
     <Pressable accessibilityRole="button" accessibilityState={{expanded:treeExpanded}} onPress={()=>setTreeExpanded(value=>!value)} style={styles.treeFolder}><Text style={styles.treeFolderText}>{treeExpanded?'⌄':'›'} 最近对话</Text></Pressable>
     {treeExpanded&&pinnedRows.map(row=><Pressable key={row.id} accessibilityRole="button" style={styles.treeRow} onPress={()=>{setRequestedConversationId(row.id);setTab('chat')}}><Text numberOfLines={1} style={styles.treeRowTitle}>📌 {row.title}</Text></Pressable>)}
@@ -331,5 +333,5 @@ const styles = StyleSheet.create({
   button:{minHeight:48,paddingHorizontal:14,paddingVertical:12,justifyContent:'center',alignItems:'center',borderRadius:12,backgroundColor:'#EAEDE9'},buttonText:{fontSize:15,fontWeight:'600',color:'#202522'},primary:{backgroundColor:'#16695A'},primaryText:{color:'#fff'},disabled:{opacity:0.5},selected:{backgroundColor:'#DCEBE4'},
   camera:{height:280,borderRadius:16,overflow:'hidden'},header:{flexDirection:'row',alignItems:'center',paddingHorizontal:18,paddingVertical:8,minHeight:62,borderBottomWidth:StyleSheet.hairlineWidth,borderColor:'#DDE2DD',backgroundColor:'#fff'},headerBrand:{fontSize:20,fontWeight:'700',color:'#202522'},avatar:{width:48,height:48,borderRadius:24,backgroundColor:'#DCEBE4',alignItems:'center',justifyContent:'center'},avatarText:{fontWeight:'700',fontSize:17,color:'#16695A'},
    tabs:{flexDirection:'row',padding:6,gap:4,backgroundColor:'#fff',borderTopWidth:StyleSheet.hairlineWidth,borderColor:'#DDE2DD'},rail:{flexDirection:'column',width:116,borderRightWidth:StyleSheet.hairlineWidth},tab:{flex:1,minHeight:48,alignItems:'center',justifyContent:'center',borderRadius:10},tabText:{fontSize:15,color:'#66716A',fontWeight:'500'},activeTab:{backgroundColor:'#EAF1ED'},activeText:{color:'#16695A',fontWeight:'700'},page:{padding:16,gap:12,width:'100%',maxWidth:880,alignSelf:'center'},
-   workTree:{width:'100%',maxWidth:880,alignSelf:'center',paddingHorizontal:16,paddingTop:12,paddingBottom:4,gap:6,backgroundColor:'#F7F7F5'},treeHeader:{flexDirection:'row',alignItems:'center',justifyContent:'space-between',gap:12},treeTitle:{fontSize:18,fontWeight:'700',color:'#202522'},treeFolder:{minHeight:40,justifyContent:'center',paddingHorizontal:10,borderRadius:8},treeFolderText:{fontSize:14,fontWeight:'600',color:'#425048'},treeRow:{minHeight:40,justifyContent:'center',paddingHorizontal:18,borderRadius:8,backgroundColor:'#fff'},treeRowTitle:{fontSize:14,color:'#202522'},librarySwitch:{flexDirection:'row',gap:8}
+   workTree:{width:'100%',maxWidth:880,alignSelf:'center',paddingHorizontal:16,paddingTop:12,paddingBottom:4,gap:6,backgroundColor:'#F7F7F5'},treeHeader:{flexDirection:'row',alignItems:'center',justifyContent:'space-between',gap:12},treeTitle:{fontSize:18,fontWeight:'700',color:'#202522'},treeStatus:{fontSize:12,color:'#16695A'},treeFolder:{minHeight:40,justifyContent:'center',paddingHorizontal:10,borderRadius:8},treeFolderText:{fontSize:14,fontWeight:'600',color:'#425048'},treeRow:{minHeight:40,justifyContent:'center',paddingHorizontal:18,borderRadius:8,backgroundColor:'#fff'},treeRowTitle:{fontSize:14,color:'#202522'},librarySwitch:{flexDirection:'row',gap:8}
 })

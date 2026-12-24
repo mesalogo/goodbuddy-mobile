@@ -4,37 +4,18 @@ type CaptureActionsProps = {
   disabled: boolean
   onPickFile: () => void
   onTakePhoto?: () => void
-  onStartRecording?: () => void
-  recordingSeconds?: number
-  onStopRecording?: () => void
-  onDiscardRecording?: () => void
-  onShare: () => void
-  hasIncomingShare?: boolean
-  onReuse: () => void
 }
 
 export function CaptureActions({
-  disabled, onPickFile, onTakePhoto, onStartRecording, recordingSeconds,
-  onStopRecording, onDiscardRecording, onShare, hasIncomingShare, onReuse,
+  disabled, onPickFile, onTakePhoto,
 }: CaptureActionsProps) {
-  const recording = recordingSeconds !== undefined
   return <View style={styles.panel}>
     <Text style={styles.heading}>采集材料</Text>
-    <Text style={styles.description}>先保留手机原件，再选择文件、笔记或本次请求。</Text>
-    {recording ? <View style={styles.recording}>
-      <Text style={styles.recordingText}>正在录音 · {recordingSeconds} / 120 秒</Text>
-      <Text style={styles.description}>请保持应用在前台。结束后选择保存去向。</Text>
-      <View style={styles.actions}>
-        {onStopRecording && <Pressable accessibilityRole="button" style={[styles.action, styles.primary]} onPress={onStopRecording}><Text style={styles.primaryText}>结束并保存</Text></Pressable>}
-        {onDiscardRecording && <Pressable accessibilityRole="button" style={styles.action} onPress={onDiscardRecording}><Text style={styles.actionText}>放弃录音</Text></Pressable>}
-      </View>
-    </View> : <View style={styles.actions}>
+    <Text style={styles.description}>从本机加入一份文件或拍摄一张照片。保存后的材料可在资料库中继续使用。</Text>
+    <View style={styles.actions}>
       {onTakePhoto && <Pressable accessibilityRole="button" disabled={disabled} style={[styles.action, disabled && styles.disabled]} onPress={onTakePhoto}><Text style={styles.actionText}>拍照</Text></Pressable>}
-      {onStartRecording && <Pressable accessibilityRole="button" disabled={disabled} style={[styles.action, disabled && styles.disabled]} onPress={onStartRecording}><Text style={styles.actionText}>录音</Text></Pressable>}
       <Pressable accessibilityRole="button" disabled={disabled} style={[styles.action, disabled && styles.disabled]} onPress={onPickFile}><Text style={styles.actionText}>选择文件</Text></Pressable>
-      <Pressable accessibilityRole="button" disabled={disabled} style={[styles.action, hasIncomingShare && styles.highlight, disabled && styles.disabled]} onPress={onShare}><Text style={styles.actionText}>{hasIncomingShare ? '接收分享 · 待处理' : '接收分享'}</Text></Pressable>
-      <Pressable accessibilityRole="button" disabled={disabled} style={[styles.action, disabled && styles.disabled]} onPress={onReuse}><Text style={styles.actionText}>使用已有材料</Text></Pressable>
-    </View>}
+    </View>
   </View>
 }
 

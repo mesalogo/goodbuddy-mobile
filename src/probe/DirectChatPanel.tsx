@@ -1095,7 +1095,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     </View>}
           </>}
           {page==='materials'&&quickCapture&&<>
-            <CaptureActions disabled={busy||!materialStore||!conversationId||!!capturedMaterial} onPickFile={()=>materialAction('pick')} onTakePhoto={Platform.OS==='android'?()=>materialAction('camera'):undefined} onStartRecording={voicePort?startVoice:undefined} recordingSeconds={recording?recordingSeconds:undefined} onStopRecording={()=>finishVoice(true)} onDiscardRecording={()=>finishVoice(false)} onShare={()=>navigate('incoming')} hasIncomingShare={incoming.kind!=='empty'} onReuse={()=>setQuickCapture(false)}/>
+            <CaptureActions disabled={busy||!materialStore||!conversationId||!!capturedMaterial} onPickFile={()=>materialAction('pick')} onTakePhoto={Platform.OS==='android'?()=>materialAction('camera'):undefined}/>
             {!!materialStatus&&<Text accessibilityLiveRegion="polite" style={styles.note}>{materialStatus}</Text>}
             {materials.filter(row=>row.state==='ready').map(row=><Pressable key={row.id} accessibilityRole="button" disabled={busy} style={styles.turn} onPress={()=>void receiveCapturedMaterial(row)}><Text style={styles.prompt}>{row.name}</Text><Text style={styles.note}>选择此材料</Text></Pressable>)}
           </>}
