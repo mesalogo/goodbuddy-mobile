@@ -19,7 +19,8 @@
     "mobile:review-queue": "node scripts/mobile-review-queue.mjs",
     "mobile:qr-probe": "python3 scripts/android-v1-01-qr-camera-probe.py",
     "mock:model": "node scripts/mock-direct-model.mjs",
-    "mock:agent": "node scripts/mock-remote-agent.mjs"
+    "mock:agent": "node scripts/mock-remote-agent.mjs",
+    "mobile:install": "python3 scripts/install-android-pilot.py"
   },
   "dependencies": {
     "expo": "~57.0.34",
