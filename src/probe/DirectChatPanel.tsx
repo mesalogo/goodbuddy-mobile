@@ -1095,7 +1095,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     </View>}
           </>}
           {page==='materials'&&quickCapture&&<>
-            <CaptureActions disabled={busy||!materialStore||!conversationId||!!capturedMaterial} onPickFile={()=>materialAction('pick')} onTakePhoto={Platform.OS==='android'?()=>materialAction('camera'):undefined}/>
+            <CaptureActions disabled={busy||!materialStore||!conversationId||!!capturedMaterial} onPickFile={()=>materialAction('pick')} onTakePhoto={Platform.OS==='android'?()=>materialAction('camera'):undefined} onPickRemoteFile={()=>{setQuickCapture(false);navigate('server')}}/>
             {!!materialStatus&&<Text accessibilityLiveRegion="polite" style={styles.note}>{materialStatus}</Text>}
             {materials.filter(row=>row.state==='ready').map(row=><Pressable key={row.id} accessibilityRole="button" disabled={busy} style={styles.turn} onPress={()=>void receiveCapturedMaterial(row)}><Text style={styles.prompt}>{row.name}</Text><Text style={styles.note}>选择此材料</Text></Pressable>)}
           </>}

@@ -1,21 +1,31 @@
+import { useState } from 'react'
 import { Pressable, StyleSheet, Text, View } from 'react-native'
 
 type CaptureActionsProps = {
   disabled: boolean
   onPickFile: () => void
   onTakePhoto?: () => void
+  onPickRemoteFile?: () => void
 }
 
 export function CaptureActions({
-  disabled, onPickFile, onTakePhoto,
+  disabled, onPickFile, onTakePhoto, onPickRemoteFile,
 }: CaptureActionsProps) {
+  const [fileSourceOpen, setFileSourceOpen] = useState(false)
   return <View style={styles.panel}>
     <Text style={styles.heading}>采集材料</Text>
     <Text style={styles.description}>从本机加入一份文件或拍摄一张照片。保存后的材料可在资料库中继续使用。</Text>
     <View style={styles.actions}>
       {onTakePhoto && <Pressable accessibilityRole="button" disabled={disabled} style={[styles.action, disabled && styles.disabled]} onPress={onTakePhoto}><Text style={styles.actionText}>拍照</Text></Pressable>}
-      <Pressable accessibilityRole="button" disabled={disabled} style={[styles.action, disabled && styles.disabled]} onPress={onPickFile}><Text style={styles.actionText}>选择文件</Text></Pressable>
+      <Pressable accessibilityRole="button" disabled={disabled} style={[styles.action, disabled && styles.disabled]} onPress={()=>setFileSourceOpen(true)}><Text style={styles.actionText}>文件</Text></Pressable>
     </View>
+    {fileSourceOpen && <View style={styles.sourceSheet}>
+      <Text style={styles.heading}>选择文件来源</Text>
+      <Text style={styles.description}>本机文件和组织资料分开管理，选择后仍会按当前空间权限核对。</Text>
+      <Pressable accessibilityRole="button" disabled={disabled} style={styles.action} onPress={()=>{setFileSourceOpen(false);onPickFile()}}><Text style={styles.actionText}>本机文件</Text></Pressable>
+      {onPickRemoteFile && <Pressable accessibilityRole="button" disabled={disabled} style={styles.action} onPress={()=>{setFileSourceOpen(false);onPickRemoteFile()}}><Text style={styles.actionText}>组织资料</Text></Pressable>}
+      <Pressable accessibilityRole="button" style={styles.action} onPress={()=>setFileSourceOpen(false)}><Text style={styles.actionText}>取消</Text></Pressable>
+    </View>}
   </View>
 }
 
@@ -31,5 +41,6 @@ const styles = StyleSheet.create({
   primaryText: { color: '#fff', fontSize: 14, fontWeight: '600', textAlign: 'center' },
   disabled: { opacity: 0.45 },
   recording: { gap: 10 },
+  sourceSheet: {gap:10,padding:14,borderRadius:14,backgroundColor:'#fff',borderWidth:1,borderColor:'#DFE3DF'},
   recordingText: { color: '#16695A', fontSize: 16, fontWeight: '700' },
 })
