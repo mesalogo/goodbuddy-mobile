@@ -1,0 +1,34 @@
+{
+  "kind": "goodbuddy-android-pilot-install-receipt",
+  "version": 1,
+  "startedAt": "2026-12-24T07:00:28.816674+00:00",
+  "device": {
+    "serial": "10ACCE0TDQ000Y3",
+    "package": "live.digiman.goodbuddy.mobile"
+  },
+  "apk": {
+    "path": "/Users/jiajia/Projects/goodbuddy-mobile/android/app/build/outputs/apk/release/app-release.apk",
+    "sha256": "b3e76a9e68eca8899c034e1961df47a703a0a4e8635b509f2a69422418e425b3"
+  },
+  "actions": [
+    "tap 继续安装 at 540,2229"
+  ],
+  "policy": {
+    "dataCleared": false,
+    "settingsChanged": false,
+    "securityBypass": false,
+    "automaticRetry": false
+  },
+  "installOutput": "Performing Streamed Install\nSuccess\n",
+  "installed": {
+    "versionCode": "6",
+    "versionName": "1.0.0",
+    "lastUpdateTime": "2026-12-24 15:00:40",
+    "sha256": "b3e76a9e68eca8899c034e1961df47a703a0a4e8635b509f2a69422418e425b3"
+  },
+  "hashMatch": true,
+  "coldStart": {
+    "goodbuddyVisible": true
+  },
+  "result": "pass"
+}
