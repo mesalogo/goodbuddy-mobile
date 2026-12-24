@@ -214,7 +214,7 @@ function CaptureDestination({ material, projectId, scopeName, canReceive, disabl
     </View>
     {scopeMismatch && <Text accessibilityLiveRegion="polite" style={styles.notice}>尚有此材料的原保存，请返回{saved.projectId === null ? '个人空间' : '原项目'}继续核对。</Text>}
     {!receipt && !scopeMismatch && <>
-      {!choosingNote && (!saved || saved.target === 'resource') && <CaptureButton label={saved ? '按原操作接续文件保存' : '保存到文件'} detail={'接收到' + scopeName + '的资料'} disabled={!writable} onPress={() => void run(async () => { await accept('resource'); if(active.current)setNotice('原文件已接收并核对。') })} primary/>}
+      {!choosingNote && (!saved || saved.target === 'resource') && <CaptureButton label={saved ? '按原操作继续上传' : '上传文件'} detail={'上传到' + scopeName} disabled={!writable} onPress={() => void run(async () => { await accept('resource'); if(active.current)setNotice('文件已上传并核对。') })} primary/>}
       {!choosingNote && !noteInProgress && (!saved || saved.target === 'note') && <CaptureButton label="记入魔法笔记" detail="保留原文件及笔记引用" disabled={!writable} onPress={() => void run(chooseNotes)}/>}
       {onUseForRequest && !saved && <CaptureButton label="用于本次请求" detail={preview?.kind === 'text' ? '仅加入当前请求，发送前可移除' : '当前仅支持可读取的文字材料'} disabled={blocked || preview?.kind !== 'text'} onPress={() => void run(useForRequest)}/>}
       {saved && <CaptureButton label="核对原文件接收结果" disabled={blocked} onPress={() => void run(() => recover())}/>}

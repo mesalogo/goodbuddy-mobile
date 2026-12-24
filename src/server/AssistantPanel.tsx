@@ -429,7 +429,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
       <Action label="历史会话" icon="☰" disabled={locked} onPress={() => open('history')}/>
       <View style={styles.headerTitle}>
         <Text style={styles.title} numberOfLines={1}>{detail?.title ?? (uncertain ? '待核对会话' : '新对话')}</Text>
-        <Text style={styles.caption} numberOfLines={1}>{scopeName} · 共享会话</Text>
+        <Text style={styles.caption} numberOfLines={1}>{scopeName}</Text>
       </View>
       {visibleAttention.length > 0 && <Action label={`需关注的任务 ${visibleAttention.length}`} icon={`任务 ${visibleAttention.length}`} disabled={locked} onPress={() => open('history')}/>}
       <Action label="会话操作" icon="…" disabled={locked} onPress={() => open('actions')}/>
@@ -477,7 +477,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
         <TextInput accessibilityLabel="向组织助手提问" multiline value={submitted && !submitted.continuation ? '' : draft.prompt} maxLength={8000} editable={!composingLocked} onChangeText={prompt => updateDraft({ ...draft, prompt })} placeholder={draft.asTask ? '描述需要委托的文稿任务' : '给组织助手发消息…'} placeholderTextColor="#69746E" style={styles.prompt}/>
         <View style={styles.composerTools}>
            <Action label="添加材料" icon="＋" disabled={composingLocked} onPress={() => open('attachments')}/>
-          <Pressable accessibilityRole="button" accessibilityLabel="选择模型" disabled={locked || !!running || !!uncertain} style={styles.modelChoice} onPress={() => open('models')}><Text style={styles.caption} numberOfLines={1}>{model ? modelName ?? '所选模型' : '自动选择'} ⌄</Text></Pressable>
+          <Pressable accessibilityRole="button" accessibilityLabel="选择模型" disabled={locked || !!running || !!uncertain} style={styles.modelChoice} onPress={() => open('models')}><Text style={styles.modelChoiceText} numberOfLines={1}>模型 · {model ? modelName ?? '所选模型' : '自动选择'}⌄</Text></Pressable>
           {running ? <Action label="取消当前请求" icon="■ 停止" disabled={locked || !!uncertain} onPress={() => void run(async () => { await client.cancelConversationRequest(detail!.id, running.requestId); await loadDetail(detail!.id) }, true)}/>
             : <Action label={draft.asTask ? '确认委托 Server 文稿任务' : '发送给组织助手'} icon={draft.asTask ? '委托 ↑' : '↑'} primary disabled={composingLocked || !draft.prompt.trim() || (draft.asTask && catalog?.canReceiveTaskArtifact === false)} onPress={() => void send()}/>}
         </View>
@@ -668,7 +668,8 @@ const styles = StyleSheet.create({
   input: { minHeight: 48, paddingHorizontal: 12, borderWidth: 1, borderColor: '#CCD4CE', borderRadius: 10, color: '#202522', fontSize: 16, backgroundColor: '#FFFFFF' },
   modeRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   composerTools: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  modelChoice: { flex: 1, minHeight: 48, justifyContent: 'center', paddingHorizontal: 6 },
+  modelChoice: { flex: 1, minHeight: 44, justifyContent: 'center', paddingHorizontal: 12, borderRadius: 12, backgroundColor: '#E2EEE8', borderWidth: 1, borderColor: '#BFD8CB' },
+  modelChoiceText: { color: '#16695A', fontSize: 14, fontWeight: '700' },
   attachmentSummary: { minHeight: 48, paddingHorizontal: 10, justifyContent: 'center' },
   notice: { fontSize: 14, lineHeight: 20, color: '#875A28' },
   action: { minHeight: 48, minWidth: 48, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 12, backgroundColor: '#E9ECE8', justifyContent: 'center', alignItems: 'center' },

@@ -118,12 +118,11 @@ export function ResourcePanel(props: ResourcePanelProps) {
 function ScopedResources({ projectId, scopeName, canReceive, disabled, onReceived, onSelectSource, drafts, draftKey }: ResourcePanelProps) {
   const [siteRows, setSiteRows] = useState<ServerResource[] | null>(null)
   const [officeRows, setOfficeRows] = useState<ServerOfficeDocument[] | null>(null)
-  const [officeChoices, setOfficeChoices] = useState<ServerOfficeDocument[] | null>(null)
   const [directoryError, setDirectoryError] = useState('')
   const [officeError, setOfficeError] = useState('')
   const [officeEnabled, setOfficeEnabled] = useState(true)
   const [query, setQuery] = useState('')
-  const [category, setCategory] = useState<'all'|'document'|'page'|'slide'|'sheet'|'image'|'site'|'meeting'|'note'>('all')
+  const [category, setCategory] = useState<'all'|'document'|'page'|'slide'|'sheet'|'image'|'site'|'meeting'>('all')
   const [site, setSite] = useState<SiteFile | null>(null)
   const [preview, setPreview] = useState<ServerResourcePreview | null>(null)
   const [image, setImage] = useState<File | null>(null)
@@ -192,7 +191,6 @@ function ScopedResources({ projectId, scopeName, canReceive, disabled, onReceive
   const loadOffice = async () => {
     setOfficeRows(null)
     setOfficeError('')
-    setOfficeChoices(null)
     try {
       const result = await client.officeDocuments(projectId)
       if (active.current) {
@@ -394,7 +392,7 @@ function ScopedResources({ projectId, scopeName, canReceive, disabled, onReceive
   const canEdit = !!detail && mayEditResourceVersion(detail, selection ?? null, preview)
   const source = detail && selection ? referenceResourceVersion(detail, selection) : null
   const needle = query.trim().toLocaleLowerCase()
-  const shown = (siteRows ?? []).filter(row => row.kind !== 'capability' && row.name.toLocaleLowerCase().includes(needle) && (category === 'all' || (category === 'note' ? /note|笔记/i.test(row.name) : category === 'image' ? /\.(png|jpe?g|gif|webp)$/i.test(row.name) : category === 'page' ? /\.pdf$/i.test(row.name) : category === 'slide' ? /\.(ppt|pptx)$/i.test(row.name) : category === 'sheet' ? /\.(xls|xlsx|csv)$/i.test(row.name) : category === 'site' ? /https?:|site|网页/i.test(row.name) : category === 'meeting' ? /meeting|会议|memo/i.test(row.name) : true)))
+  const shown = (siteRows ?? []).filter(row => row.kind !== 'capability' && row.name.toLocaleLowerCase().includes(needle) && (category === 'all' || (category === 'image' ? /\.(png|jpe?g|gif|webp)$/i.test(row.name) : category === 'page' ? /\.pdf$/i.test(row.name) : category === 'slide' ? /\.(ppt|pptx)$/i.test(row.name) : category === 'sheet' ? /\.(xls|xlsx|csv)$/i.test(row.name) : category === 'site' ? /https?:|site|网页/i.test(row.name) : category === 'meeting' ? /meeting|会议|memo/i.test(row.name) : true)))
   const shownOffice = (officeRows ?? []).filter(row => row.name.toLocaleLowerCase().includes(needle))
   const inDetail = !!site || !!office || draft !== null
   const directoryLoading = (siteRows === null && !directoryError) || (officeRows === null && !officeError)
@@ -435,18 +433,18 @@ function ScopedResources({ projectId, scopeName, canReceive, disabled, onReceive
 
     {!inDetail && <>
       {!upload && canReceive && (!pendingReceive || receiveInScope && !pendingCaptured) && <Action
-        label={pendingReceive ? '重新选择原文件' : '接收文件 · 最大 10 MiB'} primary disabled={blocked || !pendingLoaded} onPress={() => void pick()} />}
+         label={pendingReceive ? '重新选择原文件' : '上传文件'} primary disabled={blocked || !pendingLoaded} onPress={() => void pick()} />}
       {upload && <View style={styles.card}>
-        <Text style={styles.cardTitle}>接收至 {scopeName}</Text>
+        <Text style={styles.cardTitle}>上传到 {scopeName}</Text>
         <Text style={styles.fileName}>{upload.filename}</Text>
-        <Text style={styles.muted}>{formatSize(upload.bytes.length)} · 原文件将保存至 Server</Text>
+        <Text style={styles.muted}>{formatSize(upload.bytes.length)} · 文件将保存到当前空间</Text>
         <TechnicalDetails key={upload.operationId}><Text selectable style={styles.technicalText}>SHA-256 {upload.sha256}</Text></TechnicalDetails>
-        <Action label={pendingReceive ? '按原操作身份接续接收' : '确认接收到 Server'} primary disabled={blocked || !canReceive || !pendingLoaded} onPress={() => void receive()} />
+        <Action label={pendingReceive ? '按原操作身份继续上传' : '上传文件'} primary disabled={blocked || !canReceive || !pendingLoaded} onPress={() => void receive()} />
         <Action label="取消选择" disabled={blocked} onPress={() => setUpload(null)} />
       </View>}
       <TextInput accessibilityLabel="搜索资料" value={query} onChangeText={setQuery} placeholder="搜索文件或文稿名称" placeholderTextColor="#697987" style={styles.input} returnKeyType="search" />
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.categoryRow}>
-        {([['all','全部'],['document','文档'],['page','页面'],['slide','幻灯片'],['sheet','电子表格'],['image','图像'],['site','站点'],['meeting','会议'],['note','笔记']] as const).map(([id,label])=><Action key={id} label={label} disabled={blocked} primary={category===id} onPress={()=>setCategory(id)}/>) }
+        {([['all','全部'],['document','文档'],['page','页面'],['slide','幻灯片'],['sheet','电子表格'],['image','图像'],['site','站点'],['meeting','会议']] as const).map(([id,label])=><Action key={id} label={label} disabled={blocked} primary={category===id} onPress={()=>setCategory(id)}/>) }
       </ScrollView>
       {!!directoryError && <Text style={styles.warning}>文件目录读取失败：{directoryError}</Text>}
       {shown.length > 0 && <Text style={styles.sectionLabel}>文件 · {shown.length}</Text>}
@@ -458,23 +456,11 @@ function ScopedResources({ projectId, scopeName, canReceive, disabled, onReceive
         subtitle={`Office · 版本 ${document.revision} · ${formatSize(document.size)}`} disabled={blocked || !!upload} onPress={() => void run(() => readOffice(document))} />)}
       {!directoryLoading && !shown.length && !shownOffice.length && !directoryError && !officeError && <View style={styles.empty}>
         <Text style={styles.cardTitle}>{needle ? '没有匹配的资料' : '此空间暂无可访问资料'}</Text>
-        <Text style={styles.muted}>{needle ? '试试其他名称。' : canReceive ? '可以接收一份文件，或由 Desktop 添加资料。' : '可向项目负责人申请接收资料或授权。'}</Text>
+        <Text style={styles.muted}>{needle ? '试试其他名称。' : canReceive ? '可以上传文件，或由 Desktop 添加资料。' : '可向项目负责人申请上传资料或申请授权。'}</Text>
       </View>}
       {directoryLoading && !busy && <Text style={styles.muted}>正在读取授权目录…</Text>}
       {!officeEnabled && <Text style={styles.muted}>Server 尚未启用 Office 主存。</Text>}
-      {projectId && canReceive && officeRows && officeEnabled && <>
-        <Action label={officeChoices ? '取消选择 Office 文稿' : '加入本人 Office 文稿'} disabled={blocked || !!upload} onPress={() => {
-          if (officeChoices) { setOfficeChoices(null); return }
-          void run(async () => {
-            const result = await client.officeDocuments(null)
-            if (active.current) setOfficeChoices(result.documents.filter(row => row.permissions.manage && row.owner?.kind === 'member' && !officeRows.some(existing => existing.id === row.id)))
-          })
-        }} />
-        {officeChoices?.length === 0 && <Text style={styles.muted}>暂无可加入的本人 Office 文稿。</Text>}
-        {officeChoices?.map(document => <FileRow key={document.id} name={document.name} type="Office" subtitle="点击确认加入此项目" disabled={blocked} onPress={() => Alert.alert('加入项目', `将「${document.name}」关联到 ${scopeName}，原文稿保持在 Office 主存。`, [
-          { text: '取消', style: 'cancel' }, { text: '确认加入', onPress: () => void run(async () => { await client.attachOfficeDocument(projectId, document.id); await loadOffice() }) }
-        ])} />)}
-      </>}
+
     </>}
 
     {site && <View style={styles.card}>
@@ -548,7 +534,7 @@ function ScopedResources({ projectId, scopeName, canReceive, disabled, onReceive
         <Text selectable style={styles.bodyText}>{officePreview.text || '（无可提取文本）'}</Text>
         {officePreview.truncated && <Text style={styles.muted}>预览已截断，请获取原文稿查看完整内容。</Text>}
       </View>}
-      {projectId && canReceive && <Action label="解除项目文稿关联" disabled={blocked} onPress={() => Alert.alert('解除项目关联', '原文稿继续保留在 Server Office 主存。', [
+       {projectId && canReceive && <Action label="从当前项目移除关联" disabled={blocked} onPress={() => Alert.alert('从项目移除关联', '只移除当前项目的关联，原 Office 文稿仍保留在 Office 主存。', [
         { text: '取消', style: 'cancel' }, { text: '解除关联', onPress: () => void run(async () => { await client.detachOfficeDocument(projectId, office.id); closeFile(); await loadOffice() }) }
       ])} />}
       <TechnicalDetails key={office.id + ':' + office.revision}>
