@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import * as Crypto from 'expo-crypto'
 import * as DocumentPicker from 'expo-document-picker'
 import { File } from 'expo-file-system'
-import { BackHandler, Keyboard, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
+import { BackHandler, Clipboard, Keyboard, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import { nativeMaterialFiles } from '../probe/native-material-files'
 import { safeFileName } from '../probe/local-materials'
 import { MarkdownAnswer } from '../probe/MarkdownAnswer'
@@ -364,6 +364,10 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
     const list = await client.notes(projectId)
     if (active.current) { setCapture(source); setNoteRows(list); open('capture') }
   })
+  const copyText = async (value: string, success: string) => {
+    try { await Clipboard.setString(value); if (active.current) setMessage(success) }
+    catch { if (active.current) setMessage('复制失败，请手动选择文字复制。') }
+  }
   const captureTo = (row: ServerNote) => run(async () => {
     if (!capture || capture.conversationId !== detail?.id) return
     if (await client.pendingNote()) throw new Error('请先在魔法笔记核对原保存。')
@@ -430,7 +434,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
         <Text style={styles.caption}>提问、阅读资料、整理思路。输入消息即可开始。</Text>
       </View>}
       {detail?.turns.map(turn => <View key={turn.requestId} style={styles.turn}>
-        <ConversationTurn turn={turn} catalog={catalog} disabled={locked} onCapture={part => void chooseCapture({ conversationId: detail.id, requestId: turn.requestId, part })}/>
+        <ConversationTurn turn={turn} catalog={catalog} disabled={locked} onCapture={part => void chooseCapture({ conversationId: detail.id, requestId: turn.requestId, part })} onEditPrompt={prompt => { updateDraft({ ...draft, prompt, asTask: false, taskTitle: '' }); setSheet(null); setMessage('已将提示放入输入框，可修改后重新发送。') }} onCopy={copyText}/>
         {detail.tasks?.filter(task => task.requestId === turn.requestId).map(taskCard)}
       </View>)}
       {detail?.tasks?.filter(task => !detail.turns.some(turn => turn.requestId === task.requestId)).map(taskCard)}
@@ -539,13 +543,17 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
   </View></TaskReplyDraftContext.Provider>
 }
 
-function ConversationTurn({ turn, catalog, disabled, onCapture }: { turn: ServerConversationDetail['turns'][number]; catalog: ServerAssistantCatalog | null; disabled: boolean; onCapture: (part: 'prompt' | 'answer') => void }) {
+function ConversationTurn({ turn, catalog, disabled, onCapture, onEditPrompt, onCopy }: { turn: ServerConversationDetail['turns'][number]; catalog: ServerAssistantCatalog | null; disabled: boolean; onCapture: (part: 'prompt' | 'answer') => void; onEditPrompt: (prompt: string) => void; onCopy: (value: string, success: string) => Promise<void> }) {
   const result = turn.result
   const hasRefs = !!(turn.materials?.length || turn.selectedNotes?.length || turn.selectedSources?.length)
   return <>
     <View style={styles.userBubble}>
       <Text selectable style={styles.body}>{turn.prompt}</Text>
       {hasRefs && <Text style={styles.caption}>{[turn.selectedSources?.length ? `${turn.selectedSources.length} 份资料` : '', turn.selectedNotes?.length ? `${turn.selectedNotes.length} 条笔记` : '', turn.materials?.length ? turn.materials.map(ref => ref.name).join('、') : ''].filter(Boolean).join(' · ')}</Text>}
+      <View style={styles.messageActions}>
+        <Action label="修改提示" icon="编辑" disabled={disabled || turn.state === 'running'} onPress={() => onEditPrompt(turn.prompt)}/>
+        <Action label="复制提示" icon="复制" disabled={disabled} onPress={() => void onCopy(turn.prompt, '提示已复制。')}/>
+      </View>
     </View>
     <View style={styles.answer}>
       <Text style={styles.assistantLabel}>GoodBuddy</Text>
@@ -554,6 +562,10 @@ function ConversationTurn({ turn, catalog, disabled, onCapture }: { turn: Server
       {!!turn.error && <Text selectable style={styles.notice}>{turn.error}</Text>}
       {result && <>
         <MarkdownAnswer source={result.answer} complete={turn.state === 'completed'}/>
+        <View style={styles.messageActions}>
+          <Action label="复制回答" icon="复制" disabled={disabled} onPress={() => void onCopy(result.answer, '回答已复制。')}/>
+          <Action label="保存回答到笔记" icon="存笔记" disabled={disabled} onPress={() => onCapture('answer')}/>
+        </View>
         {result.sources.length > 0 && <View style={styles.sourceList}>
           <Text style={styles.assistantLabel}>来源</Text>
           {result.sources.map(source => <Text key={source.id + source.versionId} selectable style={styles.caption}>{source.name} · {source.filename}</Text>)}
@@ -566,7 +578,6 @@ function ConversationTurn({ turn, catalog, disabled, onCapture }: { turn: Server
       <Disclosure label="消息操作与详情">
         <View style={styles.messageActions}>
           <Action label="保存提问到笔记" icon="存提问" disabled={disabled} onPress={() => onCapture('prompt')}/>
-          {result && <Action label="保存回答到笔记" icon="存回答" disabled={disabled} onPress={() => onCapture('answer')}/>}
         </View>
         <Text selectable style={styles.caption}>请求 ID · {turn.requestId}</Text>
         {result && <Text selectable style={styles.caption}>模型 · {result.model}{'\n'}Gateway 请求 · {result.requestIds.join('、')}</Text>}
