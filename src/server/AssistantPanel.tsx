@@ -408,7 +408,7 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
         <Text style={styles.caption} numberOfLines={1}>{scopeName} · 共享会话</Text>
       </View>
       {visibleAttention.length > 0 && <Action label={`需关注的任务 ${visibleAttention.length}`} icon={`任务 ${visibleAttention.length}`} disabled={locked} onPress={() => open('history')}/>}
-      <Action label="新建共享会话" icon="＋" disabled={locked || !!uncertain} onPress={newChat}/>
+      <Action label="新建共享会话" icon="＋ 新对话" disabled={locked || !!uncertain} onPress={newChat}/>
       <Action label="会话操作" icon="…" disabled={locked} onPress={() => open('actions')}/>
     </View>
 
