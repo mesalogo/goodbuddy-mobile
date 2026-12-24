@@ -148,7 +148,10 @@ def main() -> int:
     seen_installer = False
     while install.poll() is None and time.monotonic() < deadline:
         xml, package = dump_ui(args.adb, args.serial)
-        if package in {"com.android.packageinstaller", "com.android.permissioncontroller"}:
+        # Some vivo PackageInstaller builds omit the package on the hierarchy
+        # root. The explicit installer labels are still a safe discriminator.
+        is_installer = package in {"com.android.packageinstaller", "com.android.permissioncontroller"} or bool(find_label(xml, CONTINUE_LABELS))
+        if is_installer:
             seen_installer = True
             approval = find_label(xml, APPROVAL_LABELS)
             if approval:
