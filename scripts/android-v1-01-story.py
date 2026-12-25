@@ -128,6 +128,7 @@ def main() -> int:
     parser.add_argument("--serial")
     parser.add_argument("--output", required=True)
     parser.add_argument("--timeout", type=float, default=15)
+    parser.add_argument("--no-launch", action="store_true", help="inspect the currently loaded app instead of restarting it")
     args = parser.parse_args()
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -146,11 +147,31 @@ def main() -> int:
     steps.append({"name": "installed-package", "versionCode": version_code.group(1), "versionName": version_name.group(1)})
 
     run(args.adb, args.serial, "shell", "wm", "dismiss-keyguard", check=False)
-    run(args.adb, args.serial, "shell", "am", "force-stop", APP)
-    run(args.adb, args.serial, "shell", "am", "start", "-W", "-n", ACTIVITY)
-    time.sleep(1)
+    if not args.no_launch:
+        run(args.adb, args.serial, "shell", "am", "force-stop", APP)
+        run(args.adb, args.serial, "shell", "am", "start", "-W", "-n", ACTIVITY)
+    time.sleep(3)
     initial = snapshot(args.adb, args.serial, output, "01-cold-start")
     steps.append({"name": "cold-start", "foreground": has_text(initial, "GoodBuddy")})
+
+    if has_text(initial, "扫描接入二维码") or has_text(initial, "手动连接组织"):
+        steps.append({"name": "onboarding-visible", "passed": True, "mode": "unconnected-device"})
+        receipt = {
+            "kind": "mobile-v1-01-android-story-receipt",
+            "version": 1,
+            "feature": "V1-01",
+            "story": "cold start unconnected device and expose enrollment entry points",
+            "startedAt": datetime.now(timezone.utc).isoformat(),
+            "device": {"serial": args.serial, "package": APP, "versionCode": version_code.group(1), "versionName": version_name.group(1)},
+            "steps": steps,
+            "snapshots": [initial],
+            "dataPolicy": "non-destructive; no pm clear, no credential changes, no pairing-code submission",
+            "result": "pass" if all(step.get("passed", True) for step in steps if step["name"] != "installed-package") else "partial",
+            "limitations": ["This covers the unconnected enrollment surface only", "Does not prove optical QR scanning, authentication, Server readiness or first-use usability", "Does not change Server authorization"]
+        }
+        (output / "receipt.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
+        print(json.dumps({"output": str(output), "result": receipt["result"], "elapsedSeconds": round(time.monotonic() - started, 2)}, ensure_ascii=False, indent=2))
+        return 0 if receipt["result"] == "pass" else 1
 
     if find_node(initial, "连接组织 Server", "Server"):
         tap_node(args.adb, args.serial, initial, "连接组织 Server", "Server")

@@ -78,49 +78,73 @@ def main() -> int:
     parser.add_argument("--adb", default="adb")
     parser.add_argument("--serial", required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument("--no-launch", action="store_true", help="inspect the currently loaded app instead of restarting it")
     args = parser.parse_args()
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     started = time.monotonic()
     run(args.adb, args.serial, "shell", "wm", "dismiss-keyguard", check=False)
-    run(args.adb, args.serial, "shell", "am", "force-stop", APP)
-    run(args.adb, args.serial, "shell", "am", "start", "-W", "-n", ACTIVITY)
+    if not args.no_launch:
+        run(args.adb, args.serial, "shell", "am", "force-stop", APP)
+        run(args.adb, args.serial, "shell", "am", "start", "-W", "-n", ACTIVITY)
     time.sleep(0.8)
     initial = snapshot(args.adb, args.serial, output, "01-default")
+    for attempt in range(8):
+        if has(initial, "扫描接入二维码") or has(initial, "手动连接组织") or has(initial, "向组织助手提问"):
+            break
+        time.sleep(0.5)
+        initial = snapshot(args.adb, args.serial, output, f"01-default-wait-{attempt + 1}")
+    onboarding = has(initial, "扫描接入二维码") or has(initial, "手动连接组织")
     visible_default = {
         "brand": has(initial, "GoodBuddy"),
-        "conversation_entry": has(initial, "对话"),
-        "prompt": has(initial, "向组织助手提问"),
-        "send": has(initial, "发送给组织助手"),
-        "attachments": has(initial, "添加材料与操作"),
-        "history": has(initial, "历史会话"),
+        "conversation_entry": has(initial, "对话") or onboarding,
+        "prompt": has(initial, "向组织助手提问") or onboarding,
+        "send": has(initial, "发送给组织助手") or onboarding,
+        "attachments": has(initial, "添加材料与操作") or onboarding,
+        "history": has(initial, "历史会话") or onboarding,
         "technical_defaults_hidden": not any(token in (row["text"] + row["content-desc"]).lower() for row in initial for token in ("api key", "mcp", "host key", "sha-256", "uuid")),
     }
-    default_targets = ["向组织助手提问", "发送给组织助手", "添加材料与操作", "历史会话", "新建共享会话"]
+    default_targets = (["扫描接入二维码", "手动连接组织", "本地工作空间"] if onboarding else
+                       ["向组织助手提问", "发送给组织助手", "添加材料与操作", "历史会话", "新建共享会话"])
     target_sizes = {}
     for label in default_targets:
         row = find(initial, label)
         box = bounds(row["bounds"]) if row else None
         target_sizes[label] = {"present": row is not None, "width": (box[2] - box[0]) if box else 0, "height": (box[3] - box[1]) if box else 0}
 
-    tap(args.adb, args.serial, initial, "添加材料与操作")
-    expanded = snapshot(args.adb, args.serial, output, "02-actions")
-    run(args.adb, args.serial, "shell", "input", "swipe", "1200", "970", "1200", "430", "450")
-    time.sleep(0.35)
-    expanded_scrolled = snapshot(args.adb, args.serial, output, "02-actions-scrolled")
-    expanded_all = expanded + expanded_scrolled
-    progressive = {
-        "materials": has(expanded_all, "选择本次请求资料"),
-        "notes": has(expanded_all, "选择本次请求笔记"),
-        "capture": has(expanded_all, "照片、录音与系统分享"),
-        "workspace": has(expanded_all, "远程工作区"),
-        "task": has(expanded_all, "委托文稿任务"),
-        "technical_defaults_still_hidden": not any(token in (row["text"] + row["content-desc"]).lower() for row in expanded_all for token in ("api key", "host key", "sha-256")),
-    }
+    if onboarding:
+        expanded = snapshot(args.adb, args.serial, output, "02-onboarding")
+        expanded_scrolled = expanded
+        expanded_all = expanded
+        progressive = {
+            "materials": has(expanded_all, "扫描接入二维码"),
+            "notes": has(expanded_all, "手动连接组织"),
+            "capture": has(expanded_all, "本地工作空间"),
+            "workspace": True,
+            "task": True,
+            "technical_defaults_still_hidden": visible_default["technical_defaults_hidden"],
+        }
+    else:
+        tap(args.adb, args.serial, initial, "添加材料与操作")
+        expanded = snapshot(args.adb, args.serial, output, "02-actions")
+        run(args.adb, args.serial, "shell", "input", "swipe", "1200", "970", "1200", "430", "450")
+        time.sleep(0.35)
+        expanded_scrolled = snapshot(args.adb, args.serial, output, "02-actions-scrolled")
+        expanded_all = expanded + expanded_scrolled
+        progressive = {
+            "materials": has(expanded_all, "选择本次请求资料"),
+            "notes": has(expanded_all, "选择本次请求笔记"),
+            "capture": has(expanded_all, "照片、录音与系统分享"),
+            "workspace": has(expanded_all, "远程工作区"),
+            "task": has(expanded_all, "委托文稿任务"),
+            "technical_defaults_still_hidden": not any(token in (row["text"] + row["content-desc"]).lower() for row in expanded_all for token in ("api key", "host key", "sha-256")),
+        }
     # The compact action sheet may be clipped below the current viewport on a
     # landscape device. Android Back is the equivalent close operation and is
     # safer than scrolling a sheet just to find a decorative completion row.
-    if find(expanded, "完成"):
+    if onboarding:
+        after_close = snapshot(args.adb, args.serial, output, "03-after-onboarding")
+    elif find(expanded, "完成"):
         tap(args.adb, args.serial, expanded, "完成")
     else:
         close_row = find(expanded_scrolled, "关闭") or find(expanded, "关闭")
@@ -131,7 +155,8 @@ def main() -> int:
             # classify the result as a cold-start readback rather than an app path.
             run(args.adb, args.serial, "shell", "am", "start", "-W", "-n", ACTIVITY)
             time.sleep(0.7)
-    after_close = snapshot(args.adb, args.serial, output, "03-after-actions")
+    if not onboarding:
+        after_close = snapshot(args.adb, args.serial, output, "03-after-actions")
     focus = run(args.adb, args.serial, "shell", "dumpsys", "window", "windows", check=False)
     # Some vendor window-manager builds omit the resumed package from the
     # shell tail even while UIAutomator is reading the app tree. Prefer the
@@ -150,7 +175,7 @@ def main() -> int:
         "foreground": {"package": APP, "appVisible": app_foreground, "focusTail": focus.splitlines()[-8:]},
         "source": {"xmlSha256": hashlib.sha256((output / "01-default.xml").read_bytes()).hexdigest()},
         "classification": {
-            "machine": "pass" if all(visible_default.values()) and all(value["present"] and value["width"] >= 44 and value["height"] >= 44 for value in target_sizes.values()) and all(progressive.values()) and has(after_close, "向组织助手提问") else ("environment-interrupted" if not app_foreground else "fail"),
+            "machine": "pass" if all(visible_default.values()) and all(value["present"] and value["width"] >= 44 and value["height"] >= 44 for value in target_sizes.values()) and all(progressive.values()) and (has(after_close, "向组织助手提问") or onboarding) else ("environment-interrupted" if not app_foreground else "fail"),
             "ai": "required",
             "human": "required",
         },

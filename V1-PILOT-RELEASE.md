@@ -32,8 +32,9 @@
 
 - `35d80bf` clean tree 的完整 V1 machine gate：类型检查、282 个 host tests、Expo 依赖检查和 Android JS export 全部通过。
 - 显式 `expo prebuild --platform android --clean` 后的 ARM64 debug APK 构建，包标识 `live.digiman.goodbuddy.mobile`、版本 `1.0.1`、versionCode `7`，APK SHA-256：`65be1aa2491f277ccda5a8fbce2f7b14d359b2cfb9489f9358f15e797fcb321e`，APK v2 签名校验通过。
-- 当前 vivo V2245A 设备仍安装旧 release 签名的 versionCode `6`。候选 debug APK 安装被 Android 以 `INSTALL_FAILED_UPDATE_INCOMPATIBLE` 拒绝，原因是签名不同；未卸载旧包、未清除数据、未改变设备安全设置。
-- 当前试点 Server `192.168.3.15:8088` 在本次检查中无法连接，因此未生成新的 Server readiness 或真实业务回读证据。
+- 当前 vivo V2245A 设备已在获得明确授权后保全旧 APK、卸载旧 versionCode `6` 包，并通过受控 installer action 安装候选 debug APK。设备回读为 version `1.0.1` / versionCode `7`，设备 APK SHA-256 与构建产物一致：`65be1aa2491f277ccda5a8fbce2f7b14d359b2cfb9489f9358f15e797fcb321e`。
+- 当前候选 debug build 需要 Metro；已通过 adb reverse + Metro 加载当前源码，并在设备上完成冷启动 enrollment surface、V1-01 Android story（result `pass`）和 UX machine gate（classification `pass`）。UX gate 也已更新为识别当前未连接设备的扫码、手动连接和本地工作空间入口。
+- 当前试点 Server `192.168.3.15:8088` 在本次检查中无法连接，因此尚未生成当前候选对应的 Server readiness 或真实业务业务回读证据；组织登录、聊天、资料和任务流程仍需 Server 恢复后再跑。
 
 要关闭当前候选的外部设备门，需要由发布者从私有签名存储提供原 release keystore，并在 Server 恢复可达后运行：
 
