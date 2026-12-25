@@ -7,8 +7,7 @@ import { nativeServerConnection as client } from './native-connection'
 import { AssistantPanel, type ChatDraftState } from './AssistantPanel'
 import { ResourcePanel, type ResourceDraft } from './ResourcePanel'
 import { NotePanel } from './NotePanel'
-import { CapturedMaterialPanel, type CapturedMaterial } from './CapturedMaterialPanel'
-import { parseMobilePairing, ServerConnectionError, type ServerReadiness, type ServerProject, type ServerResource, type SelectedServerSource, type ServerConversation } from './connection'
+import { parseMobilePairing, ServerConnectionError, type ServerReadiness, type ServerProject, type ServerResource, type SelectedServerSource, type ServerConversation, type CurrentRequestMaterial } from './connection'
 
 const readinessLabels = { ready: '成员身份已确认', pending: '等待管理员批准', disabled: '设备已停用', rejected: '设备申请已拒绝' }
 const tabs: Array<['chat'|'files', string]> = [ ['chat', '工作'], ['files', '资料库'] ]
@@ -21,7 +20,7 @@ function Button({label, onPress, disabled, primary, selected}: {label:string;onP
   </Pressable>
 }
 
-export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocalFile,onOpenLocalWorkspace,hidden=false}: {captured?:CapturedMaterial|null;onCapturedDone?:()=>void;onTakePhoto?:()=>void;onPickLocalFile?:()=>void;onOpenLocalWorkspace?:()=>void;hidden?:boolean} = {}) {
+export function ConnectionPanel({onTakePhoto,onPickLocalFile,localMaterials,onUseLocalMaterial,onUploadLocalMaterial,onOpenLocalWorkspace,hidden=false}: {onTakePhoto?:()=>void;onPickLocalFile?:()=>void;localMaterials?:Array<{id:string;name:string;mimeType:string;size:number;state:string}>;onUseLocalMaterial?:(id:string)=>Promise<CurrentRequestMaterial|null>;onUploadLocalMaterial?:(id:string,projectId:string|null)=>Promise<void>;onOpenLocalWorkspace?:()=>void;hidden?:boolean} = {}) {
   const [endpoint, setEndpoint] = useState('')
   const [username, setUsername] = useState('')
   const [secret, setSecret] = useState('')
@@ -43,10 +42,7 @@ export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocal
   const [pinnedConversationIds] = useState<string[]>([])
   const [panel, setPanel] = useState<'space'|'account'|null>(null)
   const [requestedConversationId, setRequestedConversationId] = useState<string|null>(null)
-  const [requestedCapturedOperationId,setRequestedCapturedOperationId] = useState<string|null>(null)
   const [requestedSource,setRequestedSource] = useState<(SelectedServerSource & {name:string;filename:string})|null>(null)
-  const [captureDestination, setCaptureDestination] = useState(true)
-  const [captureBusy, setCaptureBusy] = useState(false)
   const noteDrafts = useRef(new Map<string, {noteId:string | null; title:string; text:string}>())
   const chatDrafts = useRef(new Map<string,ChatDraftState>())
   const resourceDrafts = useRef(new Map<string,ResourceDraft>())
@@ -91,8 +87,6 @@ export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocal
     })
     return () => { mounted.current = false }
   }, [])
-
-  useEffect(() => { if (captured) setCaptureDestination(true) }, [captured?.operationId])
 
   const run = async (register: boolean) => {
     if (inFlight.current) return
@@ -154,7 +148,7 @@ export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocal
     try{
       await client.setPreferredProject(project?.id??null)
       if(!mounted.current)return
-       setScope(project);setResources([]);setRequestedConversationId(null);setRequestedCapturedOperationId(null);setRequestedSource(null);setDirectoryMessage('');setRefreshNotice('');setPanel(null);setTab('chat')
+       setScope(project);setResources([]);setRequestedConversationId(null);setRequestedSource(null);setDirectoryMessage('');setRefreshNotice('');setPanel(null);setTab('chat')
     }catch(error){if(mounted.current)setDirectoryMessage(errorMessage(error))}
     finally{inFlight.current=false;if(mounted.current)setBusy(false)}
   }
@@ -261,7 +255,8 @@ export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocal
   const canReceive = !scope || scope.ownerId === readiness.member.id
   const pullRefresh = () => tab === 'files' ? loadDirectory('files', scope) : loadWork()
   const scrollPage = (content:ReactNode) => <ScrollView style={styles.screen} contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled" refreshControl={<RefreshControl refreshing={busy} onRefresh={()=>void pullRefresh()} />}>{content}</ScrollView>
-  const showCapture = !!captured&&captureDestination&&!panel
+  // Local captures stay in the mobile personal space. They do not open a
+  // separate save-destination page; project upload is a later explicit action.
   const workRows = [...serverConversations].sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))
   const pinnedRows = workRows.filter(row=>pinnedConversationIds.includes(row.id))
   const recentRows = workRows.filter(row=>!pinnedConversationIds.includes(row.id)).slice(0,8)
@@ -277,17 +272,17 @@ export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocal
   return <View style={styles.screen}>
     <View style={styles.header}>
        <View style={styles.brandBlock}><View style={styles.headerMark}><Text style={styles.headerMarkText}>G</Text></View><Text style={styles.headerBrand}>GoodBuddy</Text></View>
-       <Pressable accessibilityRole="button" accessibilityLabel="切换工作空间" disabled={busy||captureBusy} style={styles.scopeButton} onPress={()=>setPanel('space')}><Text numberOfLines={1} style={styles.scopeButtonText}>{scopeName}</Text><Text style={styles.scopeChevron}>⌄</Text></Pressable>
-       <Pressable accessibilityRole="button" accessibilityLabel="账号与组织" disabled={busy||captureBusy} style={styles.avatar} onPress={()=>setPanel('account')}><Text style={styles.avatarText}>{(readiness.member.displayName||readiness.member.username).slice(0,1)}</Text></Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel="切换工作空间" disabled={busy} style={styles.scopeButton} onPress={()=>setPanel('space')}><Text numberOfLines={1} style={styles.scopeButtonText}>{scopeName}</Text><Text style={styles.scopeChevron}>⌄</Text></Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel="账号与组织" disabled={busy} style={styles.avatar} onPress={()=>setPanel('account')}><Text style={styles.avatarText}>{(readiness.member.displayName||readiness.member.username).slice(0,1)}</Text></Pressable>
     </View>
     <View style={[styles.body,wide&&styles.wide]}>
       <View style={[styles.tabs,wide&&styles.rail]} accessibilityRole="tablist">
-         {tabs.map(([id,label])=><Pressable key={id} accessibilityRole="tab" accessibilityLabel={label} accessibilityState={{selected:!panel&&!showCapture&&tab===id,disabled:busy||captureBusy}} disabled={busy||captureBusy} onPress={()=>{setCaptureDestination(false);openTab(id)}} style={[styles.tab,!panel&&!showCapture&&tab===id&&styles.activeTab]}><Text style={[styles.tabText,!panel&&!showCapture&&tab===id&&styles.activeText]}>{id==='chat'?'▦ ':'▤ '}{label}</Text></Pressable>)}
+          {tabs.map(([id,label])=><Pressable key={id} accessibilityRole="tab" accessibilityLabel={label} accessibilityState={{selected:!panel&&tab===id,disabled:busy}} disabled={busy} onPress={()=>openTab(id)} style={[styles.tab,!panel&&tab===id&&styles.activeTab]}><Text style={[styles.tabText,!panel&&tab===id&&styles.activeText]}>{id==='chat'?'▦ ':'▤ '}{label}</Text></Pressable>)}
       </View>
       <View style={styles.content}>
         {tab==='chat'&&wide&&workTree}
-         <View style={[styles.content,(panel||showCapture||tab!=='chat')&&styles.hidden]}>
-          <AssistantPanel key={draftKey} projectId={projectId} scopeName={scopeName} disabled={busy} captured={captured} onCapturedDone={onCapturedDone} canReceive={canReceive} onTakePhoto={onTakePhoto} onPickLocalFile={onPickLocalFile} drafts={chatDrafts.current} draftKey={draftKey} visible={!hidden&&!panel&&!showCapture&&tab==='chat'} requestedConversationId={requestedConversationId} onRequestedConversationHandled={()=>setRequestedConversationId(null)} requestedCapturedOperationId={requestedCapturedOperationId} onRequestedCapturedHandled={()=>setRequestedCapturedOperationId(null)} requestedSource={requestedSource} onRequestedSourceHandled={()=>setRequestedSource(null)}/>
+         <View style={[styles.content,(panel||tab!=='chat')&&styles.hidden]}>
+          <AssistantPanel key={draftKey} projectId={projectId} scopeName={scopeName} disabled={busy} canReceive={canReceive} onTakePhoto={onTakePhoto} onPickLocalFile={onPickLocalFile} localMaterials={localMaterials} onUseLocalMaterial={onUseLocalMaterial} onUploadLocalMaterial={onUploadLocalMaterial} drafts={chatDrafts.current} draftKey={draftKey} visible={!hidden&&!panel&&tab==='chat'} requestedConversationId={requestedConversationId} onRequestedConversationHandled={()=>setRequestedConversationId(null)} requestedSource={requestedSource} onRequestedSourceHandled={()=>setRequestedSource(null)}/>
         </View>
          {panel === 'space' ? scrollPage(<>
            <Text style={styles.heading}>选择工作空间</Text>
@@ -303,16 +298,11 @@ export function ConnectionPanel({captured,onCapturedDone,onTakePhoto,onPickLocal
            <Button label="本地工作空间与高级设置" disabled={busy} onPress={()=>onOpenLocalWorkspace?.()}/>
            <Button label="移除此设备接入信息" disabled={busy} onPress={removeConnection}/>
            <Button label="返回工作空间" primary onPress={()=>setPanel(null)}/>
-        </>) : showCapture&&captured ? scrollPage(<>
-          <Text style={styles.heading}>添加到工作空间</Text>
-          <CapturedMaterialPanel key={captured.operationId+':'+draftKey} material={captured} projectId={projectId} scopeName={scopeName} canReceive={canReceive} disabled={busy} onBusyChange={setCaptureBusy} onDone={()=>{onCapturedDone?.();setCaptureDestination(false);openTab('files')}} onUseForRequest={()=>{setCaptureDestination(false);setRequestedCapturedOperationId(captured.operationId);setTab('chat')}}/>
-          <Button label="稍后处理" disabled={busy||captureBusy} onPress={()=>setCaptureDestination(false)}/>
-        </>) : tab==='files' ? scrollPage(<>
+         </>) : tab==='files' ? scrollPage(<>
            {!!directoryMessage&&<Text accessibilityLiveRegion="polite" style={styles.muted}>{directoryMessage}</Text>}
-           <ResourcePanel key={draftKey} projectId={projectId} scopeName={scopeName} canReceive={canReceive} resources={resources} disabled={busy} onReceived={()=>void loadDirectory('files',scope)} drafts={resourceDrafts.current} draftKey={draftKey} onSelectSource={source=>{setRequestedSource(source);setTab('chat')}}/>
+           <ResourcePanel key={draftKey} projectId={projectId} scopeName={scopeName} canReceive={canReceive} resources={resources} disabled={busy} onReceived={()=>void loadDirectory('files',scope)} drafts={resourceDrafts.current} draftKey={draftKey} localMaterials={localMaterials} onSelectSource={source=>{setRequestedSource(source);setTab('chat')}}/>
            <NotePanel key={draftKey+':notes'} projectId={projectId} scopeName={scopeName} disabled={busy} drafts={noteDrafts.current} draftKey={draftKey} onOpenConversation={id=>{setRequestedConversationId(id);setTab('chat')}}/>
         </>) : null}
-         {!panel&&!showCapture&&captured&&tab!=='chat'&&<Button label="继续处理现场材料" disabled={busy} onPress={()=>setCaptureDestination(true)}/>}
       </View>
     </View>
   </View>

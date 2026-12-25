@@ -12,10 +12,10 @@
 npm run mobile:impact -- src/server/ConnectionPanel.tsx
 ```
 
-运行当前机器门：
+运行当前 release candidate 的完整 V1 机器门：
 
 ```sh
-npm run mobile:gate -- --output verification/runs/v1-01-initial
+npm run mobile:gate -- --output verification/runs/v1-release-candidate
 ```
 
 运行已部署 pilot 的外部回读门：
@@ -27,7 +27,9 @@ node scripts/mobile-validation.mjs external \
   --adb /opt/homebrew/share/android-commandlinetools/platform-tools/adb
 ```
 
-这个门复用正式 pilot 验证脚本，核对签名包、Server health/readiness 和已安装包版本，并生成独立 receipt。它不会把该结果提升为扫码光学验证或首次使用体验通过。
+这个门运行 git diff 检查、TypeScript、完整 host 测试、Expo 依赖检查和 Android JavaScript bundle export，并把当前 app version/versionCode 绑定到 receipt。它不会把该结果提升为签名 APK、原生模块、扫码光学验证、真实 Server、首次使用体验或真人验收通过。
+
+签名 APK 和真实设备仍需单独运行外部回读门：
 
 运行不破坏本地数据的实体/模拟器接续故事：
 

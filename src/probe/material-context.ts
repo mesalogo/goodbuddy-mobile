@@ -1,5 +1,5 @@
 import type { LocalMaterials,MaterialRow } from './local-materials.ts'
-import { isImageMime, verifiedImagePart, MAX_IMAGE_BYTES, MAX_IMAGE_COUNT, type UserContentPart } from '../model/image-input.ts'
+import { isModelImageMime, verifiedImagePart, MAX_IMAGE_BYTES, MAX_IMAGE_COUNT, type UserContentPart } from '../model/image-input.ts'
 
 export const MAX_CONTEXT_MATERIAL_BYTES=64000
 export const MAX_CONTEXT_MATERIAL_COUNT=8
@@ -7,13 +7,13 @@ export type MaterialReference=Pick<MaterialRow,'id'|'name'|'mimeType'|'size'|'sh
 export type MaterialContext={references:MaterialReference[];prompt:string|UserContentPart[]}
 export type RequestContext={remoteWorkspace?:import('./remote-workspace').RemoteReadReceipt;toolScope?:{name:'workspace_read_text';paths:string[]};compression?:{summaryId:string;coveredMessageCount:number};estimatedInputTokens?:number;configuredContextWindowTokens?:number;materials:MaterialReference[];origin:string;model:string;includeHistory:boolean;protocol?:import('../model/model-protocol.ts').SupportedTextProtocol;modelSelection?:{source:import('../model/model-selection.ts').ModelSource;profileId:string|null}}
 export function canIncludeMaterial(row:MaterialRow){
-  return row.state==='ready'&&row.size>0&&(row.mimeType.startsWith('text/')?row.size<=MAX_CONTEXT_MATERIAL_BYTES:isImageMime(row.mimeType)&&row.size<=MAX_IMAGE_BYTES)
+  return row.state==='ready'&&row.size>0&&(row.mimeType.startsWith('text/')?row.size<=MAX_CONTEXT_MATERIAL_BYTES:isModelImageMime(row.mimeType)&&row.size<=MAX_IMAGE_BYTES)
 }
 export function selectionWithinLimits(rows:readonly MaterialRow[]){
-  const images=rows.filter(row=>isImageMime(row.mimeType))
+  const images=rows.filter(row=>isModelImageMime(row.mimeType))
   return rows.length<=MAX_CONTEXT_MATERIAL_COUNT&&images.length<=MAX_IMAGE_COUNT&&
     images.reduce((sum,row)=>sum+row.size,0)<=MAX_IMAGE_BYTES&&
-    rows.filter(row=>!isImageMime(row.mimeType)).reduce((sum,row)=>sum+row.size,0)<=MAX_CONTEXT_MATERIAL_BYTES
+    rows.filter(row=>!isModelImageMime(row.mimeType)).reduce((sum,row)=>sum+row.size,0)<=MAX_CONTEXT_MATERIAL_BYTES
 }
 export const MATERIAL_LIMIT_NOTE='Select up to 8 files total, including at most 4 PNG/JPEG images (4 MiB combined) and 64000 text bytes.'
 
@@ -33,7 +33,7 @@ export async function prepareMaterialContext(input:{
     rows.push(row)
     if(!selectionWithinLimits(rows))throw new Error(MATERIAL_LIMIT_NOTE)
     references.push({id:row.id,name:row.name,mimeType:row.mimeType,size:row.size,sha256:row.sha256})
-    if(isImageMime(row.mimeType)){
+    if(isModelImageMime(row.mimeType)){
       images.push({type:'text',text:JSON.stringify({image_source:{id:row.id,name:row.name}})},verifiedImagePart(bytes,row.mimeType))
     }else{
       const content=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes)

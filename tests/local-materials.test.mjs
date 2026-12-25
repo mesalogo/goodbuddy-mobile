@@ -12,6 +12,8 @@ import { openLocalMaterials, MAX_LOCAL_FILE_BYTES, safeFileName } from '../src/p
 import { captureCameraMaterial } from '../src/probe/camera-material.ts'
 import { saveVoiceTranscription } from '../src/probe/voice-transcription.ts'
 import { openLocalMatters } from '../src/probe/local-matters.ts'
+import { canIncludeMaterial } from '../src/probe/material-context.ts'
+import { validateImageBytes, verifiedImagePart } from '../src/model/image-input.ts'
 
 async function fixture(fn){
   const dir=mkdtempSync(join(tmpdir(),'gb-materials-'))
@@ -312,6 +314,55 @@ test('failed deletion stops sharing and is recovered without deleting the source
   await f.reopen()
   assert.deepEqual(await f.materials.list('a'),[])
   assert.equal((await f.chat.conversations()).length,2)
+}))
+
+test('personal material library persists across conversations and reopen, verifies integrity and removes exact file',()=>fixture(async f=>{
+  const bytes=new TextEncoder().encode('Personal note')
+  const row=await f.materials.importPersonal('personal-note','Personal.txt','text/plain',bytes)
+  assert.equal(row.state,'ready'); assert.equal(row.sourceTurnId,null)
+  assert.deepEqual(await f.materials.list('a'),[])
+  assert.deepEqual(await f.materials.list('b'),[])
+  await f.reopen()
+  const listed=await f.materials.listPersonal()
+  assert.equal(listed.length,1)
+  assert.equal(listed[0].id,'personal-note'); assert.equal(listed[0].name,'Personal.txt'); assert.equal(listed[0].sourceTurnId,null)
+  assert.deepEqual((await f.materials.verifyPersonal('personal-note')).bytes,bytes)
+  await assert.rejects(f.materials.verifyPersonal('missing'))
+  writeFileSync(join(f.root,'personal-note','Personal.txt'),'tampered')
+  await assert.rejects(f.materials.verifyPersonal('personal-note'),/integrity/)
+  await f.materials.removePersonal('personal-note')
+  assert.equal(existsSync(join(f.root,'personal-note')),false)
+  assert.deepEqual(await f.materials.listPersonal(),[])
+}))
+
+test('failed personal write keeps pending cleanup recoverable instead of leaving an orphan file',()=>fixture(async f=>{
+  const write=f.files.write,remove=f.files.remove
+  f.files.write=async(...args)=>{await write(...args);throw new Error('simulated write failure')}
+  f.files.remove=async()=>{throw new Error('cleanup unavailable')}
+  await assert.rejects(f.materials.importPersonal('pending-personal','note.txt','text/plain',Uint8Array.of(1)),/Unable to save/)
+  assert.deepEqual(await f.materials.listPersonal(),[])
+  assert.equal(existsSync(join(f.root,'pending-personal','note.txt')),true)
+  f.files.write=write;f.files.remove=remove
+  await f.reopen()
+  assert.equal(existsSync(join(f.root,'pending-personal')),false)
+  assert.deepEqual(await f.materials.listPersonal(),[])
+}))
+
+test('WebP and other saved images are distinguished from current model image input; damaged WebP fails validation',()=>fixture(async f=>{
+  const payload=Uint8Array.of(1,2,3,4)
+  const webp=new Uint8Array(12+8+payload.length)
+  webp.set(Buffer.from('RIFF'),0); new DataView(webp.buffer).setUint32(4,webp.length-8,true)
+  webp.set(Buffer.from('WEBP'),8); webp.set(Buffer.from('VP8 '),12)
+  new DataView(webp.buffer).setUint32(16,payload.length,true); webp.set(payload,20)
+  const row=await f.materials.importPersonal('webp-photo','Photo.webp','image/webp',webp)
+  assert.deepEqual((await f.materials.verifyPersonal(row.id)).bytes,webp)
+  assert.equal(canIncludeMaterial(row),false)
+  assert.throws(()=>verifiedImagePart(webp,'image/webp'),/not supported/)
+  assert.throws(()=>validateImageBytes(webp.subarray(0,-1),'image/webp'))
+  const png=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC','base64'))
+  const pngRow=await f.materials.importPersonal('png-photo','Photo.png','image/png',png)
+  assert.equal(canIncludeMaterial(pngRow),true)
+  assert.equal(verifiedImagePart(png,'image/png').image_url.url.startsWith('data:image/png;base64,'),true)
 }))
 
 const response=()=>new Response('data: {"choices":[{"index":0,"delta":{"content":"fixture answer"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}})

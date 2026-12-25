@@ -33,6 +33,7 @@ type ResourcePanelProps = {
   onSelectSource?: (source: SourceSelection) => void
   drafts?: Map<string, ResourceDraft>
   draftKey?: string
+  localMaterials?: Array<{ id: string; name: string; mimeType: string; size: number; state: string }>
 }
 
 function formatSize(bytes: number) {
@@ -115,7 +116,7 @@ export function ResourcePanel(props: ResourcePanelProps) {
   return <ScopedResources key={props.projectId ?? 'personal'} {...props} />
 }
 
-function ScopedResources({ projectId, scopeName, canReceive, disabled, onReceived, onSelectSource, drafts, draftKey }: ResourcePanelProps) {
+function ScopedResources({ projectId, scopeName, canReceive, disabled, onReceived, onSelectSource, drafts, draftKey, localMaterials = [] }: ResourcePanelProps) {
   const [siteRows, setSiteRows] = useState<ServerResource[] | null>(null)
   const [officeRows, setOfficeRows] = useState<ServerOfficeDocument[] | null>(null)
   const [directoryError, setDirectoryError] = useState('')
@@ -399,6 +400,7 @@ function ScopedResources({ projectId, scopeName, canReceive, disabled, onReceive
   const pendingInScope = pending?.projectId === projectId
   const receiveInScope = pendingReceive?.projectId === projectId
   const dirty = draft !== null && draft.original !== draft.text
+  const localReady = projectId === null ? localMaterials.filter(row => row.state === 'ready') : []
 
   return <View style={styles.panel}>
     <View style={styles.headingRow}>
@@ -424,8 +426,8 @@ function ScopedResources({ projectId, scopeName, canReceive, disabled, onReceive
     {pendingReceive && <View style={styles.card}>
       <Text style={styles.cardTitle}>有一项文件接收待核对</Text>
       <Text style={styles.muted}>{receiveInScope ? pendingReceive.filename : '请返回原接收空间。'}</Text>
-      {pendingCaptured && <Text style={styles.muted}>请返回现场材料入口接续原保存去向。</Text>}
-      {receiveInScope && !pendingCaptured && <>
+      {pendingCaptured && <Text style={styles.muted}>这是旧版现场材料的文件接收，可直接核对原操作结果。</Text>}
+      {receiveInScope && <>
         <Action label="核对原文件接收结果" disabled={blocked || !!draft} onPress={() => void resolveReceive()} />
         {projectId !== null && canReceive && <Action label="接续原项目接收" disabled={blocked || !!draft} onPress={() => void resolveReceive(true)} />}
       </>}
@@ -454,7 +456,12 @@ function ScopedResources({ projectId, scopeName, canReceive, disabled, onReceive
       {shownOffice.length > 0 && <Text style={styles.sectionLabel}>Office 正式文稿 · {shownOffice.length}</Text>}
       {shownOffice.map(document => <FileRow key={document.id} name={document.name} type={fileType(document.name, 'Office')}
         subtitle={`Office · 版本 ${document.revision} · ${formatSize(document.size)}`} disabled={blocked || !!upload} onPress={() => void run(() => readOffice(document))} />)}
-      {!directoryLoading && !shown.length && !shownOffice.length && !directoryError && !officeError && <View style={styles.empty}>
+      {projectId === null && <>
+        <Text style={styles.sectionLabel}>本机个人空间 · {localReady.length}</Text>
+        {!localReady.length && <Text style={styles.muted}>拍照或选择本地文件后，会保存在本机个人空间并跨会话保留。</Text>}
+        {localReady.map(row => <FileRow key={'local:' + row.id} name={row.name} type={fileType(row.name, row.mimeType.startsWith('image/') ? '图片' : '文件')} subtitle={`本机个人空间 · ${formatSize(row.size)}`} disabled={blocked} onPress={() => setNotice('本机文件请从对话框的“添加材料”中选择，或切换到项目空间后上传。')} />)}
+      </>}
+      {!directoryLoading && !shown.length && !shownOffice.length && !localReady.length && !directoryError && !officeError && <View style={styles.empty}>
         <Text style={styles.cardTitle}>{needle ? '没有匹配的资料' : '此空间暂无可访问资料'}</Text>
         <Text style={styles.muted}>{needle ? '试试其他名称。' : canReceive ? '可以上传文件，或由 Desktop 添加资料。' : '可向项目负责人申请上传资料或申请授权。'}</Text>
       </View>}

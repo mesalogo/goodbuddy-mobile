@@ -1,12 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import * as Crypto from 'expo-crypto'
-import * as DocumentPicker from 'expo-document-picker'
-import { File } from 'expo-file-system'
 import { BackHandler, Clipboard, Keyboard, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import { nativeMaterialFiles } from '../probe/native-material-files'
-import { safeFileName } from '../probe/local-materials'
 import { MarkdownAnswer } from '../probe/MarkdownAnswer'
-import type { CapturedMaterial } from './CapturedMaterialPanel'
 import { ServerWorkspacePanel } from './ServerWorkspacePanel'
 import { CapabilityPanel } from './CapabilityPanel'
 import { catalogModelName, grantedToolLabel, modelIssueLabel } from './capability-labels'
@@ -32,25 +28,24 @@ type Props = {
   projectId: string | null
   scopeName: string
   disabled: boolean
-  captured?: CapturedMaterial | null
-  onCapturedDone?: () => void
   canReceive?: boolean
   onTakePhoto?: () => void
   onPickLocalFile?: () => void
+  localMaterials?: Array<{ id: string; name: string; mimeType: string; size: number; state: string }>
+  onUseLocalMaterial?: (id: string) => Promise<CurrentRequestMaterial | null>
+  onUploadLocalMaterial?: (id: string, projectId: string | null) => Promise<void>
   drafts?: Map<string, ChatDraftState>
   draftKey?: string
   visible?: boolean
   requestedConversationId?: string | null
   onRequestedConversationHandled?: () => void
-  requestedCapturedOperationId?: string | null
-  onRequestedCapturedHandled?: () => void
   requestedSource?: SourceSelection | null
   onRequestedSourceHandled?: () => void
 }
 type Sheet = 'history' | 'actions' | 'attachments' | 'models' | 'notes' | 'workspace' | 'capture' | 'links' | 'reader'
 type Submitted = { requestId: string; prompt: string; continuation: boolean }
 
-export function AssistantPanel({ projectId, scopeName, disabled, captured, onCapturedDone, canReceive = false, onTakePhoto, onPickLocalFile, drafts, draftKey, visible = true, requestedConversationId, onRequestedConversationHandled, requestedCapturedOperationId, onRequestedCapturedHandled, requestedSource, onRequestedSourceHandled }: Props) {
+export function AssistantPanel({ projectId, scopeName, disabled, canReceive = false, onTakePhoto, onPickLocalFile, localMaterials = [], onUseLocalMaterial, onUploadLocalMaterial, drafts, draftKey, visible = true, requestedConversationId, onRequestedConversationHandled, requestedSource, onRequestedSourceHandled }: Props) {
   const [draftState] = useState<ChatDraftState>(() => drafts?.get(draftKey ?? '') ?? { selected: undefined, byConversation: new Map(), taskReplies: new Map() })
   const selected = useRef<string | null>(draftState.selected ?? null)
   const [detail, setDetail] = useState<ServerConversationDetail | null>(null)
@@ -308,13 +303,13 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
   }, true)
 
   const open = (next: Sheet) => { Keyboard.dismiss(); if (next === 'attachments') setFileDrawerOpen(false); setSheet(next) }
-  const openFileDrawer = () => run(async () => {
-    const rows = await client.projectResources(projectId)
-    if (active.current) {
-      setSourceRows(rows.filter(row => row.kind !== 'capability'))
-      setFileDrawerOpen(true)
-    }
-  })
+  const openFileDrawer = () => {
+    setFileDrawerOpen(true)
+    void run(async () => {
+      const rows = await client.projectResources(projectId)
+      if (active.current) setSourceRows(rows.filter(row => row.kind !== 'capability'))
+    })
+  }
   const selectSource = (resource: ServerResource) => run(async () => {
     const entry = await client.resourceDetails(projectId, resource.id)
     if (!entry.permissions.includes('answer') || !entry.current) throw new Error('此资料未获 AI 使用权限或没有文件版本。')
@@ -325,43 +320,15 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
       setSheet('attachments')
     }
   })
-  const uploadFile = () => run(async () => {
-    if (!canReceive) throw new Error('当前空间未授权接收新文件。')
-    const result = await DocumentPicker.getDocumentAsync({ multiple: false, copyToCacheDirectory: true })
-    if (result.canceled) return
-    const asset = result.assets[0], file = new File(asset.uri)
-    if (!file.exists || !Number.isSafeInteger(file.size) || file.size < 1 || file.size > 10 * 1024 * 1024) throw new Error('请选择不超过 10 MiB 的非空文件。')
-    const bytes = await file.bytes()
-    const filename = safeFileName(asset.name)
-    const sha256 = await nativeMaterialFiles.digest(bytes)
-    const receipt = await client.receiveResource(projectId, Crypto.randomUUID(), filename, bytes, sha256)
-    const entry = await client.resourceDetails(projectId, receipt.resourceId)
-    if (!entry.permissions.includes('answer') || !entry.current) throw new Error('文件已保存，但当前版本未获 AI 使用权限。')
-    if (active.current) {
-      setSelectedSources(current => [...current.filter(ref => ref.resourceId !== receipt.resourceId), { resourceId: receipt.resourceId, versionId: receipt.versionId, sha256: receipt.sha256, name: entry.resource.name, filename: receipt.filename }].slice(0, 4))
-      setFileDrawerOpen(false)
-      setMessage('文件已上传到当前空间，并加入本次请求。')
-    }
-  })
-  const selectCaptured = () => run(async () => {
-    if (!captured || await client.capturedReceive()) throw new Error('请先接续已确认的 Server 保存。')
+  const useLocalMaterial = (id: string) => run(async () => {
+    if (!onUseLocalMaterial) return
+    const material = await onUseLocalMaterial(id)
+    if (!material) throw new Error('这份本机文件暂不能直接用于当前对话（当前仅支持 64 KB 以内的 UTF-8 文字）；可上传到项目空间后使用。')
+    if (materials.some(row => row.id === material.id)) return
     if (materials.length >= 8) throw new Error('每次请求最多选择 8 份文字材料。')
-    if (materials.some(row => row.id === captured.sourceId)) { if (active.current) onCapturedDone?.(); return }
-    if (!captured.mimeType.startsWith('text/') || captured.bytes.length + materials.reduce((sum, row) => sum + row.size, 0) > 64_000) throw new Error('当前仅支持合计不超过 64 KB 的当次文字材料。')
-    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(captured.bytes)
-    if (!text.trim() || text.includes('\u0000') || await nativeMaterialFiles.digest(captured.bytes) !== captured.sha256) throw new Error('原材料不可读取或校验失败。')
-    if (active.current) {
-      setMaterials(rows => [...rows, { id: captured.sourceId, name: captured.filename, mimeType: captured.mimeType, size: captured.bytes.length, sha256: captured.sha256, text, source: 'local-file', scope: 'current-request' }])
-      onCapturedDone?.()
-    }
+    if (materials.reduce((sum, row) => sum + row.size, 0) + material.size > 64_000) throw new Error('文字材料超过当前对话上限。')
+    if (active.current) { setMaterials(rows => [...rows, material]); setFileDrawerOpen(false); setMessage('本机文件已加入当前对话，尚未上传到组织。') }
   })
-  useEffect(() => {
-    if (!requestedCapturedOperationId || !visible || locked || uncertain || inFlight.current) return
-    if (!captured || captured.operationId !== requestedCapturedOperationId) { onRequestedCapturedHandled?.(); return }
-    if (composingLocked) return
-    setSheet(null)
-    void selectCaptured().finally(() => { if (active.current) onRequestedCapturedHandled?.() })
-  }, [requestedCapturedOperationId, captured?.operationId, visible, locked, uncertain, composingLocked])
   useEffect(() => {
     if (!requestedSource || !visible || composingLocked || inFlight.current) return
     setSheet(null)
@@ -471,7 +438,6 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
         <TextInput accessibilityLabel="任务名称" placeholder="文稿任务名称（可选）" placeholderTextColor="#69746E" value={draft.taskTitle} maxLength={120} editable={!composingLocked} onChangeText={taskTitle => updateDraft({ ...draft, taskTitle })} style={[styles.input, styles.flex]}/>
         <Action label="退出委托任务" icon="×" disabled={composingLocked} onPress={() => updateDraft({ ...draft, asTask: false, taskTitle: '' })}/>
       </View>}
-      {captured && !attachmentCount && !draft.asTask && <Action label={`添加现场材料 ${captured.filename}`} icon={`＋ ${captured.filename}`} disabled={composingLocked} onPress={() => open('attachments')}/>}
       <View style={styles.composer}>
         {attachmentCount > 0 && <Pressable accessibilityRole="button" accessibilityLabel={`查看已选材料 ${attachmentCount}`} style={styles.attachmentSummary} onPress={() => open('attachments')}><Text style={styles.accent}>已选 {attachmentCount} 项材料 · 查看或移除</Text></Pressable>}
         <TextInput accessibilityLabel="向组织助手提问" multiline value={submitted && !submitted.continuation ? '' : draft.prompt} maxLength={8000} editable={!composingLocked} onChangeText={prompt => updateDraft({ ...draft, prompt })} placeholder={draft.asTask ? '描述需要委托的文稿任务' : '给组织助手发消息…'} placeholderTextColor="#69746E" style={styles.prompt}/>
@@ -515,22 +481,30 @@ export function AssistantPanel({ projectId, scopeName, disabled, captured, onCap
             {selectedNotes.map(ref => <Selection key={ref.entryId} title={ref.title} detail={ref.preview} disabled={composingLocked} onRemove={() => setSelectedNotes(rows => rows.filter(row => row.entryId !== ref.entryId))}/>) }
             {materials.map(ref => <Selection key={ref.id} title={ref.name} detail={`当次文字材料 · ${ref.size} B\n${ref.text.slice(0, 200)}`} disabled={composingLocked} onRemove={() => setMaterials(rows => rows.filter(row => row.id !== ref.id))}/>) }
              {!fileDrawerOpen && <>
-               <Action label="拍照" icon="拍照" disabled={composingLocked || !onTakePhoto} onPress={() => { setSheet(null); onTakePhoto?.() }}/>
-               <Action label="文件" icon="文件" disabled={composingLocked} onPress={() => void openFileDrawer()}/>
+                <Action label="拍照" icon="拍照" disabled={composingLocked || !onTakePhoto} onPress={() => { setFileDrawerOpen(true); onTakePhoto?.() }}/>
+                <Action label="文件" icon="文件" disabled={composingLocked} onPress={() => void openFileDrawer()}/>
              </>}
              {fileDrawerOpen && <>
                <Action label="返回添加材料" onPress={() => setFileDrawerOpen(false)}/>
                <Text style={styles.heading}>文件</Text>
-               <Text style={styles.caption}>可以从本机选择文件，也可以直接使用当前空间的组织资料。</Text>
-               <Action label="本机文件" icon="文件" disabled={composingLocked || !onPickLocalFile} onPress={() => { setSheet(null); setFileDrawerOpen(false); onPickLocalFile?.() }}/>
-               <Action label="上传文件到当前空间" icon="上传" disabled={composingLocked || !canReceive} onPress={() => void uploadFile()}/>
-               {!canReceive && <Text style={styles.caption}>当前空间未授权接收新文件。</Text>}
-               <Text style={styles.heading}>组织资料</Text>
-               {!sourceRows?.length && <Text style={styles.caption}>当前空间暂无可用资料。</Text>}
+               <Text style={styles.caption}>可以从本机选择文件，也可以直接使用当前空间的组织资料。本机文件默认只保存在本机个人空间，不会自动上传。</Text>
+               <Text style={styles.heading}>本机个人空间</Text>
+               {!localMaterials.some(row => row.state === 'ready') && <Text style={styles.caption}>还没有本机文件。拍照或选择文件后会保存在这里，并跨会话保留。</Text>}
+                {localMaterials.filter(row => row.state === 'ready').map(row => {
+                  const textReady = row.mimeType.startsWith('text/') && row.size > 0 && row.size <= 64_000
+                  return <View key={row.id} style={styles.localFileRow}>
+                    <Action label={row.name} icon={row.mimeType.startsWith('image/') ? '照片' : '本机'} disabled={composingLocked || !onUseLocalMaterial || !textReady} onPress={() => void useLocalMaterial(row.id)}/>
+                    {!textReady && <Text style={styles.caption}>{row.mimeType.startsWith('image/') ? (row.mimeType === 'image/webp' ? '已保存在本机。当前模型输入仅支持 PNG/JPEG，WebP 可上传到项目空间后使用。' : '已保存在本机。当前对话暂不直接读取图片，可上传到项目空间后使用。') : '已保存在本机。当前对话仅支持 64 KB 以内的 UTF-8 文字，可上传到项目空间后使用。'}</Text>}
+                    {projectId && <Action label="上传到项目空间" disabled={composingLocked || !canReceive || !onUploadLocalMaterial} onPress={() => void run(async () => { await onUploadLocalMaterial?.(row.id, projectId); setFileDrawerOpen(false); setMessage('文件已上传到项目空间。') })}/>}
+                  </View>
+                }) }
+                <Action label="本机文件" icon="文件" disabled={composingLocked || !onPickLocalFile} onPress={() => { setFileDrawerOpen(true); onPickLocalFile?.() }}/>
+                {!projectId && <Text style={styles.caption}>本机文件默认只保存在本机个人空间。切换到项目空间后，才可以上传给项目。</Text>}
+                {projectId && !canReceive && <Text style={styles.caption}>当前项目未授权接收新文件。</Text>}
+                <Text style={styles.heading}>组织资料</Text>
+                {!sourceRows?.length && <Text style={styles.caption}>{projectId ? '当前项目暂无可用资料。' : '当前组织个人空间暂无可用资料。'}</Text>}
                {sourceRows?.map(row => <Action key={row.id} label={row.name} selected={selectedSources.some(ref => ref.resourceId === row.id)} disabled={composingLocked || selectedSources.length >= 4} onPress={() => void selectSource(row)}/>) }
              </>}
-             {captured && <Action label={`仅将现场材料 ${captured.filename} 用于本次请求`} disabled={composingLocked || !captured.mimeType.startsWith('text/') || materials.length >= 8 || materials.some(row => row.id === captured.sourceId)} onPress={() => void selectCaptured()}/>}
-             {captured && !captured.mimeType.startsWith('text/') && <Text style={styles.notice}>当前请求仅支持 UTF-8 文字材料。其他现场材料可在收集入口保存到资料或笔记。</Text>}
            </>}
           {sheet === 'notes' && <>
              <Action label="返回会话操作" onPress={() => open('actions')}/>
@@ -684,5 +658,6 @@ const styles = StyleSheet.create({
   sheetHeader: { flexDirection: 'row', alignItems: 'center', gap: 8, padding: 16, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: '#DFE3DE' },
   sheetContent: { padding: 16, gap: 10 },
   selection: { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 10, borderRadius: 12, backgroundColor: '#FFFFFF' },
+  localFileRow: { gap: 6 },
   hidden: { display: 'none' }
 })

@@ -1,6 +1,7 @@
 import type { ChatSqlite } from './direct-chat-store.ts'
 
 export const MAX_LOCAL_FILE_BYTES=8*1024*1024
+export const LOCAL_PERSONAL_SPACE_ID='__goodbuddy_personal_space__'
 export type Material={id:string;conversationId:string;name:string;mimeType:string;size:number;sha256:string;kind:'material'|'answer';sourceTurnId:string|null;createdAt:number;revisionSourceId?:string|null;revisionSourceSha256?:string|null}
 export type MaterialRow=Material & {state:'staging'|'ready'|'deleting'}
 export interface MaterialFiles {
@@ -50,6 +51,14 @@ export async function openLocalMaterials(db:ChatSqlite,files:MaterialFiles){
     );
     CREATE INDEX IF NOT EXISTS local_material_conversation ON local_materials(conversation_id,created_at);
   `)
+  await db.execAsync(`
+    CREATE TABLE IF NOT EXISTS local_personal_materials(
+      id TEXT PRIMARY KEY,name TEXT NOT NULL,mime_type TEXT NOT NULL,size INTEGER NOT NULL,
+      sha256 TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('material','answer')),
+      created_at INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('staging','ready','deleting'))
+    );
+    CREATE INDEX IF NOT EXISTS local_personal_material_created ON local_personal_materials(created_at);
+  `)
   // Upgrade existing stores without rewriting old material rows or files.
   const schema=await db.getAllAsync<{name:string}>('PRAGMA table_info(local_materials)')
   if(!schema.some(c=>c.name==='revision_source_id'))await db.execAsync('ALTER TABLE local_materials ADD COLUMN revision_source_id TEXT')
@@ -61,9 +70,17 @@ export async function openLocalMaterials(db:ChatSqlite,files:MaterialFiles){
     await files.remove(row.id)
     one(await db.runAsync("DELETE FROM local_materials WHERE id=? AND conversation_id=? AND state<>'ready'",row.id,row.conversationId))
   }
+  async function removePendingPersonal(row:MaterialRow){
+    validId(row.id)
+    await files.remove(row.id)
+    one(await db.runAsync("DELETE FROM local_personal_materials WHERE id=? AND state<>'ready'",row.id))
+  }
   // Only the single foreground owner opens this store, never during a mutation.
   for(const row of await db.getAllAsync<MaterialRow>("SELECT "+columns+" FROM local_materials WHERE state<>'ready'")){
     try{await removePending(row)}catch{/* Keep explicit pending cleanup record. */}
+  }
+  for(const row of await db.getAllAsync<MaterialRow>("SELECT id,? AS conversationId,name,mime_type AS mimeType,size,sha256,kind,NULL AS sourceTurnId,created_at AS createdAt,state,NULL AS revisionSourceId,NULL AS revisionSourceSha256 FROM local_personal_materials WHERE state<>'ready'",LOCAL_PERSONAL_SPACE_ID)){
+    try{await removePendingPersonal(row)}catch{/* Keep explicit pending cleanup record. */}
   }
   async function verify(conversationId:string,id:string){
     const row=await find(conversationId,id)
@@ -89,9 +106,42 @@ export async function openLocalMaterials(db:ChatSqlite,files:MaterialFiles){
     one(await db.runAsync("UPDATE local_materials SET state='ready' WHERE id=? AND state='staging'",row.id))
     return {...row,state:'ready' as const}
   }
+  async function savePersonal(input:{id:string;name:string;mimeType:string;bytes:Uint8Array;kind?:'material'|'answer'}){
+    validId(input.id)
+    if(input.bytes.byteLength>MAX_LOCAL_FILE_BYTES)throw new Error('Local file exceeds 8 MiB limit')
+    const row={id:input.id,conversationId:LOCAL_PERSONAL_SPACE_ID,name:safeFileName(input.name),mimeType:validMime(input.mimeType),size:input.bytes.byteLength,sha256:await files.digest(input.bytes),kind:input.kind??'material' as const,sourceTurnId:null,createdAt:Date.now(),state:'staging' as const}
+    one(await db.runAsync(`INSERT INTO local_personal_materials(id,name,mime_type,size,sha256,kind,created_at,state) VALUES(?,?,?,?,?,?,?,'staging')`,row.id,row.name,row.mimeType,row.size,row.sha256,row.kind,row.createdAt))
+    try{
+      await files.write(row.id,row.name,input.bytes)
+      const actual=await files.read(row.id,row.name)
+      if(actual.byteLength!==row.size||await files.digest(actual)!==row.sha256)throw new Error('Local file readback mismatch')
+    }catch{
+      try{await removePendingPersonal(row)}catch{/* Retry pending cleanup on reopen. */}
+      throw new Error('Unable to save and verify local file')
+    }
+    one(await db.runAsync("UPDATE local_personal_materials SET state='ready' WHERE id=? AND state='staging'",row.id))
+    return {...row,state:'ready' as const}
+  }
+  async function findPersonal(id:string){return (await db.getAllAsync<MaterialRow>('SELECT id,? AS conversationId,name,mime_type AS mimeType,size,sha256,kind,NULL AS sourceTurnId,created_at AS createdAt,state,NULL AS revisionSourceId,NULL AS revisionSourceSha256 FROM local_personal_materials WHERE id=?',LOCAL_PERSONAL_SPACE_ID,id))[0]}
+  async function verifyPersonal(id:string){
+    const row=await findPersonal(id)
+    if(!row||row.state!=='ready')throw new Error('Local file is unavailable')
+    const bytes=await files.read(row.id,row.name)
+    if(bytes.byteLength!==row.size||await files.digest(bytes)!==row.sha256)throw new Error('Local file integrity check failed')
+    return {row,bytes}
+  }
   return {
     list:(conversationId:string)=>db.getAllAsync<MaterialRow>("SELECT "+columns+" FROM local_materials WHERE conversation_id=? ORDER BY created_at DESC,rowid DESC",conversationId),
     importFile:(id:string,conversationId:string,name:string,mimeType:string,bytes:Uint8Array)=>save({id,conversationId,name,mimeType,bytes,kind:'material',sourceTurnId:null}),
+    importPersonal:(id:string,name:string,mimeType:string,bytes:Uint8Array)=>savePersonal({id,name,mimeType,bytes}),
+    listPersonal:()=>db.getAllAsync<MaterialRow>('SELECT id,? AS conversationId,name,mime_type AS mimeType,size,sha256,kind,NULL AS sourceTurnId,created_at AS createdAt,state,NULL AS revisionSourceId,NULL AS revisionSourceSha256 FROM local_personal_materials WHERE state=\'ready\' ORDER BY created_at DESC',LOCAL_PERSONAL_SPACE_ID),
+    verifyPersonal,
+    async removePersonal(id:string){
+      const row=await findPersonal(id)
+      if(!row)throw new Error('Local file does not exist')
+      if(row.state==='ready')one(await db.runAsync("UPDATE local_personal_materials SET state='deleting' WHERE id=? AND state='ready'",id))
+      await removePendingPersonal(row)
+    },
     async saveAnswer(id:string,conversationId:string,turnId:string){
       const turn=(await db.getAllAsync<{answer:string}>("SELECT answer FROM direct_chat_turns WHERE conversation_id=? AND id=? AND status='complete'",conversationId,turnId))[0]
       if(!turn||!turn.answer.trim())throw new Error('No completed answer to save')

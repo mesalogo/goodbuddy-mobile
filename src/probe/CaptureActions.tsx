@@ -14,7 +14,7 @@ export function CaptureActions({
   const [fileSourceOpen, setFileSourceOpen] = useState(false)
   return <View style={styles.panel}>
     <Text style={styles.heading}>采集材料</Text>
-    <Text style={styles.description}>从本机加入一份文件或拍摄一张照片。保存后的材料可在资料库中继续使用。</Text>
+    <Text style={styles.description}>从本机加入一份文件或拍摄一张照片，直接保存到本机个人空间，之后可加入当前对话或由你主动上传。</Text>
     <View style={styles.actions}>
       {onTakePhoto && <Pressable accessibilityRole="button" disabled={disabled} style={[styles.action, disabled && styles.disabled]} onPress={onTakePhoto}><Text style={styles.actionText}>拍照</Text></Pressable>}
       <Pressable accessibilityRole="button" disabled={disabled} style={[styles.action, disabled && styles.disabled]} onPress={()=>setFileSourceOpen(true)}><Text style={styles.actionText}>文件</Text></Pressable>

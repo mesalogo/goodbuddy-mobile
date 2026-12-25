@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Incremental Mobile verification pilot.
+ * Mobile verification gates.
  *
- * This is deliberately small: it proves the ledger/impact/proof-key loop before
- * adding emulator orchestration or changing product code.
+ * The gate has two layers: a full V1 machine gate for the release candidate and
+ * the narrower external/device stories that remain separately owned.
  */
 import { createHash } from 'node:crypto'
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -159,7 +159,7 @@ if (command !== 'gate') {
 }
 
 const outputFlag = args.indexOf('--output')
-const output = resolve(outputFlag >= 0 ? args[outputFlag + 1] : join(root, 'verification/runs', `v1-01-${new Date().toISOString().replaceAll(':', '-')}`))
+const output = resolve(outputFlag >= 0 ? args[outputFlag + 1] : join(root, 'verification/runs', `v1-${new Date().toISOString().replaceAll(':', '-')}`))
 mkdirSync(output, { recursive: true })
 const states = ledger.features.flatMap(feature => feature.states)
 const run = (name, commandArgs) => {
@@ -170,25 +170,48 @@ const run = (name, commandArgs) => {
 }
 
 const steps = [
+  run('git-diff-check', ['git', 'diff', '--check']),
   run('typecheck', ['npm', 'run', 'typecheck']),
-  run('v1-01-host-tests', ['node', '--import', 'tsx', '--test', 'tests/server-connection.test.ts'])
+  run('full-host-tests', ['npm', 'test']),
+  run('expo-install-check', ['npx', 'expo', 'install', '--check']),
+  run('android-js-export', ['npx', 'expo', 'export', '--platform', 'android'])
 ]
-const proof = proofKey({ feature: 'V1-01', states: states.map(state => state.id) })
+const appConfig = JSON.parse(readFileSync(join(root, 'app.json'), 'utf8'))
+const appIdentity = {
+  version: appConfig.expo.version,
+  versionCode: appConfig.expo.android.versionCode,
+  package: appConfig.expo.android.package
+}
+const proof = proofKey({
+  feature: 'V1',
+  gate: 'full-machine',
+  states: states.map(state => state.id),
+  appIdentity,
+  workingTree: git(['status', '--porcelain'])
+})
 const passed = steps.every(step => step.exit === 0)
 const receipt = {
   kind: 'mobile-validation-receipt',
   version: 1,
-  feature: 'V1-01',
+  feature: 'V1',
+  gate: 'full-machine',
+  appIdentity,
   states: states.map(state => ({ id: state.id, result: stateMachineResult(state, passed), layers: state.layers })),
   proofKey: proof.key,
   proofInputs: proof.input,
   steps,
-  classification: { machine: passed, ai: 'pending', external: 'partial', human: 'required-for-ui-and-first-use' },
-  result: passed ? 'candidate-machine-partial' : 'candidate-machine-fail',
+  workflowCoverage: [
+    { id: 'local-contracts-and-persistence', result: passed ? 'machine-pass' : 'machine-fail', evidence: ['full-host-tests', 'typecheck'] },
+    { id: 'android-javascript-bundle', result: steps.find(step => step.name === 'android-js-export')?.exit === 0 ? 'machine-pass' : 'machine-fail', evidence: ['android-js-export'] },
+    { id: 'v1-01-connection-contract', result: passed ? 'machine-pass' : 'machine-fail', evidence: ['full-host-tests'] },
+    { id: 'server-chat-materials-notes-tasks', result: passed ? 'machine-pass' : 'machine-fail', evidence: ['full-host-tests'] }
+  ],
+  classification: { machine: passed, ai: 'pending', external: 'pending-apk-and-device', human: 'required-for-first-use' },
+  result: passed ? 'machine-pass-full-v1' : 'machine-fail-full-v1',
   limitations: [
-    'This gate proves the typed connection contract and host recovery tests.',
-    'It does not claim camera, emulator, physical device, Desktop QR display, AI or human acceptance.',
-    'No formal ledger status is modified by this command.'
+    'This gate proves the complete host test suite, type check, dependency alignment and Android JavaScript export for the current release candidate.',
+    'It does not claim a signed APK, native module behavior, camera, emulator, physical device, Desktop QR display, AI or human acceptance.',
+    'External APK/device verification must use the current appIdentity and a fresh receipt; no formal ledger status is modified by this command.'
   ]
 }
 writeFileSync(join(output, 'receipt.json'), `${JSON.stringify(receipt, null, 2)}\n`)

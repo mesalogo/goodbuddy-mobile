@@ -1,8 +1,8 @@
 # GoodBuddy V1 内网试点发布记录
 
-状态：内部 Android 试点已上线（2026-12-23）
+状态：内部 Android 试点已上线；1.0.1 release candidate 待当前设备门验收（2026-12-25）
 
-## 发布组成
+## 已发布基线
 
 | 组成 | 发布值 |
 |---|---|
@@ -16,6 +16,17 @@
 | 数据库镜像 | `postgres:16-alpine` |
 | Office 镜像 | `onlyoffice/documentserver@sha256:ca17889f10b11141cc6441836aebdd2835cf3e1b49681b2fd6e155c94b7850b3` |
 | 试点地址 | `http://192.168.3.15:8088`（内网） |
+
+## 当前 release candidate
+
+| 组成 | 候选值 |
+|---|---|
+| Mobile 源码 | `work/mobile-v1`，由当前 release candidate commit 记录 |
+| Mobile 版本 | `1.0.1` / versionCode `7` |
+| 机器门 | `npm run mobile:gate`：完整 host 测试、类型检查、依赖检查和 Android JS export |
+| APK / 真机 | 待签名 APK 构建、安装和设备回读；不得复用 versionCode `6` 的历史证据 |
+
+当前候选门通过后仍需生成新的 APK、签名摘要、安装包版本、设备故事和 Server 回读 receipt，才能更新为已发布版本。未完成这些外部证据前，本节不宣称 1.0.1 已上线。
 
 API 镜像由 `work/mobile-v1-shareserver` 的干净 Git 导出构建，并仅替换 `server/src/license-public-key.ts` 为本试点签发根对应的公钥。该重建产物与运行中的 API 镜像摘要一致；Web 镜像直接由候选提交构建，摘要也一致。私钥、设备 License、管理员凭据和成员凭据均保留在本机受限目录，不进入仓库或本记录。
 

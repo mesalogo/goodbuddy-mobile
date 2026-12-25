@@ -2,12 +2,15 @@ import { detectSupportedImage } from '../shared/portable/image-media-type.ts'
 
 export const MAX_IMAGE_BYTES=4*1024*1024
 export const MAX_IMAGE_COUNT=4
-export type ImageMime='image/png'|'image/jpeg'
+export type ImageMime='image/png'|'image/jpeg'|'image/webp'
 export type ImagePart={type:'image_url';image_url:{url:string}}
 export type TextPart={type:'text';text:string}
 export type UserContentPart=TextPart|ImagePart
 
 export function isImageMime(mime:string):mime is ImageMime{
+  return mime==='image/png'||mime==='image/jpeg'||mime==='image/webp'
+}
+export function isModelImageMime(mime:string):mime is 'image/png'|'image/jpeg'{
   return mime==='image/png'||mime==='image/jpeg'
 }
 
@@ -58,14 +61,34 @@ function validJpeg(bytes:Uint8Array):boolean{
   return false
 }
 
+function validWebp(bytes:Uint8Array):boolean{
+  if(bytes.length<20)return false
+  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
+  if(view.getUint32(4,true)+8!==bytes.length)return false
+  let offset=12, first=true, image=false
+  const fourcc=(at:number)=>String.fromCharCode(bytes[at],bytes[at+1],bytes[at+2],bytes[at+3])
+  while(offset<bytes.length){
+    if(offset+8>bytes.length)return false
+    const type=fourcc(offset), size=view.getUint32(offset+4,true), end=offset+8+size
+    if(end>bytes.length)return false
+    if(first&&type!=='VP8 '&&type!=='VP8L'&&type!=='VP8X')return false
+    if(type==='VP8 '||type==='VP8L'||type==='ANMF')image=true
+    offset=end+(size&1)
+    if(offset>bytes.length)return false
+    first=false
+  }
+  return image&&offset===bytes.length
+}
+
 export function validateImageBytes(bytes:Uint8Array,mime:string):asserts mime is ImageMime{
   if(!isImageMime(mime)||!bytes.length||bytes.length>MAX_IMAGE_BYTES)throw new Error('Unsupported image type or size')
   const detected=detectSupportedImage(bytes)
-  if(detected.mimeType!==mime||!(mime==='image/png'?validPng(bytes):validJpeg(bytes)))
+  if(detected.mimeType!==mime||!(mime==='image/png'?validPng(bytes):mime==='image/jpeg'?validJpeg(bytes):validWebp(bytes)))
     throw new Error('Image format or structure does not match the saved material')
 }
 
 export function verifiedImagePart(bytes:Uint8Array,mime:string):ImagePart{
+  if (!isModelImageMime(mime)) throw new Error('This image format is not supported by the current model input')
   validateImageBytes(bytes,mime)
   // Chunks divisible by three keep base64 padding at the end and bound argument count.
   const encoded:string[]=[]
