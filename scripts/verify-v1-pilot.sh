@@ -20,6 +20,8 @@ server=''
 package_id='live.digiman.goodbuddy.mobile'
 adb='adb'
 skip_device=false
+expected_version='1.0.1'
+expected_version_code='7'
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -27,6 +29,8 @@ while [[ $# -gt 0 ]]; do
     --server) [[ $# -ge 2 ]] || usage; server=${2%/}; shift 2 ;;
     --package) [[ $# -ge 2 ]] || usage; package_id=$2; shift 2 ;;
     --adb) [[ $# -ge 2 ]] || usage; adb=$2; shift 2 ;;
+    --version) [[ $# -ge 2 ]] || usage; expected_version=$2; shift 2 ;;
+    --version-code) [[ $# -ge 2 ]] || usage; expected_version_code=$2; shift 2 ;;
     --skip-device) skip_device=true; shift ;;
     *) usage ;;
   esac
@@ -53,9 +57,10 @@ fi
 [[ -n "$aapt" ]] || { echo 'aapt is required.' >&2; exit 1; }
 badging=$($aapt dump badging "$apk")
 grep -F "package: name='$package_id'" <<<"$badging" >/dev/null || { echo "APK package does not match $package_id." >&2; exit 1; }
-grep -F "versionName='1.0.0'" <<<"$badging" >/dev/null || { echo 'APK versionName is not 1.0.0.' >&2; exit 1; }
+grep -F "versionName='$expected_version'" <<<"$badging" >/dev/null || { echo "APK versionName is not $expected_version." >&2; exit 1; }
 version_code=$(sed -n "s/^package:.*versionCode='\([0-9][0-9]*\)'.*/\1/p" <<<"$badging")
 [[ -n "$version_code" ]] || { echo 'APK versionCode is missing.' >&2; exit 1; }
+[[ "$version_code" == "$expected_version_code" ]] || { echo "APK versionCode is not $expected_version_code." >&2; exit 1; }
 echo "apk_versionCode=$version_code"
 
 health=$(curl --noproxy '*' -fsS --max-time 8 "$server/api/v1/public/health")
@@ -72,8 +77,8 @@ if [[ "$skip_device" == false ]]; then
   (( device_count > 0 )) || { echo 'No authorized Android device is connected.' >&2; exit 1; }
   package_info=$($adb -d shell dumpsys package "$package_id" 2>/dev/null || true)
   grep -E "versionCode=${version_code}([[:space:]]|$)" <<<"$package_info" >/dev/null || { echo "Installed package is not versionCode $version_code." >&2; exit 1; }
-  grep -F 'versionName=1.0.0' <<<"$package_info" >/dev/null || { echo 'Installed package is not version 1.0.0.' >&2; exit 1; }
-  echo "device_package=1.0.0 (versionCode $version_code)"
+  grep -F "versionName=$expected_version" <<<"$package_info" >/dev/null || { echo "Installed package is not $expected_version." >&2; exit 1; }
+  echo "device_package=$expected_version (versionCode $version_code)"
 fi
 
 echo 'V1 pilot verification passed.'

@@ -44,6 +44,15 @@ fi
 apk="android/app/build/outputs/apk/$variant/app-$variant.apk"
 test -f "$apk"
 "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
-"$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" | grep -E '^package:|^sdkVersion:|^targetSdkVersion:|^native-code:'
+badging=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk")
+printf '%s\n' "$badging" | grep -E '^package:|^sdkVersion:|^targetSdkVersion:|^native-code:'
+expected_version=$(node -p "require('./app.json').expo.version")
+expected_version_code=$(node -p "require('./app.json').expo.android.versionCode")
+actual_version=$(sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p" <<<"$badging")
+actual_version_code=$(sed -n "s/^package:.*versionCode='\([0-9][0-9]*\)'.*/\1/p" <<<"$badging")
+if [[ "$actual_version" != "$expected_version" || "$actual_version_code" != "$expected_version_code" ]]; then
+  echo "APK metadata mismatch: expected $expected_version / versionCode $expected_version_code, got $actual_version / versionCode $actual_version_code. Regenerate android/ with expo prebuild before building." >&2
+  exit 1
+fi
 shasum -a 256 "$apk"
 echo "Verified $variant APK: $apk"

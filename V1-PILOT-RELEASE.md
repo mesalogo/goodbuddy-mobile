@@ -28,6 +28,26 @@
 
 当前候选门通过后仍需生成新的 APK、签名摘要、安装包版本、设备故事和 Server 回读 receipt，才能更新为已发布版本。未完成这些外部证据前，本节不宣称 1.0.1 已上线。
 
+截至 2026-12-25，当前候选已完成：
+
+- `35d80bf` clean tree 的完整 V1 machine gate：类型检查、282 个 host tests、Expo 依赖检查和 Android JS export 全部通过。
+- 显式 `expo prebuild --platform android --clean` 后的 ARM64 debug APK 构建，包标识 `live.digiman.goodbuddy.mobile`、版本 `1.0.1`、versionCode `7`，APK SHA-256：`65be1aa2491f277ccda5a8fbce2f7b14d359b2cfb9489f9358f15e797fcb321e`，APK v2 签名校验通过。
+- 当前 vivo V2245A 设备仍安装旧 release 签名的 versionCode `6`。候选 debug APK 安装被 Android 以 `INSTALL_FAILED_UPDATE_INCOMPATIBLE` 拒绝，原因是签名不同；未卸载旧包、未清除数据、未改变设备安全设置。
+- 当前试点 Server `192.168.3.15:8088` 在本次检查中无法连接，因此未生成新的 Server readiness 或真实业务回读证据。
+
+要关闭当前候选的外部设备门，需要由发布者从私有签名存储提供原 release keystore，并在 Server 恢复可达后运行：
+
+```sh
+export ANDROID_HOME=/opt/homebrew/share/android-commandlinetools
+export JAVA_HOME=/path/to/jdk17
+bash scripts/build-android-probe.sh --release
+python3 scripts/install-android-pilot.py \
+  --apk android/app/build/outputs/apk/release/app-release.apk \
+  --adb "$ANDROID_HOME/platform-tools/adb" \
+  --serial <authorized-device> \
+  --output verification/runs/v1-01-install-1.0.1
+```
+
 API 镜像由 `work/mobile-v1-shareserver` 的干净 Git 导出构建，并仅替换 `server/src/license-public-key.ts` 为本试点签发根对应的公钥。该重建产物与运行中的 API 镜像摘要一致；Web 镜像直接由候选提交构建，摘要也一致。私钥、设备 License、管理员凭据和成员凭据均保留在本机受限目录，不进入仓库或本记录。
 
 ## 已核验
@@ -51,7 +71,9 @@ API 镜像由 `work/mobile-v1-shareserver` 的干净 Git 导出构建，并仅�
 ```sh
 bash scripts/verify-v1-pilot.sh \
   --apk android/app/build/outputs/apk/release/app-release.apk \
-  --server http://192.168.3.15:8088
+  --server http://192.168.3.15:8088 \
+  --version 1.0.1 \
+  --version-code 7
 ```
 
 服务部署使用 ShareServer 仓库的：
