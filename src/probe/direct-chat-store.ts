@@ -405,6 +405,7 @@ export async function runStoredChat(input:{
         for(let round=1;round<=limit+1;round++){
           if(runSignal.aborted)throw new DirectChatError('cancelled','Request cancelled')
           await compression.compact()
+          if(runSignal.aborted)throw new DirectChatError('cancelled','Request cancelled')
           const receipt:ToolTrace['modelCalls'][number]={round,usage:null}
           receipts.push(receipt);await commit()
           let call:ToolCall|undefined,replay:ToolExchange['replay']

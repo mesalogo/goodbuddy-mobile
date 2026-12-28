@@ -364,3 +364,22 @@ test('execution compression without provider usage estimates the next serialized
  const receipt=row.toolTrace.compressions[0];assert.equal(receipt.state,'complete');assert.equal(receipt.triggerMetric.source,'estimated');assert.equal(receipt.triggerMetric.tokens,receipt.estimatedBeforeTokens);assert.ok(receipt.estimatedBeforeTokens>=8000);assert.ok(receipt.estimatedAfterTokens<receipt.estimatedBeforeTokens)
  assert.equal(row.toolTrace.activities.length,1);assert.equal(row.toolTrace.activities[0].state,'completed');await f.reopen();assert.deepEqual((await f.store.list('c')).at(-1),row)
 }))
+
+for(const change of ['consent','cancel'])test('execution compression stops before continuation when '+change+' changes during completed summary receipt commit',()=>fixture(async f=>{
+ const settings={...runSettings,triggerTokens:8000};await f.store.setCompressionSettings('c',settings)
+ await f.materials.importFile('earlier','c','Large.txt','text/plain',new TextEncoder().encode('first\n'+'界'.repeat(4000)+'\nlast'))
+ const call=highUsage(toolFrame('once','earlier/Large.txt','workspace_read_text',true,JSON.stringify({path:'earlier/Large.txt',offsetBytes:0})),'openai-chat-completions',12000)
+ const controller=new AbortController();let changed=false,calls=0
+ const rows=await send(f,{connection:{...connection,signal:controller.signal},includeHistory:false,materials:{store:f.materials,ids:['earlier']},compression:{digest:runDigest,id:'unused',expectedSettings:settings},
+ onCommitted:rows=>{if(!changed&&rows.at(-1)?.toolTrace?.compressions?.[0]?.state==='complete'){
+   changed=true
+   if(change==='cancel')controller.abort()
+   else assert.equal(f.raw.prepare('UPDATE conversation_compression_settings SET settings=? WHERE conversation_id=?').run(JSON.stringify({...settings,agentRunEnabled:false}),'c').changes,1)
+ }},
+ fetcher:async(_,init)=>{calls++;if(calls===1)return response(...call);if(calls===2){assert.equal(JSON.parse(init.body).tools,undefined);return response(...answer('Selected material read.'))}return response(...answer('Unexpected continuation'))}})
+ const turn=rows.at(-1);assert.equal(changed,true);assert.equal(calls,2,'no continuation after completed receipt changes')
+ assert.equal(turn.status,change==='cancel'?'cancelled':'failed');assert.equal(turn.toolTrace.modelCalls.length,1,'no unstarted continuation receipt')
+ assert.equal(turn.toolTrace.compressions[0].state,'complete','completed summary evidence remains truthful')
+ assert.equal(turn.toolTrace.activities.length,1);assert.equal(turn.toolTrace.activities[0].state,'completed')
+ await f.reopen();assert.deepEqual((await f.store.list('c')).at(-1),turn)
+}))

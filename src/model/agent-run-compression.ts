@@ -115,10 +115,14 @@ export function createAgentRunCompression(input:{
      Object.assign(receipt,{state:'complete' as const,summary,summaryDigest,estimatedAfterTokens:after})
      agentRunCompressionReceiptSchema.parse(receipt)
      await input.commit()
-     // No wire replacement until durable receipt commit succeeds.
+     // The summary is now durable, but adopting it is a separate step.
+     // Consent or cancellation may change during the asynchronous commit.
+     check()
+     if(JSON.stringify(await input.readSettings())!==JSON.stringify(settings))throw new DirectChatError('invalid-request','Execution compression settings changed before continuation')
+     check()
      state={rounds:plan.recentUnits,coveredCallIds,summary,summaryDigest}
    }catch(error){
-     if(receipt.state==='complete')throw error // adoption write outcome uncertain; never resume/retry
+     if(receipt.state==='complete')throw error // Preserve completed summary evidence; never resume/retry after failed adoption.
      receipt.state=signal.aborted||error instanceof DirectChatError&&error.code==='cancelled'?'cancelled':error instanceof DirectChatError&&error.code==='interrupted'?'interrupted':'failed'
      receipt.diagnostic=error instanceof DirectChatError?modelDiagnostic(error.code,error.httpStatus):modelDiagnostic(receipt.state==='cancelled'?'cancelled':receipt.state==='interrupted'?'interrupted':'local-execution')
      await input.commit()
