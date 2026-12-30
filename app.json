@@ -1,8 +1,8 @@
 {
   "expo": {
-    "name": "GoodBuddy Mobile Probe",
-    "slug": "goodbuddy-mobile-probe",
-    "version": "0.1.0",
+    "name": "GoodBuddy Mobile",
+    "slug": "goodbuddy-mobile",
+    "version": "1.0.1",
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -10,6 +10,7 @@
       "supportsTablet": true
     },
     "android": {
+      "versionCode": 7,
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -21,12 +22,14 @@
         "android.permission.READ_EXTERNAL_STORAGE",
         "android.permission.WRITE_EXTERNAL_STORAGE"
       ],
-      "package": "com.anonymous.goodbuddymobileprobe"
+      "package": "live.digiman.goodbuddy.mobile"
     },
     "web": {
       "favicon": "./assets/favicon.png"
     },
     "plugins": [
+      "./plugins/with-android-http",
+      "./plugins/with-android-release-signing",
       "expo-sqlite",
       [
         "expo-sharing",
@@ -50,6 +53,13 @@
         }
       ],
       "expo-splash-screen",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Scan a GoodBuddy Server enrollment QR code.",
+          "recordAudioAndroid": false
+        }
+      ],
       [
         "expo-image-picker",
         {

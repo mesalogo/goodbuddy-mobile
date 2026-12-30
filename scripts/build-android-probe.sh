@@ -2,6 +2,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+variant=debug
+task=assembleDebug
+if [[ "${1:-}" == --release ]]; then
+  variant=release
+  task=assembleRelease
+  shift
+  set -- -PreactNativeDevServerIp=localhost "$@"
+  : "${GOODBUDDY_ANDROID_KEYSTORE:?Set the path to the authorized Android release keystore}"
+  : "${GOODBUDDY_ANDROID_STORE_PASSWORD:?Set the release keystore password}"
+  : "${GOODBUDDY_ANDROID_KEY_ALIAS:?Set the release key alias}"
+  : "${GOODBUDDY_ANDROID_KEY_PASSWORD:?Set the release key password}"
+  [[ -f "$GOODBUDDY_ANDROID_KEYSTORE" ]] || { echo 'Release keystore not found.' >&2; exit 1; }
+fi
+
 # The SDK and JDK are caller-owned. Never auto-install or upgrade them here.
 : "${ANDROID_HOME:?Set ANDROID_HOME to the Android SDK directory}"
 : "${JAVA_HOME:?Set JAVA_HOME to a JDK 17 installation}"
@@ -25,11 +39,20 @@ if [[ ! -f android/gradlew ]]; then
 fi
 (
   cd android
-  ./gradlew --no-daemon :app:assembleDebug -PreactNativeArchitectures=arm64-v8a -Pandroid.builder.sdkDownload=false --console=plain "$@"
+  ./gradlew --no-daemon ":app:$task" -PreactNativeArchitectures=arm64-v8a -Pandroid.builder.sdkDownload=false --console=plain "$@"
 )
-apk=android/app/build/outputs/apk/debug/app-debug.apk
+apk="android/app/build/outputs/apk/$variant/app-$variant.apk"
 test -f "$apk"
 "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
-"$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" | grep -E '^package:|^sdkVersion:|^targetSdkVersion:|^native-code:'
+badging=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk")
+printf '%s\n' "$badging" | grep -E '^package:|^sdkVersion:|^targetSdkVersion:|^native-code:'
+expected_version=$(node -p "require('./app.json').expo.version")
+expected_version_code=$(node -p "require('./app.json').expo.android.versionCode")
+actual_version=$(sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p" <<<"$badging")
+actual_version_code=$(sed -n "s/^package:.*versionCode='\([0-9][0-9]*\)'.*/\1/p" <<<"$badging")
+if [[ "$actual_version" != "$expected_version" || "$actual_version_code" != "$expected_version_code" ]]; then
+  echo "APK metadata mismatch: expected $expected_version / versionCode $expected_version_code, got $actual_version / versionCode $actual_version_code. Regenerate android/ with expo prebuild before building." >&2
+  exit 1
+fi
 shasum -a 256 "$apk"
-echo "Verified debug APK: $apk"
+echo "Verified $variant APK: $apk"

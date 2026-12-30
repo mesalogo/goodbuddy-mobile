@@ -1,5 +1,5 @@
-import { memo,useMemo,useState } from 'react'
-import { Pressable,ScrollView,StyleSheet,Text,View } from 'react-native'
+import { memo,useMemo } from 'react'
+import { ScrollView,StyleSheet,Text,View } from 'react-native'
 import { parseMarkdownDocument,type MarkdownNode } from './markdown-document'
 
 function Inline({node,index=0}:{node:MarkdownNode;index?:number}){
@@ -37,15 +37,13 @@ function Block({node}:{node:MarkdownNode}){
 
 /** Parse completed answers only; the exact original remains selectable and stored. */
 export const MarkdownAnswer=memo(function MarkdownAnswer({source,complete}:{source:string;complete:boolean}){
-  const [raw,setRaw]=useState(false)
-  const document=useMemo(()=>complete&&!raw?parseMarkdownDocument(source):null,[source,complete,raw])
+  const document=useMemo(()=>complete?parseMarkdownDocument(source):null,[source,complete])
   if(!complete)return <Text selectable style={styles.text}>{source||'—'}</Text>
   return <View style={styles.document}>
-    <Pressable accessibilityRole="button" onPress={()=>setRaw(!raw)}><Text style={styles.toggle}>{raw?'Show formatted answer':'Show Markdown source'}</Text></Pressable>
     {document?.mode==='formatted'&&document.nodes.length>0
       ? document.nodes.map((node,i)=><Block key={i} node={node}/>)
       : <View style={styles.document}>
-          {!raw&&document?.mode==='plain'&&<Text style={styles.note}>Showing original text; formatted rendering unavailable for this answer.</Text>}
+          {document?.mode==='plain'&&<Text style={styles.note}>Showing original text; formatted rendering unavailable for this answer.</Text>}
           <Text selectable style={styles.text}>{source||'—'}</Text>
         </View>}
   </View>
@@ -67,5 +65,4 @@ const styles=StyleSheet.create({
   tableRow:{flexDirection:'row'},
   cell:{width:156,borderBottomWidth:1,borderRightWidth:1,borderColor:'#c8d1da',padding:8},
   headerCell:{backgroundColor:'#edf2f6'},
-  toggle:{color:'#1f5f8b',fontSize:13,textDecorationLine:'underline',paddingVertical:5}
 })

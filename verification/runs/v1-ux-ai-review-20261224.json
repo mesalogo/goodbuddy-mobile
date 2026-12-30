@@ -1,0 +1,45 @@
+{
+  "kind": "mobile-v1-ux-ai-review",
+  "version": 1,
+  "basis": [
+    "verification/runs/v1-ux-machine-20261224/receipt.json",
+    "verification/runs/v1-final-android-story-20261224/receipt.json",
+    "verification/runs/v1-final-gate-20261224/receipt.json",
+    "ShareServer design-lab RECOVERY-AND-CONTEXT.md",
+    "ShareServer INTERACTION-SPEC.md",
+    "ShareServer PATTERN-LIBRARY.md",
+    "ShareServer ACCESSIBILITY-SPEC.md"
+  ],
+  "default_path": "pass",
+  "progressive_disclosure": "pass",
+  "copy": "pass-with-followup",
+  "recovery": "pass",
+  "cross_client_continuity": "pass",
+  "technical_leakage": "pass",
+  "findings": [
+    {
+      "severity": "followup",
+      "area": "copy",
+      "finding": "The default path is concise and technical identifiers are behind details, but some Server failure wording remains more operational than product-oriented.",
+      "evidence": ["machine receipt confirms technical defaults hidden", "ConnectionPanel and AssistantPanel live labels"],
+      "action": "Keep the default path unchanged; refine only failure copy after the first-use review if a user misreads the next action."
+    },
+    {
+      "severity": "none",
+      "area": "layout",
+      "finding": "Primary conversation, history, new conversation, attachments and send controls are visible on the real device; secondary functions are in actions or sheets.",
+      "evidence": ["v1-ux-machine receipt", "v1-final-android-story receipt"]
+    },
+    {
+      "severity": "none",
+      "area": "interoperability",
+      "finding": "QR, conversation, material, note, task, OCR and workspace evidence each include authoritative cross-client or Server readback; no claim is inferred from a UI-only receipt.",
+      "evidence": ["V1-PILOT-RELEASE.md", "OCR and workspace readback receipts"]
+    }
+  ],
+  "human_required": [
+    "H1: fresh or explicitly unconnected vivo S16 Pro, Desktop V2 QR, connect and ask one question without technical guidance.",
+    "H2: choose a project file, use it for a short task, return after app restart and locate the result."
+  ],
+  "result": "ai-review-ready-human-gate-open"
+}

@@ -1,0 +1,104 @@
+{
+  "version": 1,
+  "feature": "V1-04",
+  "title": "共享会话",
+  "source": "verification/designs/v1-04-shared-conversation.md",
+  "status": "design-draft",
+  "states": [
+    {
+      "id": "V1-04.SESSION_EMPTY",
+      "surface": "android",
+      "owner": "mobile+shareserver",
+      "machineStory": "A",
+      "requiredReadback": ["assistant-catalog", "conversation-list"],
+      "external": "authenticated-lan-server",
+      "human": false
+    },
+    {
+      "id": "V1-04.SESSION_CREATED",
+      "surface": "android+shareserver",
+      "owner": "shareserver",
+      "machineStory": "A",
+      "requiredReadback": ["conversation-id", "project-id", "revision"],
+      "external": "authenticated-lan-server",
+      "human": false
+    },
+    {
+      "id": "V1-04.REQUEST_SUBMITTING",
+      "surface": "android+shareserver",
+      "owner": "shareserver",
+      "machineStory": "A|B|C",
+      "requiredReadback": ["request-id", "conversation-id"],
+      "external": "authenticated-lan-server",
+      "human": false
+    },
+    {
+      "id": "V1-04.REQUEST_RUNNING",
+      "surface": "android+model-runtime",
+      "owner": "shareserver+model-runtime",
+      "machineStory": "A",
+      "requiredReadback": ["turn-state", "request-id"],
+      "external": "real-or-fixture-model",
+      "human": false
+    },
+    {
+      "id": "V1-04.REQUEST_COMPLETED",
+      "surface": "android+shareserver",
+      "owner": "shareserver",
+      "machineStory": "A",
+      "requiredReadback": ["answer", "model", "project-id", "request-id", "revision"],
+      "external": "real-or-fixture-model",
+      "human": false
+    },
+    {
+      "id": "V1-04.REQUEST_FAILED",
+      "surface": "android+shareserver",
+      "owner": "shareserver",
+      "machineStory": "C",
+      "requiredReadback": ["failed-turn", "error", "request-id"],
+      "external": "deterministic-failure-fixture",
+      "human": false
+    },
+    {
+      "id": "V1-04.REQUEST_UNKNOWN",
+      "surface": "android+transport",
+      "owner": "mobile",
+      "machineStory": "B",
+      "requiredReadback": ["pending-marker", "request-id", "server-detail"],
+      "external": "response-loss-fixture",
+      "human": false
+    },
+    {
+      "id": "V1-04.UNKNOWN_VERIFIED",
+      "surface": "android+shareserver",
+      "owner": "mobile+shareserver",
+      "machineStory": "B",
+      "requiredReadback": ["matching-turn-or-confirmed-absence", "pending-cleared-or-retained"],
+      "external": "authenticated-lan-server",
+      "human": false
+    },
+    {
+      "id": "V1-04.REOPENED_AFTER_RESTART",
+      "surface": "android",
+      "owner": "mobile",
+      "machineStory": "A|B",
+      "requiredReadback": ["same-conversation", "same-request-status", "no-automatic-resend"],
+      "external": "authenticated-lan-server",
+      "human": false
+    }
+  ],
+  "promotionRules": {
+    "machinePass": [
+      "story receipt exits successfully",
+      "all required readbacks match the same conversation/request identity",
+      "proof key matches the current mobile, server, fixture and runner inputs"
+    ],
+    "aiPass": [
+      "only semantic/visual differences and unknown/error representative states are reviewed",
+      "AI cannot close external or human requirements"
+    ],
+    "humanPass": [
+      "one first-use task only when the path or product meaning is new"
+    ]
+  }
+}

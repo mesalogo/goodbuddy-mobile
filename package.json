@@ -1,6 +1,6 @@
 {
   "name": "goodbuddy-mobile",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "main": "index.ts",
   "packageManager": "npm@10.9.9",
@@ -14,11 +14,17 @@
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test tests/*.test.ts tests/*.test.mjs",
+    "mobile:impact": "node scripts/mobile-validation.mjs impact",
+    "mobile:gate": "node scripts/mobile-validation.mjs gate",
+    "mobile:review-queue": "node scripts/mobile-review-queue.mjs",
+    "mobile:qr-probe": "python3 scripts/android-v1-01-qr-camera-probe.py",
     "mock:model": "node scripts/mock-direct-model.mjs",
-    "mock:agent": "node scripts/mock-remote-agent.mjs"
+    "mock:agent": "node scripts/mock-remote-agent.mjs",
+    "mobile:install": "python3 scripts/install-android-pilot.py"
   },
   "dependencies": {
     "expo": "~57.0.34",
+    "expo-camera": "~57.0.6",
     "expo-crypto": "~57.0.4",
     "expo-dev-client": "~57.0.22",
     "expo-document-picker": "~57.0.3",

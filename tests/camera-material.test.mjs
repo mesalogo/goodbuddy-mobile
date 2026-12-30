@@ -67,7 +67,31 @@ test('save failure still cleans cache; cleanup failure does not undo a verified 
 test('accept only one UUID-named image in the private ImagePicker cache',()=>{
   const cache='file:///private/cache/'
   assert.equal(cameraCacheFileName(cache,uri),'01234567-0123-4567-89ab-0123456789ab.png')
+  assert.equal(cameraCacheFileName(cache,uri.replace('.png','.webp')),'01234567-0123-4567-89ab-0123456789ab.webp')
   for(const bad of [uri.replace('file:///private','content:///private'),uri.replace('ImagePicker/','ImagePicker/../'),uri+'?x=1',uri.replace('.png','.mp4'),uri.replace('private','other'),uri.replace('ImagePicker/','ImagePicker/%2e%2e/'),uri.replace('01234567-0123-4567-89ab-0123456789ab','unowned')]){
     assert.equal(cameraCacheFileName(cache,bad),null)
   }
+})
+
+test('camera can save directly to personal space without conversation material rows, including WebP',async()=>{
+  const payload=Uint8Array.of(1,2,3,4)
+  const webp=new Uint8Array(12+8+payload.length)
+  webp.set(Buffer.from('RIFF'),0); new DataView(webp.buffer).setUint32(4,webp.length-8,true)
+  webp.set(Buffer.from('WEBP'),8); webp.set(Buffer.from('VP8 '),12)
+  new DataView(webp.buffer).setUint32(16,payload.length,true); webp.set(payload,20)
+  const saved=[]
+  const result=await captureCameraMaterial({
+    port:{async requestPermission(){return true},async capture(){return {canceled:false,assets:[{uri,type:'image'}]}},open(){return {async read(){return webp}}},async cleanup(){}},
+    store:{async importFile(){throw new Error('conversation import must not be used')}},
+    importPersonal:async(id,name,mime,bytes)=>{saved.push({id,name,mime,bytes});return {id,name,mimeType:mime,state:'ready'}},
+    conversationId:'current-conversation',id:'photo-id'
+  })
+  assert.equal(result.kind,'saved');assert.equal(result.cleanupPending,false)
+  assert.deepEqual(saved,[{id:'photo-id',name:'Photo-photo-id.webp',mime:'image/webp',bytes:webp}])
+  await assert.rejects(captureCameraMaterial({
+    port:{async requestPermission(){return true},async capture(){return {canceled:false,assets:[{uri,type:'image'}]}},open(){return {async read(){return webp.subarray(0,-1)}}},async cleanup(){}},
+    store:{async importFile(){throw new Error('conversation import must not be used')}},
+    importPersonal:async()=>assert.fail('damaged photo must not be saved'),
+    conversationId:'current-conversation',id:'photo-id'
+  }),/PNG, JPEG, or WebP/)
 })

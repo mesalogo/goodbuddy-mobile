@@ -23,7 +23,7 @@ import {RetainedOutputView,RecordedToolOutput} from './RetainedOutputView'
 import { openLocalMaterials, type LocalMaterials, type MaterialRow } from './local-materials'
 import { openLocalMatters,MATTER_ENTRY_KINDS,MAX_MATTER_CONTEXT_ENTRIES,type LocalMatters,type LocalMatter,type MatterConversation,type MatterEntry,type MatterEntryKind } from './local-matters'
 import { boundedRead, materialFile, nativeMaterialFiles } from './native-material-files'
-import { isImageMime,MAX_IMAGE_BYTES,validateImageBytes } from '../model/image-input'
+import { isImageMime,isModelImageMime,MAX_IMAGE_BYTES,validateImageBytes } from '../model/image-input'
 import { captureCameraMaterial,CameraMaterialError } from './camera-material'
 import { nativeCameraPort } from './native-camera-material'
 import { canTranscribe,saveVoiceTranscription,transcriptionTarget,TranscriptionError,type TranscriptionTarget } from './voice-transcription'
@@ -31,6 +31,7 @@ import { MAX_REVISION_BYTES,type RevisionDraft } from './local-materials'
 import { MAX_VOICE_BYTES,MAX_VOICE_DURATION_MS,VOICE_MIME,VoiceMaterialError,saveVoiceMaterial,validateVoiceBytes,voiceCacheFileName,type VoicePort } from './voice-material'
 import { Paths } from 'expo-file-system'
 import { canIncludeMaterial, selectionWithinLimits, MATERIAL_LIMIT_NOTE } from './material-context'
+import { detectSupportedImage } from '../shared/portable/image-media-type'
 
 import { requireOptionalNativeModule } from 'expo'
 import { parseNativeShare,saveNativeShare,type NativeShareState,type IncomingSharePort } from './incoming-share'
@@ -40,6 +41,9 @@ import {RemoteWorkspacePanel,type RemoteWorkspaceSelection} from './RemoteWorksp
 import {openNativeAgentSsh,nativeAgentSsh} from './native-agent-ssh'
 import {prepareRemoteReadWorkspace,remoteHostConfigSchema,type RemoteHostConfig,type RemoteReadWorkspace} from './remote-workspace'
 import { saveNodeObservation,type NodeObservationPort } from './node-observation'
+import { ConnectionPanel } from '../server/ConnectionPanel'
+import { nativeServerConnection } from '../server/native-connection'
+import { CaptureActions } from './CaptureActions'
 
 const incomingPort=Platform.OS==='android'?requireOptionalNativeModule<IncomingSharePort>('GoodBuddyIncomingShare'):null
 const voicePort=Platform.OS==='android'?requireOptionalNativeModule<VoicePort>('GoodBuddyVoice'):null
@@ -59,7 +63,7 @@ async function readVoiceCache(uri:string,token:string){
 const fetcher: typeof fetch = (url,init) => expoFetch(String(url),init)
 const digestHistory=(value:string)=>Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256,value)
 
-type Page='remote-workspace'|'context'|'incoming'|'projects'|'matters'|'conversations'|'chat'|'materials'|'models'|'diagnostics'
+type Page='remote-workspace'|'context'|'incoming'|'projects'|'matters'|'conversations'|'chat'|'materials'|'models'|'diagnostics'|'server'
 const pages: {id:Page;label:string}[]=[
   {id:'conversations',label:'Chats'},{id:'chat',label:'Chat'},{id:'materials',label:'Materials'},{id:'models',label:'Models'}
 ]
@@ -69,7 +73,8 @@ function NavigationButton({label,selected,onPress,wide}:{label:string;selected:b
   </Pressable>
 }
 export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
-  const [page,setPage]=useState<Page>('chat')
+  const [page,setPage]=useState<Page>('server')
+  const [quickCapture,setQuickCapture]=useState(false)
   const [scopeExpanded,setScopeExpanded]=useState(false)
   const scroll=useRef<ScrollView>(null)
   const followLatest=useRef(true)
@@ -85,9 +90,9 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   useEffect(()=>{
     const subscription=BackHandler.addEventListener('hardwareBackPress',()=>{
       if(reopening.current)return true
-      if(page==='chat')return false
+      if(page==='server')return false
       void voicePort?.stopPlayback().catch(()=>undefined)
-      setPage('chat');followLatest.current=true;return true
+      setPage('server');followLatest.current=true;return true
     })
     return ()=>subscription.remove()
   },[page])
@@ -185,6 +190,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const matchingModels=catalog?.filter(id=>id.toLowerCase().includes(catalogFilter.trim().toLowerCase()))??[]
   const [materialStore,setMaterialStore]=useState<LocalMaterials|null>(null)
   const [materials,setMaterials]=useState<MaterialRow[]>([])
+  const [personalMaterials,setPersonalMaterials]=useState<MaterialRow[]>([])
   const [selectedMaterialIds,setSelectedMaterialIds]=useState<string[]>([])
   const [includeHistory,setIncludeHistory]=useState(true)
   const [readOnlyTools,setReadOnlyTools]=useState(false)
@@ -234,7 +240,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
 
   const selectedMaterials=materials.filter(row=>selectedMaterialIds.includes(row.id))
   const selectedBytes=selectedMaterials.reduce((sum,row)=>sum+row.size,0)
-  const selectedImageCount=selectedMaterials.filter(row=>isImageMime(row.mimeType)).length
+  const selectedImageCount=selectedMaterials.filter(row=>isModelImageMime(row.mimeType)).length
   const [materialText,setMaterialText]=useState('')
   const [materialStatus,setMaterialStatus]=useState('')
   const [revisionDraft,setRevisionDraft]=useState<RevisionDraft|null>(null)
@@ -298,7 +304,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       if(save){
         const result=await saveVoiceMaterial({port,store:local,conversationId:owner.conversationId,token:owner.token,read:readVoiceCache})
         const rows=await local.list(owner.conversationId)
-        if(mounted.current){setMaterials(rows);setMaterialStatus('Voice note saved and verified locally ('+Math.ceil(result.durationMs/1000)+' s). '+(result.cleanupPending?'Temporary cache cleanup pending. ':'')+'Not transcribed or sent to a model.')}
+         if(mounted.current){setMaterials(rows);setMaterialStatus('Voice note saved and verified locally ('+Math.ceil(result.durationMs/1000)+' s). '+(result.cleanupPending?'Temporary cache cleanup pending. ':'')+'Not transcribed or sent to a model.')}
       }else{
         await port.discard(owner.token)
         if(mounted.current)setMaterialStatus('Recording discarded or interrupted. No material saved.')
@@ -367,10 +373,10 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         applyIncoming(current);throw new Error('Share changed')
       }
       if(save&&snapshot.kind==='ready'&&materialStore){
-        await saveNativeShare(materialStore,port,target,Crypto.randomUUID(),snapshot)
+        const row=await saveNativeShare(materialStore,port,target,Crypto.randomUUID(),snapshot)
         savedIncomingToken.current=snapshot.token
         const rows=await materialStore.list(target)
-        if(mounted.current)setMaterials(rows)
+         if(mounted.current){setMaterials(rows)}
       }
       if(!mounted.current)return
       // Native compare-and-clear is serialized with new intent delivery.
@@ -378,7 +384,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       await refreshIncoming()
       setIncomingStatus(save?(cleared?'Shared material saved and verified locally. No model request.':'Previous material saved locally; newer share retained.'):(cleared?'Share discarded.':'Share changed; newest share retained.'))
       if(cleared&&save&&incomingRef.current.kind==='empty'){
-        setMaterialStatus('Shared material saved and verified locally.');setPage('materials')
+        setMaterialStatus('Shared material saved and verified locally.');if(!quickCapture)setPage('materials')
       }
     })().catch(()=>{if(mounted.current)setIncomingStatus('Share operation did not finish. File may exceed 8 MiB or lack a read grant. Check saved materials before retrying.')})
       .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
@@ -424,12 +430,13 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       await next.selectConversation(selected)
       const rows=await next.list(selected)
       const files=await localFiles.list(selected)
+      const personalFiles=await localFiles.listPersonal()
       const projectRows=await next.projects()
       await refreshProfiles(models,isAlive)
       if(!isAlive()){await db.closeAsync();return}
       database.current=db
       setMatterStore(localMatters);setMatters(matterRows);setMatterId(null);setMatterChats([]);setMatterEntries([]);setMatterCheck(null);setMatterStatus('')
-      setProfileStore(models);setMaterialStore(localFiles);setMaterials(files);setSelectedMaterialIds([]);setIncludeHistory(true);setReadOnlyTools(false);setPreview(null);setMaterialText('');setMaterialStatus('')
+      setProfileStore(models);setMaterialStore(localFiles);setMaterials(files);setPersonalMaterials(personalFiles);setSelectedMaterialIds([]);setIncludeHistory(true);setReadOnlyTools(false);setPreview(null);setMaterialText('');setMaterialStatus('')
       setProjects(projectRows);setConversations(list);setConversationId(selected)
       setTitle(list.find(c=>c.id===selected)!.title)
       setPrompt(drafts.current.get(selected) ?? '')
@@ -678,7 +685,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
     pending.current=run
   }
 
-  const materialAction=(action:'pick'|'camera'|'observe-node'|'note'|'answer'|'preview'|'share'|'remove'|'play',id?:string)=>{
+  const materialAction=(action:'pick'|'camera'|'observe-node'|'note'|'answer'|'preview'|'share'|'remove'|'play'|'personal',id?:string,prepareForRequest=false)=>{
     if(!materialStore||!conversationId||busy||active.current||reopening.current)return
     reopening.current=true
     setBusy(true);setMaterialStatus('');setError('')
@@ -689,21 +696,46 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         if(picked.canceled)return
         const asset=picked.assets[0]!
         const bytes=await boundedRead(new File(asset.uri))
-        await materialStore.importFile(Crypto.randomUUID(),conversationId,asset.name,asset.mimeType??'application/octet-stream',bytes)
-        setMaterialStatus('Local copy saved and verified.')
+        let mimeType=asset.mimeType??'application/octet-stream'
+        let name=asset.name
+        try {
+          const image=detectSupportedImage(bytes)
+          mimeType=image.mimeType
+          const dot=name.lastIndexOf('.')
+          name=(dot>0?name.slice(0,dot):name)+'.'+image.extension
+        } catch { /* Non-image files retain the picker type and name. */ }
+        await materialStore.importPersonal(Crypto.randomUUID(),name,mimeType,bytes)
+        setMaterialStatus('Local copy saved to your personal space and verified.')
+        if(prepareForRequest){setQuickCapture(false);setPage('server')}
       }else if(action==='camera'){
         if(Platform.OS!=='android')return
-        const result=await captureCameraMaterial({port:nativeCameraPort,store:materialStore,conversationId,id:Crypto.randomUUID()})
+         const result=await captureCameraMaterial({port:nativeCameraPort,store:materialStore,importPersonal:materialStore.importPersonal,conversationId,id:Crypto.randomUUID()})
         if(result.kind==='denied'){setMaterialStatus('Camera permission not granted. Enable it in system settings to take a photo.');return}
         if(result.kind==='canceled'){setMaterialStatus(result.cleanupPending?'Camera canceled. No material saved; temporary camera cache cleanup pending.':'Camera canceled. No material saved.');return}
         setPreview({id:result.row.id,uri:materialFile(result.row.id,result.row.name).uri})
-        setMaterialStatus(result.cleanupPending?'Photo saved and verified; temporary camera cache cleanup pending. No model request.':'Photo saved and verified locally. No model request.')
+        setMaterialStatus(result.cleanupPending?'Photo saved to your personal space and verified; temporary camera cache cleanup pending. No model request.':'Photo saved to your personal space and verified. No model request.')
+        if(prepareForRequest){setQuickCapture(false);setPage('server')}
       }else if(action==='observe-node'){
         if(!nodeObservationPort||AppState.currentState!=='active')return
         const row=await saveNodeObservation({port:nodeObservationPort,store:materialStore,conversationId,id:Crypto.randomUUID()})
         const {bytes}=await materialStore.verify(conversationId,row.id)
         setPreview({id:row.id,text:new TextDecoder('utf-8',{fatal:true}).decode(bytes)})
         setMaterialStatus('Local device observation saved and verified. No remote execution or model request.')
+      }else if(action==='personal'){
+        if(!id)throw new Error('Personal file is unavailable')
+        const verified=await materialStore.verifyPersonal(id)
+        if(!canIncludeMaterial(verified.row))throw new Error('This personal file cannot be used as current model input')
+        if(isImageMime(verified.row.mimeType))validateImageBytes(verified.bytes,verified.row.mimeType)
+        const added=await materialStore.importFile(Crypto.randomUUID(),conversationId,verified.row.name,verified.row.mimeType,verified.bytes)
+        const rows=await materialStore.list(conversationId)
+        if(mounted.current){
+          setMaterials(rows)
+          setSelectedMaterialIds(ids=>{
+            const current=rows.filter(row=>ids.includes(row.id))
+            return selectionWithinLimits([...current,added])?[...ids,added.id]:ids
+          })
+          setMaterialStatus('Added to the current conversation as a local copy. Nothing uploaded.')
+        }
       }else if(action==='note'){
         if(!materialText.trim())return
         await materialStore.importFile(Crypto.randomUUID(),conversationId,'Material.txt','text/plain',new TextEncoder().encode(materialText))
@@ -712,6 +744,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         await materialStore.saveAnswer(Crypto.randomUUID(),conversationId,id!)
         setMaterialStatus('Markdown answer saved as a separate file.')
       }else if(action==='remove'){
+        if((await nativeServerConnection.capturedReceive())?.sourceId===id)throw new Error('原材料仍用于待确认的组织保存。')
         await materialStore.remove(conversationId,id!)
         if(revisionDraft?.sourceId===id)clearRevision()
         setRevisionCheck(null)
@@ -740,7 +773,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         }
       }
     })().catch(error=>{if(mounted.current)setMaterialStatus(error instanceof CameraMaterialError?error.message:action==='camera'?'Camera operation did not finish. Check saved materials before trying again.':action==='observe-node'?'Local observation did not finish. Check saved materials before retrying.':'File operation failed. Check file availability, size, or pending cleanup.')})
-      .then(async()=>{const rows=await materialStore.list(conversationId);if(mounted.current)setMaterials(rows)})
+      .then(async()=>{const rows=await materialStore.list(conversationId),personalRows=await materialStore.listPersonal();if(mounted.current){setMaterials(rows);setPersonalMaterials(personalRows)}})
       .catch(()=>{if(mounted.current)setMaterialStatus('Unable to read local file list; reopen storage.')})
       .finally(()=>{reopening.current=false;pending.current=null;if(mounted.current)setBusy(false)})
     pending.current=run
@@ -932,17 +965,34 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
   const previewUrl=preview&&'text' in preview?readablePageUrl(preview.text,__DEV__):null
   const currentTitle=conversations.find(c=>c.id===conversationId)?.title??'Opening local workspace…'
   return <KeyboardAvoidingView style={styles.workspace} behavior={Platform.OS==='ios'?'padding':'height'}>
+    <View style={[styles.main,page!=='server'&&{display:'none'}]}>
+       <ConnectionPanel hidden={page!=='server'} onTakePhoto={()=>{setQuickCapture(true);void materialAction('camera',undefined,true)}} onPickLocalFile={()=>{setQuickCapture(true);void materialAction('pick',undefined,true)}} localMaterials={personalMaterials} onUseLocalMaterial={async id=>{
+         if(!materialStore)return null
+         const verified=await materialStore.verifyPersonal(id)
+         if(!verified.row.mimeType.startsWith('text/')||verified.bytes.length>64_000)return null
+         const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(verified.bytes)
+         if(!text.trim()||text.includes('\u0000'))return null
+         return {id:verified.row.id,name:verified.row.name,mimeType:verified.row.mimeType,size:verified.row.size,sha256:verified.row.sha256,source:'local-file' as const,scope:'current-request' as const,text}
+       }} onUploadLocalMaterial={async (id, projectId) => {
+         if (!materialStore || !projectId) throw new Error('请选择项目空间后再上传。')
+         const verified = await materialStore.verifyPersonal(id)
+         if (!verified.bytes.length) throw new Error('空文件不能上传。')
+         await nativeServerConnection.receiveResource(projectId, Crypto.randomUUID(), verified.row.name, verified.bytes, verified.row.sha256)
+       }} onOpenLocalWorkspace={()=>{setQuickCapture(false);navigate('chat')}}/>
+    </View>
+    {page!=='server'&&<>
     <View style={styles.topbar}>
       <View style={{flex:1,minWidth:0,gap:3}}>
-        <Text style={styles.brand}>GoodBuddy</Text>
+        <Text style={styles.brand}>{quickCapture?'添加材料':'GoodBuddy · 本地'}</Text>
         <Text style={styles.subtitle} numberOfLines={1}>{currentProject?currentProject.name+' · ':''}{currentTitle}</Text>
       </View>
-      <Pressable accessibilityRole="button" accessibilityLabel="Open diagnostics" style={styles.smallButton} onPress={()=>navigate('diagnostics')}><Text style={styles.navText}>Diagnostics</Text></Pressable>
+      {!quickCapture&&<Pressable accessibilityRole="button" accessibilityLabel="Open diagnostics" style={styles.smallButton} onPress={()=>navigate('diagnostics')}><Text style={styles.navText}>Diagnostics</Text></Pressable>}
+      <Pressable accessibilityRole="button" accessibilityLabel="返回组织工作空间" disabled={!!recording} style={styles.smallButton} onPress={()=>{setQuickCapture(false);navigate('server')}}><Text style={styles.navText}>返回</Text></Pressable>
     </View>
     <View style={[styles.layout,wide&&styles.layoutWide]}>
-      <View accessibilityRole="tablist" style={[styles.navigation,wide&&styles.navigationWide]}>
+      {!quickCapture&&<View accessibilityRole="tablist" style={[styles.navigation,wide&&styles.navigationWide]}>
         {pages.map(item=><NavigationButton key={item.id} label={item.label} wide={wide} selected={page===item.id} onPress={()=>navigate(item.id)}/>)}
-      </View>
+      </View>}
       <View style={styles.main}>
         {incoming.kind!=='empty'&&page!=='incoming'&&<View style={styles.activity}>
           <Text style={styles.note}>Incoming share · not saved</Text>
@@ -1064,11 +1114,28 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
       </View>)}
     </View>}
           </>}
-          {page==='materials'&&<>
+          {page==='materials'&&quickCapture&&<>
+             <CaptureActions disabled={busy||!materialStore||!conversationId} onPickFile={()=>materialAction('pick')} onTakePhoto={Platform.OS==='android'?()=>materialAction('camera'):undefined} onPickRemoteFile={()=>{setQuickCapture(false);navigate('server')}}/>
+            {!!materialStatus&&<Text accessibilityLiveRegion="polite" style={styles.note}>{materialStatus}</Text>}
+          </>}
+          {page==='materials'&&!quickCapture&&<>
     <Text style={styles.heading}>Local materials and saved answers</Text>
     {!!materialStatus&&<Text accessibilityLiveRegion="polite" style={styles.note}>{materialStatus}</Text>}
     <Text style={styles.note}>To read a web page, save a single HTTPS URL, preview it, then choose Read web page.</Text>
     <Text style={styles.note}>Private app copies, up to 8 MiB per file. Not automatically sent to a model or uploaded. Selected UTF-8 text and PNG/JPEG images can enter the next request. Images require a vision-capable model; original metadata is included. Device backup policy may apply.</Text>
+    <Text style={styles.heading}>本机个人空间</Text>
+    <Text style={styles.note}>拍照或选择本机文件后会保存在这里，并跨会话保留。加入当前对话只会创建本机副本，不会上传到组织或项目空间。</Text>
+    {!personalMaterials.some(row=>row.state==='ready')&&<Text style={styles.note}>还没有本机文件。</Text>}
+    {personalMaterials.filter(row=>row.state==='ready').map(row=>{
+      const ready=canIncludeMaterial(row)
+      const added=materials.some(item=>item.state==='ready'&&item.kind==='material'&&item.name===row.name&&item.mimeType===row.mimeType&&item.sha256===row.sha256)
+      return <View key={'personal:'+row.id} style={styles.turn}>
+        <Text selectable style={styles.prompt}>{row.name}</Text>
+        <Text style={styles.note}>本机个人空间 · {row.mimeType} · {row.size} bytes</Text>
+        {!ready&&<Text style={styles.note}>{row.mimeType.startsWith('image/')?(row.mimeType==='image/webp'?'已保存在本机。当前模型输入仅支持 PNG/JPEG，WebP 可继续保留或上传到项目空间。':isImageMime(row.mimeType)?'已保存在本机。当前模型输入仅支持 4 MiB 以内的 PNG/JPEG 图片。':'已保存在本机。当前模型输入不支持此图片格式。'):'已保存在本机。当前对话仅支持 64000 字节以内的 UTF-8 文字；可上传到项目空间后使用。'}</Text>}
+        {ready&&<Pressable accessibilityRole="button" accessibilityLabel={'Add '+row.name+' to current conversation'} disabled={busy||added} style={styles.secondary} onPress={()=>materialAction('personal',row.id)}><Text>{added?'Added to current conversation':'Add to current conversation'}</Text></Pressable>}
+      </View>
+    })}
     <Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('pick')}><Text>Import local file</Text></Pressable>
     {Platform.OS==='android'&&<Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('camera')}><Text>Take photo</Text></Pressable>}
     {nodeObservationPort&&<><Text style={styles.note}>Save a point-in-time observation of this Android device: battery, power source, interactive state and uptime. No remote reachability check or upload.</Text><Pressable accessibilityRole="button" disabled={busy||!materialStore} style={styles.secondary} onPress={()=>materialAction('observe-node')}><Text>Observe this device</Text></Pressable></>}
@@ -1361,6 +1428,7 @@ export function DirectChatPanel({diagnostics}:{diagnostics?:ReactNode}) {
         </View>}
       </View>
     </View>
+    </>}
   </KeyboardAvoidingView>
 }
 
