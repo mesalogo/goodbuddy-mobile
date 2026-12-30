@@ -250,7 +250,11 @@ test('verifies authorized file bytes and recovers a known saved revision after l
     assert.ok(path.startsWith('member/projects/project-a/resources/' + resource.id + '/'))
     if (path.endsWith('/details')) return Response.json({ resource, current: version, permissions: ['read','download','edit'] })
     if (path.includes('/preview?')) return Response.json({ resourceId: resource.id, versionId: version.id, text:'Original',truncated:false,textEditable:true })
-    if (path.includes('/content?')) return new Response(corrupt ? 'Tampered' : 'Original', { headers: { 'x-resource-version':version.id,'x-content-sha256':version.sha256 } })
+    if (path.includes('/content?')) {
+      const response = new Response(corrupt ? 'Tampered' : 'Original', { headers: { 'x-resource-version':version.id,'x-content-sha256':version.sha256 } })
+      if (!corrupt) Object.defineProperty(response, 'body', { value: null })
+      return response
+    }
     if (path.endsWith('/revise-text')) { sent++; assert.deepEqual(JSON.parse(String(init?.body)), { operationId, baseVersionId:version.id,text }); assert.equal(saved?.pendingRevision?.operationId,operationId); throw new Error('lost receipt') }
     if (path.includes('/revision-receipt?')) return Response.json(receipt)
     throw new Error('unexpected path')

@@ -316,19 +316,26 @@ export class ServerConnectionClient {
         const response = await this.fetcher(connection.endpoint + '/api/v1/device-sharing/' + this.resourcePath(projectId,id) + '/content?version=' + encodeURIComponent(version.id), { redirect: 'error', signal: controller.signal, headers: { Authorization: 'Bearer ' + connection.proof, 'X-Device-Id': connection.deviceId } })
         if (!response.ok || response.redirected) throw new ServerConnectionError(response.status, 'RESOURCE_DOWNLOAD_FAILED', '资料获取失败，请核对下载权限。')
         if (response.headers.get('x-resource-version') !== version.id || response.headers.get('x-content-sha256') !== version.sha256) throw new Error('Server 文件版本或校验值不匹配。')
+        let bytes: Uint8Array
         const reader = response.body?.getReader()
-        if (!reader) throw new Error('Server 未返回文件。')
-        const bytes = new Uint8Array(version.size)
-        let offset = 0
-        try {
-          while (true) {
-            const { done, value } = await reader.read()
-            if (done) break
-            if (offset + value.byteLength > bytes.length) throw new Error('文件大小与版本不匹配。')
-            bytes.set(value, offset); offset += value.byteLength
-          }
-        } finally { await reader.cancel().catch(() => undefined) }
-        if (offset !== bytes.length || await digest(bytes) !== version.sha256) throw new Error('文件内容校验失败。')
+        if (reader) {
+          bytes = new Uint8Array(version.size)
+          let offset = 0
+          try {
+            while (true) {
+              const { done, value } = await reader.read()
+              if (done) break
+              if (offset + value.byteLength > bytes.length) throw new Error('文件大小与版本不匹配。')
+              bytes.set(value, offset); offset += value.byteLength
+            }
+          } finally { await reader.cancel().catch(() => undefined) }
+          if (offset !== bytes.length) throw new Error('文件大小与版本不匹配。')
+        } else {
+          const fallback = new Uint8Array(await response.arrayBuffer())
+          if (fallback.byteLength !== version.size) throw new Error('文件大小与版本不匹配。')
+          bytes = fallback
+        }
+        if (await digest(bytes) !== version.sha256) throw new Error('文件内容校验失败。')
         return bytes
       } finally { clearTimeout(timeout) }
     })

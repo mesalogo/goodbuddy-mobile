@@ -1,0 +1,84 @@
+{
+  "schema_version": "goodbuddy-cross-platform-adoption/v1",
+  "adoption_id": "goodbuddy-cross-platform-adoption-20261230",
+  "work": {
+    "project": "64.50",
+    "project_name": "沃壤工程维护",
+    "goodbuddy_components": [
+      "goodbuddy-shareserver",
+      "goodbuddy",
+      "goodbuddy-mobile"
+    ],
+    "scope": "non-production GoodBuddy Server to Desktop pairing to Mobile resource readback"
+  },
+  "material": {
+    "resource_id": "4556ab00-f643-46c5-b9fc-7f49f391fdbd",
+    "version_id": "a8fef578-9f29-4a21-9b9f-9ad602dd0b8c",
+    "filename": "pilot-check.txt",
+    "size": 80,
+    "sha256": "09726f746f4d4fc1804e171bd06455cba62179d1b6190dcf2bc03061de080a88",
+    "owner_member_id": "a2dd54f0-a53e-414c-ae21-1a244a5ac449",
+    "custodian": "goodbuddy-shareserver",
+    "source": "authenticated non-production ShareServer resource",
+    "content_statement": "Acceptance window: first authorized S16 Pro and Desktop, no public distribution."
+  },
+  "claim": {
+    "claim_id": "01a2c599-1cdf-7cd5-9e76-fc00fe39822d",
+    "statement": "The authorized GoodBuddy Mobile test device can retrieve the specified ShareServer resource version with matching identity, size, content and digest.",
+    "epistemic_state": "supported"
+  },
+  "assessment": {
+    "assessment_id": "01a2c599-1cdf-7da4-8b59-97ec22bb859f",
+    "evidence_id": "01a2c599-1cdf-7b49-b133-c6b532add770",
+    "stance": "supports",
+    "relevance": "direct",
+    "criterion": "Server resource identity and Mobile downloaded bytes match on resourceId, versionId, filename, size and SHA-256.",
+    "assessed_by": "current Work Agent"
+  },
+  "verification": {
+    "verification_id": "01a2c599-1cdf-7044-ba97-fff0bf20a872",
+    "result": "supported",
+    "server_readback": {
+      "endpoint": "http://127.0.0.1:8787/api/v1/site/resources/4556ab00-f643-46c5-b9fc-7f49f391fdbd/content",
+      "version_endpoint": "http://127.0.0.1:8787/api/v1/site/resources/4556ab00-f643-46c5-b9fc-7f49f391fdbd/versions"
+    },
+    "desktop_readback": {
+      "pairing": "issueMobilePairing via existing GoodBuddy Desktop IPC",
+      "result": "fresh pairing payload delivered to Mobile"
+    },
+    "mobile_readback": {
+      "device_serial": "10ACCE0TDQ000Y3",
+      "package": "live.digiman.goodbuddy.mobile",
+      "version_name": "V1.0.0-20261228",
+      "version_code": 7,
+      "resource_details": "Mobile UI showed the target resource and version",
+      "download_path": "/storage/emulated/0/Download/分享保存/pilot-check.txt",
+      "downloaded_size": 80,
+      "downloaded_sha256": "09726f746f4d4fc1804e171bd06455cba62179d1b6190dcf2bc03061de080a88",
+      "downloaded_content": "Acceptance window: first authorized S16 Pro and Desktop, no public distribution."
+    },
+    "field_comparison": {
+      "resource_id": "pass",
+      "version_id": "pass",
+      "filename": "pass",
+      "size": "pass",
+      "sha256": "pass"
+    }
+  },
+  "adoption": {
+    "status": "adopted",
+    "adopter": "用户在当前 Work 中明确要求将 GoodBuddy Server → Desktop → Mobile 的真实 Material 验证结果正式纳入当前 Work",
+    "scope": "64.50 GoodBuddy跨端验收",
+    "adopted_at": "2026-12-30",
+    "source_revision": "current GoodBuddy Mobile Work state; source checkout contains unrelated pre-existing dirty changes",
+    "reopen_condition": "Re-read the ShareServer resource version and Mobile downloaded bytes before reusing this adoption claim after the resource, APK, member/device authorization or Work scope changes."
+  },
+  "cleanup": {
+    "status": "pending_human_gate",
+    "retained_evidence": [
+      "/storage/emulated/0/Download/分享保存/pilot-check.txt",
+      "/private/var/folders/y0/lcztsjjd4712l7c_gqcqdxv40000gn/T/opencode/pilot-check.txt"
+    ],
+    "reason": "Deletion is a red-line action; retain exact evidence until explicit deletion authorization and then delete only these paths with post-delete readback."
+  }
+}
